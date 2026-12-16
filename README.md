@@ -92,6 +92,30 @@ codex-mgr skill status --json
 
 ---
 
+## Настройка прокси-туннеля на новом Mac
+
+Встроенный fail-closed роутер `CodexManager` слушает локальный порт (по умолчанию `18088`, либо порт из импортированного `app_settings.json`, например `18080`) и отдаёт готовый PAC-файл на `http://127.0.0.1:8787/proxy.pac` (маршрутизирует через прокси активного аккаунта только `chatgpt.com`, `*.chatgpt.com`, `auth.openai.com`, `api.openai.com`, весь остальной трафик идёт `DIRECT`).
+
+1. **Системный PAC для `Codex.app` / `ChatGPT.app`:**
+   ```bash
+   networksetup -setautoproxyurl "Wi-Fi" "http://127.0.0.1:8787/proxy.pac"
+   networksetup -setautoproxystate "Wi-Fi" on
+   ```
+2. **Алиасы для `codex` CLI в `~/.zshrc`** (укажите ваш порт роутера из Настроек):
+   ```bash
+   export PATH="$HOME/.local/bin:$PATH"
+   export CODEX_MGR_PROXY="http://127.0.0.1:18088"
+   alias codex='HTTP_PROXY="$CODEX_MGR_PROXY" HTTPS_PROXY="$CODEX_MGR_PROXY" NO_PROXY="" /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+   alias cx='HTTP_PROXY="$CODEX_MGR_PROXY" HTTPS_PROXY="$CODEX_MGR_PROXY" NO_PROXY="" /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex --dangerously-bypass-approvals-and-sandbox'
+   ```
+3. **Проверка выходного IP туннеля:**
+   ```bash
+   curl -s --noproxy '' --proxy "$CODEX_MGR_PROXY" https://ipinfo.io/json
+   ```
+   *(Эту настройку также умеет выполнять AI-агент автоматически по скиллу `codex-manager`.)*
+
+---
+
 ## Разработка, тесты и защита от утечек
 
 - **Пересборка фронтенда и `.app` / `.dmg`:**

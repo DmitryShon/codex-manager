@@ -76,6 +76,45 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 | «Импортируй бэкап с другого Mac» | `codex-mgr backup import ~/Desktop/codex-mgr-backup.json --mode merge --json` (`--mode replace` для полной замены; профили AliasMode сбрасываются по умолчанию) |
 | «Поставь / обнови скилл и глобальный CLI» | `codex-mgr skill install --json` (`codex-mgr skill status --json` для проверки) |
 | «Запусти UI и встроенный прокси-роутер» | `codex-mgr serve [--port 8787] [--router-port 18088]` или `codex-mgr up` |
+| «Настрой туннель / системный прокси на этом Mac» | См. раздел ниже «Настройка прокси-туннеля на новом Mac» (PAC `http://127.0.0.1:8787/proxy.pac` + алиасы `codex`/`cx` в `~/.zshrc`) |
+
+---
+
+## Настройка прокси-туннеля на новом Mac (PAC + CLI + проверка)
+
+Если пользователь просит настроить туннель / прокси-маршрутизацию Codex на новом Mac (после установки `CodexManager.app` и импорта JSON):
+
+1. **Убедиться, что `CodexManager.app` (или `codex-mgr serve`) запущен и узнать актуальный порт роутера** (по умолчанию `18088` или перенесённый из бэкапа, например `18080`):
+   ```bash
+   curl -s http://127.0.0.1:8787/api/settings
+   ```
+   Поле `settings.router_port` (или `router.port`) — это порт встроенного fail-closed HTTP/CONNECT роутера.
+2. **Активировать нужный аккаунт** (чтобы роутер вышел из fail-closed):
+   ```bash
+   codex-mgr acc list --json
+   codex-mgr acc switch <alias> --json
+   ```
+3. **Настроить системный PAC в macOS** (для `Codex.app` / `ChatGPT.app` — заворачивает в роутер только `chatgpt.com`, `*.chatgpt.com`, `auth.openai.com`, `api.openai.com`, остальной трафик идёт `DIRECT`):
+   - Определить активный интерфейс (`networksetup -listallnetworkservices`, обычно `Wi-Fi` или `Ethernet` / `USB 10/100/1000 LAN`).
+   - Включить Auto Proxy URL на активном интерфейсе:
+     ```bash
+     networksetup -setautoproxyurl "Wi-Fi" "http://127.0.0.1:8787/proxy.pac"
+     networksetup -setautoproxystate "Wi-Fi" on
+     ```
+   - *(Опционально для `Codex.app` Desktop, если нужно форсировать прокси напрямую: `open -a Codex --args --proxy-server="http://127.0.0.1:<PORT>"`.)*
+4. **Добавить в `~/.zshrc` путь к CLI и прокси-алиасы для `codex` CLI** (с разрешения пользователя; сначала проверить, нет ли уже старых конфликтующих `CODEX_PROXY_BRIDGE` / `alias codex=`):
+   ```bash
+   export PATH="$HOME/.local/bin:$PATH"
+   export CODEX_MGR_PROXY="http://127.0.0.1:<PORT>"
+   alias codex='HTTP_PROXY="$CODEX_MGR_PROXY" HTTPS_PROXY="$CODEX_MGR_PROXY" NO_PROXY="" /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+   alias cx='HTTP_PROXY="$CODEX_MGR_PROXY" HTTPS_PROXY="$CODEX_MGR_PROXY" NO_PROXY="" /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex --dangerously-bypass-approvals-and-sandbox'
+   ```
+5. **Проверить, что туннель работает и выходной IP совпадает с прокси активного аккаунта:**
+   ```bash
+   curl -s --noproxy '' --proxy "http://127.0.0.1:<PORT>" https://ipinfo.io/json
+   ```
+   - Если активный аккаунт выбран — должен вернуться `ip` и `country` его прокси.
+   - Если активный аккаунт не выбран — роутер обязан вернуть `503` (fail-closed: трафик никогда не утекает с реального IP).
 
 ---
 
