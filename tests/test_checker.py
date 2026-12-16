@@ -1,0 +1,332 @@
+import base64
+import json
+import time
+from pathlib import Path
+
+from codex_mgr.checker import check_account_http, parse_sse_events
+from codex_mgr.oauth import load_codex_auth_file, save_codex_auth_files
+
+
+def _jwt_in(hours: float) -> str:
+    exp = int(time.time() + hours * 3600)
+    b = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+    return f"eyJhbGciOiJSUzI1NiJ9.{b}.sig"
+
+
+def test_checker_alive_jailed_and_expired():
+    tokens = {"access_token": _jwt_in(100), "account_id": "acct_1"}
+
+    def fake_alive(method, url, headers, json_body, proxy_url, timeout):
+        assert proxy_url == "http://1.2.3.4:8080"
+        if "wham/usage" in url:
+            return (
+                200,
+                {},
+                {
+                    "plan_type": "plus",
+                    "rate_limit": {
+                        "primary_window": {"used_percent": 12},
+                        "secondary_window": {"used_percent": 35},
+                    },
+                },
+            )
+        return 200, {}, {"output_text": "pong"}
+
+    res = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=True, http_call=fake_alive)
+    assert res.status == "healthy"
+    assert res.plan_type == "plus"
+    assert res.quota_5h_used_pct == 12.0
+    assert res.quota_weekly_used_pct == 35.0
+    assert res.jail_probe_status == "ok"
+
+    def fake_jailed(method, url, headers, json_body, proxy_url, timeout):
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus"}
+        return (
+            503,
+            {"retry-after": "352"},
+            {"error": {"code": "server_is_overloaded", "message": "Selected model is at capacity"}},
+        )
+
+    res_jail = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=True, http_call=fake_jailed)
+    assert res_jail.status == "jailed_403"
+    assert res_jail.retry_after_sec == 352
+
+    # Expired token returns session_expired locally without calling HTTP
+    called = False
+
+    def should_not_call(*args, **kwargs):
+        nonlocal called
+        called = True
+        return 200, {}, {}
+
+    res_exp = check_account_http({"access_token": _jwt_in(-2)}, "http://1.2.3.4:8080", http_call=should_not_call)
+    assert res_exp.status == "session_expired"
+    assert called is False
+
+
+def test_checker_sse_http_200_alive_jailed_and_stalled():
+    tokens = {"access_token": _jwt_in(100), "account_id": "acct_sse"}
+
+    sse_ok = "\n".join(
+        [
+            'event: response.created',
+            'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1"}}',
+            'event: response.output_text.done',
+            'data: {"type":"response.output_text.done","text":"Pong"}',
+            'event: response.completed',
+            'data: {"type":"response.completed"}',
+        ]
+    )
+    assert len(parse_sse_events(sse_ok)) == 3
+
+    captured_probe = {}
+
+    def fake_sse_alive(method, url, headers, json_body, proxy_url, timeout):
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus", "rate_limit": {"allowed": True, "limit_reached": False}}
+        captured_probe["headers"] = headers
+        captured_probe["body"] = json_body
+        return 200, {"content-type": "text/event-stream"}, {"raw_text": sse_ok, "is_sse": True}
+
+    res_ok = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=True, http_call=fake_sse_alive)
+    assert res_ok.status == "healthy"
+    assert res_ok.jail_probe_status == "ok"
+    assert res_ok.probe_attempts == 3
+    assert res_ok.probe_latencies_ms is not None and len(res_ok.probe_latencies_ms) == 3
+    assert captured_probe["body"]["stream"] is True
+    assert captured_probe["body"]["reasoning"] == {"effort": "medium"}
+    assert captured_probe["body"]["input"][0]["content"][0]["type"] == "input_text"
+    assert captured_probe["headers"]["Accept"] == "text/event-stream"
+    assert captured_probe["headers"]["OpenAI-Beta"] == "responses=experimental"
+    assert captured_probe["headers"]["originator"] == "codex_cli_rs"
+
+    # Real OpenAI capacity jail: HTTP 200 SSE with server_is_overloaded + retry-after inside JSON
+    sse_jailed = "\n".join(
+        [
+            'data: {"type":"response.created","sequence_number":0}',
+            'data: {"type":"error","sequence_number":3,"error":{"message":"Our servers are currently overloaded.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"366","retry-after-ms":"366000"}}}',
+            'data: {"type":"response.failed","sequence_number":4}',
+        ]
+    )
+
+    def fake_sse_jailed(method, url, headers, json_body, proxy_url, timeout):
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus", "rate_limit": {"allowed": True, "limit_reached": False}}
+        return 200, {"content-type": "text/event-stream"}, {"raw_text": sse_jailed, "is_sse": True}
+
+    res_jail = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=True, http_call=fake_sse_jailed)
+    assert res_jail.status == "jailed_403"
+    assert res_jail.jail_probe_status == "jailed"
+    assert res_jail.retry_after_sec == 366
+
+    # Stalled SSE after response.created (timeout in capacity queue)
+    sse_stalled = 'data: {"type":"response.created","sequence_number":0}\n'
+
+    def fake_sse_stalled(method, url, headers, json_body, proxy_url, timeout):
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus"}
+        return (
+            200,
+            {"content-type": "text/event-stream"},
+            {"raw_text": sse_stalled, "is_sse": True, "sse_timed_out": True},
+        )
+
+    res_stall = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=True, http_call=fake_sse_stalled)
+    assert res_stall.status == "jailed_403"
+    assert res_stall.jail_probe_status == "jailed_timeout"
+
+
+def test_checker_skips_probe_when_usage_limit_reached():
+    tokens = {"access_token": _jwt_in(100), "account_id": "acct_lim"}
+    calls = []
+
+    def fake_limit(method, url, headers, json_body, proxy_url, timeout):
+        calls.append(url)
+        return (
+            200,
+            {},
+            {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "allowed": False,
+                    "limit_reached": True,
+                    "primary_window": {"used_percent": 100},
+                },
+            },
+        )
+
+    res = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=True, http_call=fake_limit)
+    assert res.status == "quota_exhausted"
+    assert res.jail_probe_status == "skipped_quota_exhausted"
+    assert len(calls) == 1 and "wham/usage" in calls[0]
+
+
+def test_checker_via_cli_permanent_codex_home_and_token_sync(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "localhost,chatgpt.com")
+    acc_dir = tmp_path / "data" / "accounts" / "acc01"
+    codex_home = acc_dir / "codex_home"
+    codex_home.mkdir(parents=True)
+    # Pre-existing installation_id must be preserved (never wiped)
+    inst_file = codex_home / "installation_id"
+    inst_file.write_text("fixed-installation-uuid-1234", encoding="utf-8")
+
+    initial_tokens = {
+        "access_token": _jwt_in(100),
+        "refresh_token": "rt_initial",
+        "id_token": "id_initial",
+        "account_id": "acct_cli",
+    }
+    save_codex_auth_files(acc_dir, initial_tokens)
+
+    def fake_usage(method, url, headers, json_body, proxy_url, timeout):
+        assert "wham/usage" in url
+        return 200, {}, {"plan_type": "plus", "rate_limit": {"allowed": True, "limit_reached": False}}
+
+    seen = {}
+
+    def fake_cli_alive_with_rotation(cmd, env, timeout):
+        seen["cmd"] = cmd
+        seen["env"] = env
+        # Simulate codex-cli rotating tokens inside CODEX_HOME/auth.json
+        rotated = {
+            "OPENAI_API_KEY": None,
+            "tokens": {
+                "access_token": _jwt_in(240),
+                "refresh_token": "rt_rotated_new",
+                "id_token": "id_rotated_new",
+                "account_id": "acct_cli",
+            },
+            "last_refresh": "2026-12-15T18:00:00Z",
+        }
+        (Path(env["CODEX_HOME"]) / "auth.json").write_text(json.dumps(rotated), encoding="utf-8")
+        return (
+            [
+                '{"type":"thread.started","thread_id":"t1"}',
+                '{"type":"turn.started"}',
+                '{"type":"item.completed","item":{"type":"agent_message","text":"pong"}}',
+            ],
+            False,
+        )
+
+    res = check_account_http(
+        initial_tokens,
+        "http://user:pass@1.2.3.4:8080",
+        probe_jail=True,
+        probe_via="cli",
+        account_dir=acc_dir,
+        http_call=fake_usage,
+        cli_runner=fake_cli_alive_with_rotation,
+        proxy_timezone="Europe/Amsterdam",
+    )
+    assert res.status == "healthy"
+    assert res.probe_via == "cli"
+    assert res.jail_probe_status == "ok"
+    assert res.tokens_refreshed_by_cli is True
+    assert res.refreshed_token_expires_at is not None
+
+    # Permanent CODEX_HOME preserved, neutral -C temp dir used, NO_PROXY stripped, proxy + TZ/LANG forced
+    assert seen["env"]["CODEX_HOME"] == str(codex_home)
+    assert seen["env"]["TZ"] == "Europe/Amsterdam"
+    assert seen["env"]["LANG"] == "en_US.UTF-8"
+    assert seen["env"]["LC_ALL"] == "en_US.UTF-8"
+    assert "NO_PROXY" not in seen["env"]
+    assert "no_proxy" not in seen["env"]
+    assert seen["env"]["HTTPS_PROXY"] == "http://user:pass@1.2.3.4:8080"
+    assert inst_file.read_text(encoding="utf-8") == "fixed-installation-uuid-1234"
+    c_idx = seen["cmd"].index("-C")
+    assert seen["cmd"][c_idx + 1] != str(Path.cwd())
+    assert "codex_probe_cwd_" in seen["cmd"][c_idx + 1]
+
+    # Rotated refresh_token must be synced back to codex_auth.json
+    synced = load_codex_auth_file(acc_dir)
+    assert synced is not None
+    assert synced["tokens"]["refresh_token"] == "rt_rotated_new"
+
+    # Verify CLI capacity jail detection (0 retries)
+    def fake_cli_jailed(cmd, env, timeout):
+        return (
+            [
+                '{"type":"turn.started"}',
+                '{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}',
+            ],
+            False,
+        )
+
+    res_j = check_account_http(
+        synced["tokens"],
+        "http://user:pass@1.2.3.4:8080",
+        probe_jail=True,
+        probe_via="cli",
+        account_dir=acc_dir,
+        http_call=fake_usage,
+        cli_runner=fake_cli_jailed,
+    )
+    assert res_j.status == "jailed_403"
+    assert res_j.jail_probe_status == "jailed"
+    assert res_j.tokens_refreshed_by_cli is False
+
+
+def test_checker_via_cli_blocks_expiring_jwt_to_protect_refresh_token(tmp_path: Path):
+    acc_dir = tmp_path / "data" / "accounts" / "acc_exp"
+    # Token expires in 2 minutes (< 5m buffer) -> CLI must NOT be launched
+    near_exp_tokens = {"access_token": _jwt_in(2 / 60), "refresh_token": "rt_safe", "account_id": "acct_2"}
+    save_codex_auth_files(acc_dir, near_exp_tokens)
+
+    def fake_usage(method, url, headers, json_body, proxy_url, timeout):
+        return 200, {}, {"plan_type": "plus"}
+
+    cli_called = False
+
+    def should_not_launch_cli(cmd, env, timeout):
+        nonlocal cli_called
+        cli_called = True
+        return [], False
+
+    res_exp = check_account_http(
+        near_exp_tokens,
+        "http://1.2.3.4:8080",
+        probe_jail=True,
+        probe_via="cli",
+        account_dir=acc_dir,
+        http_call=fake_usage,
+        cli_runner=should_not_launch_cli,
+    )
+    assert res_exp.status == "session_expired"
+    assert "cli_blocked" in (res_exp.raw_error or "")
+    assert cli_called is False
+
+
+def test_checker_multi_probe_fail_fast_and_reasoning_none():
+    tokens = {"access_token": _jwt_in(100), "account_id": "acct_ff"}
+    sse_ok = 'data: {"type":"response.output_text.done","text":"pong"}\n'
+    sse_jail = 'data: {"type":"error","error":{"code":"server_is_overloaded","message":"overloaded","headers":{"retry-after":"320"}}}\n'
+
+    # Attempt 1 ok, attempt 2 jailed -> must stop immediately at 2 (never run attempt 3)
+    probe_calls = 0
+    captured_bodies = []
+
+    def fake_flaky_jailed(method, url, headers, json_body, proxy_url, timeout):
+        nonlocal probe_calls
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus"}
+        probe_calls += 1
+        captured_bodies.append(json_body)
+        if probe_calls == 1:
+            return 200, {"content-type": "text/event-stream"}, {"raw_text": sse_ok, "is_sse": True}
+        return 200, {"content-type": "text/event-stream"}, {"raw_text": sse_jail, "is_sse": True}
+
+    res = check_account_http(
+        tokens,
+        "http://1.2.3.4:8080",
+        probe_jail=True,
+        probe_count=3,
+        reasoning="none",
+        http_call=fake_flaky_jailed,
+    )
+    assert res.status == "jailed_403"
+    assert res.probe_attempts == 2
+    assert probe_calls == 2
+    assert res.retry_after_sec == 320
+    assert res.probe_latencies_ms is not None and len(res.probe_latencies_ms) == 2
+    assert "reasoning" not in captured_bodies[0]

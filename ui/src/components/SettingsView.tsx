@@ -1,0 +1,818 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Download,
+  Globe,
+  HardDriveDownload,
+  Network,
+  RefreshCw,
+  Shield,
+  Smartphone,
+  Upload,
+} from 'lucide-react';
+import { api, countryToFlag, formatBytes } from '../api';
+import type {
+  AliasModeInfo,
+  AppSettings,
+  BackupImportResult,
+  HeroSmsInfo,
+  RouterStatus,
+  SetupStatusResponse,
+} from '../types';
+
+interface Props {
+  settings: AppSettings | null;
+  router: RouterStatus | null;
+  herosms: HeroSmsInfo | null;
+  aliasmode: AliasModeInfo | null;
+  refreshingBalance: boolean;
+  onRefreshBalance: () => void;
+  onSettingsUpdated: () => void;
+  onNotify: (tone: 'success' | 'info' | 'warning' | 'error', title: string, description?: string) => void;
+}
+
+export function SettingsView({
+  settings,
+  router,
+  herosms,
+  aliasmode,
+  refreshingBalance,
+  onRefreshBalance,
+  onSettingsUpdated,
+  onNotify,
+}: Props) {
+  const [selectedPort, setSelectedPort] = useState<number>(settings?.router_port ?? 18088);
+  const [intervalMin, setIntervalMin] = useState<number>(settings?.auto_check_interval_min ?? 30);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+
+  // Backup state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [backupIncludeEnv, setBackupIncludeEnv] = useState<boolean>(true);
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [resetProfiles, setResetProfiles] = useState<boolean>(true);
+  const [importing, setImporting] = useState<boolean>(false);
+  const [lastImport, setLastImport] = useState<BackupImportResult | null>(null);
+
+  // CLI & Skills setup state
+  const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
+  const [installingSkill, setInstallingSkill] = useState<boolean>(false);
+  const [checkingAliasMode, setCheckingAliasMode] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (settings) {
+      setSelectedPort(settings.router_port);
+      setIntervalMin(settings.auto_check_interval_min);
+    }
+  }, [settings]);
+
+  const loadSetupStatus = async (refreshAliasMode = false) => {
+    if (refreshAliasMode) setCheckingAliasMode(true);
+    try {
+      const res = await api.getSetupStatus(refreshAliasMode);
+      setSetupStatus(res);
+    } catch {
+      // ignore initial status fetch errors
+    } finally {
+      if (refreshAliasMode) setCheckingAliasMode(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSetupStatus(false);
+  }, []);
+
+  const handleExportJson = () => {
+    const url = api.getBackupExportUrl({
+      include_env: backupIncludeEnv,
+      include_sessions: true,
+    });
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `codex-mgr-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    onNotify(
+      'info',
+      'Экспорт JSON запущен',
+      backupIncludeEnv
+        ? 'Файл содержит аккаунты, прокси, сессии, настройки и .env — не публикуйте его в git'
+        : 'Файл содержит аккаунты, прокси, сессии и настройки (без .env)'
+    );
+  };
+
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (importMode === 'replace') {
+      const confirmed = window.confirm(
+        'Режим Replace полностью заменит текущие аккаунты, прокси и сессии данными из файла. Продолжить?'
+      );
+      if (!confirmed) return;
+    }
+
+    setImporting(true);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Файл не похож на JSON-бэкап CodexManager');
+      }
+      const res = await api.importBackup({
+        payload: parsed as Record<string, unknown>,
+        mode: importMode,
+        reset_aliasmode_profiles: resetProfiles,
+        include_env: backupIncludeEnv,
+        include_sessions: true,
+      });
+      setLastImport(res);
+      onNotify(
+        'success',
+        `Импорт завершён (${res.mode})`,
+        `Прокси: ${res.proxies_imported}, новых акков: ${res.accounts_created}, обновлено: ${res.accounts_updated}, файлов сессий: ${res.files_restored}`
+      );
+      onSettingsUpdated();
+    } catch (err) {
+      onNotify(
+        'error',
+        'Ошибка импорта бэкапа',
+        err instanceof Error ? err.message : 'Некорректный JSON-файл'
+      );
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleInstallSkill = async () => {
+    setInstallingSkill(true);
+    try {
+      const res = await api.installSkill({ install_cli: true });
+      setSetupStatus(res.status);
+      const targets = Object.keys(res.installed_skills).join(', ');
+      onNotify(
+        'success',
+        'CLI и скилл установлены',
+        `Агенты: ${targets}${res.warnings?.length ? ` · ${res.warnings[0]}` : ''}`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Не удалось установить CLI и скилл',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setInstallingSkill(false);
+    }
+  };
+
+  const patchSetting = async (
+    key: string,
+    payload: Partial<AppSettings>,
+    successTitle: string
+  ) => {
+    setSavingKey(key);
+    try {
+      await api.patchSettings(payload);
+      onNotify('success', successTitle);
+      onSettingsUpdated();
+    } catch (err) {
+      onNotify(
+        'error',
+        'Не удалось сохранить настройку',
+        err instanceof Error ? err.message : undefined
+      );
+      if (settings) {
+        setSelectedPort(settings.router_port);
+        setIntervalMin(settings.auto_check_interval_min);
+      }
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const stats = router?.stats ?? {};
+  const isLive = Boolean(router && router.running && !router.fail_closed && router.active_alias);
+  const effectiveAliasMode = setupStatus?.aliasmode ?? aliasmode;
+
+  return (
+    <div className="space-y-4">
+      {/* Section 0: Backup & Migration (JSON) */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+              <HardDriveDownload className="w-3.5 h-3.5 text-[#34d399]" />
+            </div>
+            <div>
+              <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">
+                Перенос и бэкап (JSON)
+              </h3>
+              <p className="text-[11.5px] text-[#7c8594]">
+                Полный перенос аккаунтов, проксей, токенов (codex_auth + codex_home), чёрного списка и настроек в один файл
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportJson}
+              className="h-8 px-3.5 rounded-lg bg-[#22c58b]/15 hover:bg-[#22c58b]/25 border border-[#22c58b]/35 text-[12px] font-medium text-[#34d399] flex items-center gap-1.5 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Экспорт JSON</span>
+            </button>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => void handleImportFileChange(e)}
+            />
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => fileInputRef.current?.click()}
+              className="h-8 px-3.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.12] text-[12px] font-medium text-[#e6e8ec] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{importing ? 'Импорт...' : 'Импорт JSON'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-3.5">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-2 text-[12px]">
+              <span className="text-[#8a93a2]">Режим импорта:</span>
+              <div className="inline-flex rounded-lg bg-[#0b0c0f] border border-white/[0.08] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setImportMode('merge')}
+                  className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors ${
+                    importMode === 'merge'
+                      ? 'bg-[#1c212c] text-[#edf0f4]'
+                      : 'text-[#7c8594] hover:text-[#c7ceda]'
+                  }`}
+                >
+                  Merge (добавить / обновить)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportMode('replace')}
+                  className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors ${
+                    importMode === 'replace'
+                      ? 'bg-[#e55b5b]/20 text-[#f07575]'
+                      : 'text-[#7c8594] hover:text-[#c7ceda]'
+                  }`}
+                >
+                  Replace (заменить всё)
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4 flex-wrap text-[12px] text-[#c7ceda]">
+              <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={backupIncludeEnv}
+                  onChange={(e) => setBackupIncludeEnv(e.target.checked)}
+                  className="rounded border-white/20 bg-[#0b0c0f] accent-[#22c58b]"
+                />
+                <span>Включать / восстанавливать .env (Hero-SMS)</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={resetProfiles}
+                  onChange={(e) => setResetProfiles(e.target.checked)}
+                  className="rounded border-white/20 bg-[#0b0c0f] accent-[#22c58b]"
+                />
+                <span>Сбросить ID профилей AliasMode (для нового Mac)</span>
+              </label>
+            </div>
+          </div>
+
+          {lastImport && (
+            <div className="rounded-lg bg-[#22c58b]/10 border border-[#22c58b]/25 px-3.5 py-2.5 text-[12px] text-[#c9f3e2] flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#34d399] shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-medium text-[#34d399]">
+                  Последний импорт ({lastImport.mode}): прокси {lastImport.proxies_imported} · новых акков{' '}
+                  {lastImport.accounts_created} · обновлено {lastImport.accounts_updated} · файлов сессий{' '}
+                  {lastImport.files_restored} · ЧС {lastImport.blacklist_imported}
+                </div>
+                {lastImport.warnings.length > 0 && (
+                  <div className="text-[11px] text-[#f4d18c]">
+                    {lastImport.warnings.join(' · ')}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Section 0.5: CLI & AI Agent Skills */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+              <Bot className="w-3.5 h-3.5 text-[#8aa8c9]" />
+            </div>
+            <div>
+              <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">
+                CLI и скилл для AI-агентов (Antigravity / Codex)
+              </h3>
+              <p className="text-[11.5px] text-[#7c8594]">
+                Подключает глобальную команду <code className="text-[#c7ceda]">codex-mgr</code> и универсальный <code className="text-[#c7ceda]">SKILL.md</code> — агент сможет управлять аккаунтами из любого проекта
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={installingSkill}
+            onClick={() => void handleInstallSkill()}
+            className="h-8 px-3.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.12] text-[12px] font-medium text-[#e6e8ec] disabled:opacity-40 transition-colors"
+          >
+            {installingSkill ? 'Установка...' : 'Установить / обновить CLI и скилл'}
+          </button>
+        </div>
+
+        <div className="px-5 py-3.5 flex items-center justify-between gap-3 flex-wrap text-[12px]">
+          <div className="flex items-center gap-2 flex-wrap">
+            <StatusBadge
+              label="CLI (~/.local/bin/codex-mgr)"
+              ok={Boolean(setupStatus?.cli_installed)}
+            />
+            <StatusBadge
+              label="Antigravity"
+              ok={Boolean(setupStatus?.skills?.antigravity?.installed)}
+            />
+            <StatusBadge
+              label="Codex CLI"
+              ok={Boolean(setupStatus?.skills?.codex?.installed)}
+            />
+            {setupStatus?.skills?.claude?.installed && (
+              <StatusBadge label="Claude Code" ok />
+            )}
+            {setupStatus?.skills?.cursor?.installed && (
+              <StatusBadge label="Cursor" ok />
+            )}
+          </div>
+
+          {setupStatus && !setupStatus.cli_in_path && setupStatus.cli_installed && (
+            <div className="text-[11px] text-[#f4d18c]">
+              Добавьте <code className="px-1 py-0.5 rounded bg-[#0b0c0f]">export PATH="$HOME/.local/bin:$PATH"</code> в <code className="px-1 py-0.5 rounded bg-[#0b0c0f]">~/.zshrc</code>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Section 1: Embedded Proxy Router */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+              <Network className="w-3.5 h-3.5 text-[#8aa8c9]" />
+            </div>
+            <div>
+              <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">
+                Встроенный Proxy Router
+              </h3>
+              <p className="text-[11.5px] text-[#7c8594]">
+                Локальный HTTP/CONNECT роутер с мгновенным горячим переключением upstream и fail-closed защитой
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border ${
+              isLive
+                ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25'
+                : 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${isLive ? 'bg-[#22c58b]' : 'bg-[#e55b5b]'}`}
+            />
+            {isLive
+              ? `Активен (${router?.host}:${router?.port})`
+              : router?.running
+                ? `Fail-closed (:${router.port})`
+                : 'Остановлен'}
+          </span>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {/* Active Upstream info */}
+          <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.07] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+            <div className="text-[12px]">
+              <span className="text-[#7c8594]">Текущий upstream: </span>
+              {router?.active_alias ? (
+                <span className="font-medium text-[#e6e8ec]">
+                  {countryToFlag(router.upstream_country)} {router.active_alias}{' '}
+                  <span className="font-mono-num text-[#98a0ae]">
+                    ({router.upstream_masked || '—'})
+                  </span>
+                </span>
+              ) : (
+                <span className="text-[#f07575] font-medium">
+                  Не назначен — все соединения отклоняются (fail-closed)
+                </span>
+              )}
+            </div>
+            {router?.upstream_exit_ip && (
+              <span className="font-mono-num text-[11.5px] text-[#8a93a2]">
+                Exit IP: {router.upstream_exit_ip}
+              </span>
+            )}
+          </div>
+
+          {/* Telemetry grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <StatCell label="Всего запросов" value={String(stats.total_requests ?? 0)} />
+            <StatCell label="CONNECT" value={String(stats.connect_requests ?? 0)} />
+            <StatCell label="HTTP" value={String(stats.http_requests ?? 0)} />
+            <StatCell
+              label="Fail-closed"
+              value={String(stats.blocked_requests ?? 0)}
+              tone={(stats.blocked_requests ?? 0) > 0 ? 'coral' : 'neutral'}
+            />
+            <StatCell label="Отправлено (TX)" value={formatBytes(stats.bytes_tx)} />
+            <StatCell label="Получено (RX)" value={formatBytes(stats.bytes_rx)} />
+          </div>
+
+          {/* Port selection */}
+          <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-medium text-[#dce0e8]">Порт прокси-роутера</span>
+                {settings?.router_port != null &&
+                  settings.router_port !== 18088 &&
+                  settings.router_port !== 18080 && (
+                    <span className="px-1.5 py-0.5 rounded text-[10.5px] font-mono-num bg-white/[0.06] text-[#9fb7d3] border border-white/[0.09]">
+                      Текущий: :{settings.router_port} (кастомный)
+                    </span>
+                  )}
+              </div>
+              <button
+                type="button"
+                disabled={savingKey === 'router_port' || selectedPort === settings?.router_port}
+                onClick={() =>
+                  void patchSetting(
+                    'router_port',
+                    { router_port: selectedPort },
+                    `Порт роутера переключён на :${selectedPort}`
+                  )
+                }
+                className="h-7 px-3.5 rounded-lg bg-[#1c2632] hover:bg-[#243140] border border-[#6e8eb2]/40 text-[12px] font-medium text-[#edf2f8] disabled:opacity-40 transition-colors"
+              >
+                {savingKey === 'router_port' ? 'Переключение...' : 'Применить порт'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setSelectedPort(18088)}
+                className={`text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
+                  selectedPort === 18088
+                    ? 'bg-[#171a21] border-[#6e8eb2]/50 text-[#edf0f4]'
+                    : 'bg-[#0b0c0f]/70 border-white/[0.07] text-[#98a0ae] hover:border-white/[0.14]'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono-num text-[13px] font-semibold">18088</span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#22c58b]/12 text-[#34d399]">
+                    безопасный
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#7c8594]">
+                  Не конфликтует с внешними локальными прокси
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSelectedPort(18080)}
+                className={`text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
+                  selectedPort === 18080
+                    ? 'bg-[#171a21] border-[#e5a03b]/50 text-[#edf0f4]'
+                    : 'bg-[#0b0c0f]/70 border-white/[0.07] text-[#98a0ae] hover:border-white/[0.14]'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono-num text-[13px] font-semibold">18080</span>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#e5a03b]/14 text-[#f0b454]">
+                    основной
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#7c8594]">
+                  Стандартный порт (проверьте, что CodexProxyBridge остановлен)
+                </div>
+              </button>
+            </div>
+
+            {selectedPort === 18080 && (
+              <div className="rounded-lg bg-[#e5a03b]/10 border border-[#e5a03b]/25 px-3 py-2 flex items-center gap-2 text-[11.5px] text-[#f0be6d]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#e5a03b]" />
+                <span>
+                  При переключении на порт 18080 убедитесь, что сторонние процессы не занимают этот порт, иначе роутер откатится.
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: Behavior & Antifraud */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center gap-2.5">
+          <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+            <Shield className="w-3.5 h-3.5 text-[#8aa8c9]" />
+          </div>
+          <div>
+            <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">Поведение и антифрод</h3>
+            <p className="text-[11.5px] text-[#7c8594]">
+              Изоляция отпечатков, режим запуска браузера AliasMode и фоновый мониторинг
+            </p>
+          </div>
+        </div>
+
+        <div className="divide-y divide-white/[0.06]">
+          <ToggleRow
+            title="Изоляция installation_id при переключении"
+            description="Хранит отдельный installation_id в codex_home каждого аккаунта и подменяет его атомарно при свитче."
+            checked={Boolean(settings?.isolate_installation_id ?? true)}
+            busy={savingKey === 'isolate_installation_id'}
+            onChange={(val) =>
+              void patchSetting(
+                'isolate_installation_id',
+                { isolate_installation_id: val },
+                val ? 'Изоляция installation_id включена' : 'Изоляция installation_id отключена'
+              )
+            }
+          />
+
+          <ToggleRow
+            title="Теневой режим браузера (headless)"
+            description="Фоновые действия (Login, OAuth, 2FA) запускаются без окна. При появлении CAPTCHA / проверки окно автоматически переоткроется видимым (needs_human). Кнопка «Браузер» всегда открывает видимое окно."
+            checked={Boolean(settings?.headless_default ?? false)}
+            busy={savingKey === 'headless_default'}
+            onChange={(val) =>
+              void patchSetting(
+                'headless_default',
+                { headless_default: val },
+                val ? 'Теневой режим (headless) включён' : 'Видимый режим браузера по умолчанию'
+              )
+            }
+          />
+
+          <div className="px-5 py-3.5 space-y-3">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-0.5">
+                <div className="text-[12.5px] font-medium text-[#e6e8ec]">
+                  Фоновый read-only опрос квот (wham/usage)
+                </div>
+                <p className="text-[11.5px] text-[#7c8594] leading-relaxed">
+                  Периодически обновляет 5h/Weekly квоты для активных аккаунтов без рефреша токенов и без дёргания cooldown-аккаунтов.
+                </p>
+              </div>
+              <SwitchControl
+                checked={Boolean(settings?.auto_check_enabled ?? false)}
+                disabled={savingKey === 'auto_check_enabled'}
+                onChange={(val) =>
+                  void patchSetting(
+                    'auto_check_enabled',
+                    { auto_check_enabled: val },
+                    val ? 'Фоновый опрос квот включён' : 'Фоновый опрос квот отключён'
+                  )
+                }
+              />
+            </div>
+
+            <div
+              className={`flex items-center gap-2.5 transition-opacity ${
+                settings?.auto_check_enabled ? '' : 'opacity-45 pointer-events-none'
+              }`}
+            >
+              <label className="text-[12px] text-[#98a0ae]">Интервал (5–1440 мин):</label>
+              <input
+                type="number"
+                min={5}
+                max={1440}
+                disabled={!settings?.auto_check_enabled}
+                value={intervalMin}
+                onChange={(e) => setIntervalMin(Number(e.target.value))}
+                className="w-24 h-8 px-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] font-mono-num text-[12px] text-[#e6e8ec]"
+              />
+              <button
+                type="button"
+                disabled={
+                  !settings?.auto_check_enabled ||
+                  savingKey === 'auto_check_interval_min' ||
+                  intervalMin === settings?.auto_check_interval_min ||
+                  intervalMin < 5 ||
+                  intervalMin > 1440
+                }
+                onClick={() =>
+                  void patchSetting(
+                    'auto_check_interval_min',
+                    { auto_check_interval_min: intervalMin },
+                    `Интервал опроса: ${intervalMin} мин`
+                  )
+                }
+                className="h-8 px-3 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[12px] text-[#d6dce6] disabled:opacity-40 transition-colors"
+              >
+                Сохранить
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: Hero-SMS */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+            <Smartphone className="w-4 h-4 text-[#8aa8c9]" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">Hero-SMS</h3>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium border ${
+                  herosms?.configured
+                    ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25'
+                    : 'bg-white/[0.05] text-[#8a93a2] border-white/[0.08]'
+                }`}
+              >
+                {herosms?.configured ? 'API ключ задан' : 'Ключ не задан (.env)'}
+              </span>
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-[#7c8594]">
+              {herosms?.error
+                ? `Ошибка запроса: ${herosms.error}`
+                : 'Используется для автоматической привязки номеров OpenAI (сервис dr)'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div className="text-right">
+            <div className="text-[10.5px] uppercase tracking-[0.05em] text-[#7c8594]">Баланс</div>
+            <div className="font-mono-num text-[17px] font-semibold text-[#edf0f4]">
+              {herosms?.configured && herosms.balance !== null
+                ? `$${herosms.balance.toFixed(2)}`
+                : '—'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={refreshingBalance || !herosms?.configured}
+            onClick={onRefreshBalance}
+            className="h-8 px-3 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[12px] text-[#d6dce6] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshingBalance ? 'animate-spin' : ''}`} />
+            <span>Обновить баланс</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Section 4: AliasMode status */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] px-5 py-4 flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+            <Globe className="w-4 h-4 text-[#8aa8c9]" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">AliasMode (браузер)</h3>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium border ${
+                  effectiveAliasMode?.available
+                    ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25'
+                    : 'bg-white/[0.05] text-[#8a93a2] border-white/[0.08]'
+                }`}
+              >
+                {effectiveAliasMode?.available ? 'Подключён' : 'Не запущен / не установлен'}
+              </span>
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-[#7c8594]">
+              Не обязателен для переключения аккаунтов Codex, роутера и проверки квот; нужен только для браузерного входа, 2FA и смены кредов.
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          disabled={checkingAliasMode}
+          onClick={() => void loadSetupStatus(true)}
+          className="h-8 px-3 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[12px] text-[#d6dce6] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${checkingAliasMode ? 'animate-spin' : ''}`} />
+          <span>Проверить</span>
+        </button>
+      </section>
+    </div>
+  );
+}
+
+function StatusBadge({ label, ok }: { label: string; ok: boolean }) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium border ${
+        ok
+          ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25'
+          : 'bg-white/[0.04] text-[#8a93a2] border-white/[0.08]'
+      }`}
+    >
+      <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-[#22c58b]' : 'bg-[#6b7280]'}`} />
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function StatCell({
+  label,
+  value,
+  tone = 'neutral',
+}: {
+  label: string;
+  value: string;
+  tone?: 'neutral' | 'coral';
+}) {
+  return (
+    <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3 py-2">
+      <div className="text-[10px] uppercase tracking-[0.05em] text-[#7c8594] truncate">{label}</div>
+      <div
+        className={`mt-1 font-mono-num text-[14px] font-semibold ${
+          tone === 'coral' ? 'text-[#f07575]' : 'text-[#e6e8ec]'
+        }`}
+      >
+        {value}
+      </div>
+    </div>
+  );
+}
+
+function SwitchControl({
+  checked,
+  disabled,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (val: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors ${
+        checked
+          ? 'bg-[#22c58b]/85 border-[#22c58b]'
+          : 'bg-[#1d212b] border-white/[0.12]'
+      } disabled:opacity-50`}
+    >
+      <span
+        className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow transform transition-transform mt-[1px] ${
+          checked ? 'translate-x-[17px]' : 'translate-x-[1px]'
+        }`}
+      />
+    </button>
+  );
+}
+
+function ToggleRow({
+  title,
+  description,
+  checked,
+  busy,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  busy?: boolean;
+  onChange: (val: boolean) => void;
+}) {
+  return (
+    <div className="px-5 py-3.5 flex items-start justify-between gap-4">
+      <div className="space-y-0.5">
+        <div className="text-[12.5px] font-medium text-[#e6e8ec]">{title}</div>
+        <p className="text-[11.5px] text-[#7c8594] leading-relaxed">{description}</p>
+      </div>
+      <SwitchControl checked={checked} disabled={busy} onChange={onChange} />
+    </div>
+  );
+}

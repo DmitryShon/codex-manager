@@ -1,0 +1,894 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRightLeft,
+  Check,
+  Clock,
+  Copy,
+  Globe,
+  KeyRound,
+  LogIn,
+  LogOut,
+  MailCheck,
+  Monitor,
+  MoreHorizontal,
+  Phone,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Snowflake,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import {
+  copyToClipboard,
+  countryToFlag,
+  formatLatencyMs,
+  formatRemainingSeconds,
+  secondsUntilIso,
+} from '../api';
+import type { AccountItem, OverviewResponse } from '../types';
+
+export type AccountFilter = 'all' | 'ready' | 'cooldown_jail' | 'new' | 'deactivated';
+
+interface Props {
+  overview: OverviewResponse | null;
+  searchQuery: string;
+  filter: AccountFilter;
+  onFilterChange: (f: AccountFilter) => void;
+  switchingAlias: string | null;
+  refreshingBalance: boolean;
+  onRefreshBalance: () => void;
+  onSwitch: (acc: AccountItem) => void;
+  onRunAction: (alias: string, action: string, payload?: Record<string, unknown>) => void;
+  onOpen2FA: (alias: string) => void;
+  onOpenProxyPicker: (acc: AccountItem) => void;
+  onRequestDelete: (acc: AccountItem, defaultBlacklist: boolean) => void;
+  onOpenAddModal: () => void;
+  onNotify: (tone: 'success' | 'info' | 'warning' | 'error', title: string, description?: string) => void;
+}
+
+const STATUS_META: Record<
+  string,
+  { label: string; badge: string; dot: string }
+> = {
+  codex_ready: {
+    label: 'codex_ready',
+    badge: 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25',
+    dot: 'bg-[#22c58b]',
+  },
+  logged_in: {
+    label: 'logged_in',
+    badge: 'bg-[#6e8eb2]/15 text-[#9bc0e6] border-[#6e8eb2]/30',
+    dot: 'bg-[#7fa3cb]',
+  },
+  email_change_ready: {
+    label: 'email_ready',
+    badge: 'bg-[#22c58b]/12 text-[#5eead4] border-[#22c58b]/25',
+    dot: 'bg-[#2dd4bf]',
+  },
+  cooldown: {
+    label: 'cooldown',
+    badge: 'bg-[#e5a03b]/14 text-[#f0b454] border-[#e5a03b]/30',
+    dot: 'bg-[#e5a03b]',
+  },
+  jailed_403: {
+    label: 'jailed_403',
+    badge: 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30',
+    dot: 'bg-[#e55b5b]',
+  },
+  session_expired: {
+    label: 'expired',
+    badge: 'bg-[#e5a03b]/12 text-[#e8b468] border-[#e5a03b]/25',
+    dot: 'bg-[#e5a03b]',
+  },
+  new: {
+    label: 'new',
+    badge: 'bg-white/[0.06] text-[#aeb6c4] border-white/[0.1]',
+    dot: 'bg-[#8a93a2]',
+  },
+  deactivated: {
+    label: 'deactivated',
+    badge: 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30',
+    dot: 'bg-[#e55b5b]',
+  },
+};
+
+function quotaBarColor(pct: number): string {
+  if (pct >= 85) return 'bg-[#e55b5b]';
+  if (pct >= 60) return 'bg-[#e5a03b]';
+  return 'bg-[#22c58b]';
+}
+
+function latencyTone(ms: number | null, jailStatus: string | null): string {
+  if (jailStatus === 'jailed_403') return 'text-[#f07575] bg-[#e55b5b]/12 border-[#e55b5b]/25';
+  if (jailStatus === 'throttled_suspect' || (ms !== null && ms >= 4500)) {
+    return 'text-[#f0b454] bg-[#e5a03b]/12 border-[#e5a03b]/25';
+  }
+  if (ms !== null && ms >= 2500) {
+    return 'text-[#e8c170] bg-[#e5a03b]/10 border-[#e5a03b]/20';
+  }
+  return 'text-[#34d399] bg-[#22c58b]/10 border-[#22c58b]/20';
+}
+
+interface MenuAnchor {
+  account: AccountItem;
+  top: number;
+  left: number;
+  openUp: boolean;
+}
+
+export function AccountsView({
+  overview,
+  searchQuery,
+  filter,
+  onFilterChange,
+  switchingAlias,
+  refreshingBalance,
+  onRefreshBalance,
+  onSwitch,
+  onRunAction,
+  onOpen2FA,
+  onOpenProxyPicker,
+  onRequestDelete,
+  onOpenAddModal,
+  onNotify,
+}: Props) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [copiedEmailAlias, setCopiedEmailAlias] = useState<string | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!menuAnchor) return;
+    const close = (e: MouseEvent) => {
+      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+      setMenuAnchor(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuAnchor(null);
+    };
+    const onScroll = () => setMenuAnchor(null);
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [menuAnchor]);
+
+  const accounts = overview?.accounts ?? [];
+  const activeAccount = accounts.find((a) => a.is_active) ?? null;
+  const readyCount = accounts.filter((a) => a.status === 'codex_ready').length;
+  const problemCount = accounts.filter(
+    (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown
+  ).length;
+  const freeGoodWarnCount = overview
+    ? overview.proxy_summary.free
+    : 0;
+  const herosms = overview?.herosms;
+  const router = overview?.router;
+
+  const filterCounts = useMemo(() => {
+    return {
+      all: accounts.length,
+      ready: accounts.filter((a) => a.status === 'codex_ready').length,
+      cooldown_jail: accounts.filter(
+        (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown
+      ).length,
+      new: accounts.filter((a) => a.status === 'new' || a.status === 'logged_in').length,
+      deactivated: accounts.filter(
+        (a) => a.status === 'deactivated' || a.status === 'session_expired'
+      ).length,
+    };
+  }, [accounts]);
+
+  const filteredAccounts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return accounts
+      .filter((a) => {
+        if (filter === 'ready' && a.status !== 'codex_ready') return false;
+        if (
+          filter === 'cooldown_jail' &&
+          !(a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown)
+        ) {
+          return false;
+        }
+        if (filter === 'new' && a.status !== 'new' && a.status !== 'logged_in') return false;
+        if (
+          filter === 'deactivated' &&
+          a.status !== 'deactivated' &&
+          a.status !== 'session_expired'
+        ) {
+          return false;
+        }
+        if (!q) return true;
+        const country = a.proxy_info?.country?.toLowerCase() ?? '';
+        const host = a.proxy_info?.host?.toLowerCase() ?? '';
+        return (
+          a.alias.toLowerCase().includes(q) ||
+          a.email.toLowerCase().includes(q) ||
+          country.includes(q) ||
+          host.includes(q) ||
+          (a.status?.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .sort((a, b) => {
+        if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
+        return a.alias.localeCompare(b.alias, undefined, { numeric: true });
+      });
+  }, [accounts, filter, searchQuery]);
+
+  const handleCopyEmail = async (acc: AccountItem) => {
+    const ok = await copyToClipboard(acc.email);
+    if (ok) {
+      setCopiedEmailAlias(acc.alias);
+      onNotify('info', 'Email скопирован', acc.email);
+      window.setTimeout(() => setCopiedEmailAlias((prev) => (prev === acc.alias ? null : prev)), 1500);
+    }
+  };
+
+  const openMoreMenu = (e: React.MouseEvent<HTMLButtonElement>, acc: AccountItem) => {
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuWidth = 244;
+    const estimatedHeight = 420;
+    const openUp = window.innerHeight - rect.bottom < estimatedHeight;
+    const left = Math.max(12, Math.min(window.innerWidth - menuWidth - 12, rect.right - menuWidth));
+    const top = openUp ? rect.top - 6 : rect.bottom + 6;
+    setMenuAnchor((prev) =>
+      prev && prev.account.alias === acc.alias ? null : { account: acc, top, left, openUp }
+    );
+  };
+
+  const filterPills: Array<{ id: AccountFilter; label: string; count: number }> = [
+    { id: 'all', label: 'Все', count: filterCounts.all },
+    { id: 'ready', label: 'Готовы', count: filterCounts.ready },
+    { id: 'cooldown_jail', label: 'Отлёга / Jail', count: filterCounts.cooldown_jail },
+    { id: 'new', label: 'Новые', count: filterCounts.new },
+    { id: 'deactivated', label: 'Деактивированы', count: filterCounts.deactivated },
+  ];
+
+  return (
+    <div className="space-y-4">
+      {/* Compact KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div className="rounded-xl bg-[#111318] border border-white/[0.07] px-3.5 py-2.5">
+          <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+            Активный аккаунт
+          </div>
+          <div className="mt-1.5 h-[22px] flex items-baseline justify-between gap-2">
+            {activeAccount ? (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[15px] leading-none">
+                  {activeAccount.proxy_info?.country_flag ||
+                    countryToFlag(router?.upstream_country)}
+                </span>
+                <span className="text-[16px] font-semibold text-[#34d399] leading-none truncate">
+                  {activeAccount.alias}
+                </span>
+              </div>
+            ) : (
+              <span className="text-[14px] font-medium text-[#e57373] leading-none">Не выбран</span>
+            )}
+            <span className="font-mono-num text-[11px] text-[#7c8594] shrink-0">
+              :{router?.port ?? 18088}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#111318] border border-white/[0.07] px-3.5 py-2.5">
+          <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+            Живых (codex_ready)
+          </div>
+          <div className="mt-1.5 h-[22px] flex items-baseline gap-1.5">
+            <span className="font-mono-num text-[18px] font-semibold text-[#34d399] leading-none">
+              {readyCount}
+            </span>
+            <span className="font-mono-num text-[11.5px] text-[#626b7a]">
+              из {accounts.length}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#111318] border border-white/[0.07] px-3.5 py-2.5">
+          <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+            В отлёге / Jail
+          </div>
+          <div className="mt-1.5 h-[22px] flex items-baseline gap-1.5">
+            <span
+              className={`font-mono-num text-[18px] font-semibold leading-none ${
+                problemCount > 0 ? 'text-[#f0b454]' : 'text-[#cfd5df]'
+              }`}
+            >
+              {problemCount}
+            </span>
+            <span className="text-[11px] text-[#626b7a]">пауза</span>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#111318] border border-white/[0.07] px-3.5 py-2.5">
+          <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+            Свободных прокси
+          </div>
+          <div className="mt-1.5 h-[22px] flex items-baseline justify-between gap-2">
+            <span className="font-mono-num text-[18px] font-semibold text-[#e6e8ec] leading-none">
+              {freeGoodWarnCount}
+            </span>
+            {overview && (
+              <span className="font-mono-num text-[10.5px] text-[#7c8594]">
+                <span className="text-[#34d399]">{overview.proxy_summary.good}g</span>
+                {' / '}
+                <span className="text-[#f0b454]">{overview.proxy_summary.warn}w</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#111318] border border-white/[0.07] px-3.5 py-2.5">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+              Hero-SMS
+            </span>
+            <button
+              type="button"
+              disabled={refreshingBalance}
+              onClick={onRefreshBalance}
+              title="Обновить баланс Hero-SMS"
+              className="text-[#626b7a] hover:text-[#e6e8ec] transition-colors"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshingBalance ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+          <div className="mt-1.5 h-[22px] flex items-baseline gap-1.5">
+            {herosms?.configured ? (
+              herosms.balance !== null ? (
+                <span className="font-mono-num text-[18px] font-semibold text-[#e6e8ec] leading-none">
+                  ${herosms.balance.toFixed(2)}
+                </span>
+              ) : (
+                <span className="text-[12px] text-[#f0b454]" title={herosms.error || undefined}>
+                  Ошибка
+                </span>
+              )
+            ) : (
+              <span className="text-[12px] text-[#626b7a]">Не настроен</span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Filter pills */}
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {filterPills.map((pill) => {
+            const active = filter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => onFilterChange(pill.id)}
+                className={`h-7 px-2.5 rounded-lg text-[12px] font-medium flex items-center gap-1.5 border transition-colors ${
+                  active
+                    ? 'bg-[#171a21] border-[#6e8eb2]/45 text-[#eef0f4]'
+                    : 'bg-transparent border-white/[0.06] text-[#8a93a2] hover:text-[#dce0e8] hover:bg-white/[0.03]'
+                }`}
+              >
+                <span>{pill.label}</span>
+                <span
+                  className={`font-mono-num text-[10.5px] px-1 rounded ${
+                    active ? 'bg-white/[0.08] text-[#dce0e8]' : 'text-[#626b7a]'
+                  }`}
+                >
+                  {pill.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="text-[11.5px] text-[#626b7a] font-mono-num">
+          Показано: {filteredAccounts.length}
+        </div>
+      </div>
+
+      {/* Accounts list */}
+      {filteredAccounts.length === 0 ? (
+        <div className="rounded-xl bg-[#111318] border border-white/[0.07] py-14 px-6 text-center">
+          <div className="text-[14px] font-medium text-[#d5dae2]">
+            {accounts.length === 0 ? 'В базе пока нет аккаунтов' : 'Нет аккаунтов по текущему фильтру'}
+          </div>
+          <p className="mt-1 text-[12px] text-[#7c8594]">
+            {accounts.length === 0
+              ? 'Добавьте первый аккаунт вручную или загрузите пачкой с привязкой otpauth://.'
+              : 'Попробуйте сбросить фильтр статуса или поисковый запрос.'}
+          </p>
+          {accounts.length === 0 && (
+            <button
+              type="button"
+              onClick={onOpenAddModal}
+              className="mt-4 h-8 px-3.5 rounded-lg bg-[#232b37] hover:bg-[#2a3444] border border-[#6e8eb2]/40 text-[12.5px] font-medium text-[#edf2f8] inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Добавить аккаунт</span>
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {filteredAccounts.map((acc) => {
+            const st = STATUS_META[acc.status] ?? {
+              label: acc.status,
+              badge: 'bg-white/[0.06] text-[#aeb6c4] border-white/[0.1]',
+              dot: 'bg-[#8a93a2]',
+            };
+            const cdRemaining = acc.cooldown_until
+              ? secondsUntilIso(acc.cooldown_until, nowMs)
+              : 0;
+            const emailRemaining =
+              acc.email_change_waiting && acc.email_change_after
+                ? secondsUntilIso(acc.email_change_after, nowMs)
+                : 0;
+            const isDeactivated = acc.status === 'deactivated';
+            const isSwitching = switchingAlias === acc.alias;
+            const pInfo = acc.proxy_info;
+
+            return (
+              <div
+                key={acc.alias}
+                className={`relative rounded-xl border transition-colors px-3.5 py-2.5 ${
+                  acc.is_active
+                    ? 'bg-[#121716] border-[#22c58b]/40 shadow-[inset_2px_0_0_#22c58b]'
+                    : 'bg-[#111318] border-white/[0.07] hover:border-white/[0.13]'
+                }`}
+              >
+                <div className="grid grid-cols-1 xl:grid-cols-[minmax(270px,1.5fr)_minmax(170px,0.9fr)_minmax(158px,0.8fr)_auto] gap-2.5 items-center">
+                  {/* Column 1: Identity */}
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
+                      <span className="text-[13.5px] font-semibold text-[#f0f2f6] tracking-[-0.01em] shrink-0">
+                        {acc.alias}
+                      </span>
+                      {acc.is_active && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-[0.04em] bg-[#22c58b]/18 text-[#34d399] border border-[#22c58b]/35 shrink-0">
+                          АКТИВЕН
+                        </span>
+                      )}
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border shrink-0 ${st.badge}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                        {st.label}
+                      </span>
+                      {acc.plan_type && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-[0.04em] bg-white/[0.06] text-[#c7cdd8] border border-white/[0.08] shrink-0">
+                          {acc.plan_type}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-nowrap text-[11.5px] min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyEmail(acc)}
+                        title={`Скопировать email: ${acc.email}`}
+                        className="inline-flex items-center gap-1 text-[#98a0ae] hover:text-[#e6e8ec] transition-colors min-w-0 max-w-[190px]"
+                      >
+                        <span className="truncate">{acc.email}</span>
+                        {copiedEmailAlias === acc.alias ? (
+                          <Check className="w-3 h-3 text-[#22c58b] shrink-0" />
+                        ) : (
+                          <Copy className="w-3 h-3 opacity-50 shrink-0" />
+                        )}
+                      </button>
+
+                      {acc.phone && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10.5px] text-[#7c8594] font-mono-num shrink-0"
+                          title={`Телефон: ${acc.phone}`}
+                        >
+                          <Smartphone className="w-3 h-3" />
+                        </span>
+                      )}
+
+                      {cdRemaining > 0 && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5a03b]/12 text-[#f0b454] border border-[#e5a03b]/25 font-mono-num text-[10.5px] shrink-0 whitespace-nowrap">
+                          <Clock className="w-2.5 h-2.5" />
+                          {formatRemainingSeconds(cdRemaining)}
+                        </span>
+                      )}
+
+                      {acc.email_change_ready ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#34d399] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap">
+                          Email ✓
+                        </span>
+                      ) : emailRemaining > 0 ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] text-[#98a0ae] border border-white/[0.08] font-mono-num text-[10.5px] shrink-0 whitespace-nowrap"
+                          title="Доступность смены email (окно 24ч)"
+                        >
+                          24ч: {formatRemainingSeconds(emailRemaining)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {/* Column 2: Quotas & Probe latency */}
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <div className="flex items-center justify-between text-[10.5px]">
+                          <span className="text-[#7c8594]">5h</span>
+                          <span className="font-mono-num text-[#cfd5df]">
+                            {acc.quota_5h_used_pct != null
+                              ? `${Math.round(acc.quota_5h_used_pct)}%`
+                              : '—'}
+                          </span>
+                        </div>
+                        <div className="mt-1 h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              acc.quota_5h_used_pct != null
+                                ? quotaBarColor(acc.quota_5h_used_pct)
+                                : 'bg-transparent'
+                            }`}
+                            style={{
+                              width: `${Math.max(0, Math.min(100, acc.quota_5h_used_pct ?? 0))}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between text-[10.5px]">
+                          <span className="text-[#7c8594]">Weekly</span>
+                          <span className="font-mono-num text-[#cfd5df]">
+                            {acc.quota_weekly_used_pct != null
+                              ? `${Math.round(acc.quota_weekly_used_pct)}%`
+                              : '—'}
+                          </span>
+                        </div>
+                        <div className="mt-1 h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              acc.quota_weekly_used_pct != null
+                                ? quotaBarColor(acc.quota_weekly_used_pct)
+                                : 'bg-transparent'
+                            }`}
+                            style={{
+                              width: `${Math.max(0, Math.min(100, acc.quota_weekly_used_pct ?? 0))}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden text-[10.5px]">
+                      {acc.last_probe_latency_ms != null || acc.last_jail_status ? (
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono-num min-w-0 max-w-full ${latencyTone(
+                            acc.last_probe_latency_ms,
+                            acc.last_jail_status
+                          )}`}
+                          title={
+                            [
+                              acc.last_jail_status ? `jail: ${acc.last_jail_status}` : null,
+                              acc.last_diagnosis ? `диагноз: ${acc.last_diagnosis}` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' | ') || undefined
+                          }
+                        >
+                          <Activity className="w-2.5 h-2.5 shrink-0" />
+                          <span className="shrink-0">{formatLatencyMs(acc.last_probe_latency_ms)}</span>
+                          {acc.last_jail_status && acc.last_jail_status !== 'ok' && (
+                            <span className="opacity-90 truncate">· {acc.last_jail_status}</span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-[#7c8594]">Проба не запускалась</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Column 3: Proxy chip */}
+                  <div className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenProxyPicker(acc)}
+                      title="Нажмите, чтобы сменить прокси аккаунта"
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#0b0c0f]/80 hover:bg-[#171a21] border border-white/[0.06] hover:border-white/[0.14] transition-colors"
+                    >
+                      {pInfo ? (
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#dce0e8] min-w-0">
+                              <span className="leading-none">{pInfo.country_flag}</span>
+                              <span className="font-mono-num">{pInfo.country || '??'}</span>
+                              {pInfo.verdict === 'warn' && (
+                                <span className="px-1 py-[1px] rounded text-[9.5px] font-semibold bg-[#e5a03b]/16 text-[#f0b454]">
+                                  warn
+                                </span>
+                              )}
+                              {(pInfo.verdict === 'burned' || pInfo.verdict === 'dead') && (
+                                <span className="px-1 py-[1px] rounded text-[9.5px] font-semibold bg-[#e55b5b]/16 text-[#f07575]">
+                                  {pInfo.verdict}
+                                </span>
+                              )}
+                            </span>
+                            <span className="font-mono-num text-[10.5px] text-[#7c8594] shrink-0">
+                              {formatLatencyMs(pInfo.openai_latency_ms)}
+                            </span>
+                          </div>
+                          <div className="font-mono-num text-[10.5px] text-[#7c8594] truncate">
+                            {pInfo.host}:{pInfo.port}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 text-[11.5px] text-[#e5a03b]">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Назначить прокси</span>
+                        </div>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Column 4: Primary actions */}
+                  <div className="flex items-center gap-1.5 flex-nowrap xl:justify-end">
+                    <button
+                      type="button"
+                      disabled={isDeactivated || isSwitching || acc.is_active}
+                      onClick={() => onSwitch(acc)}
+                      className={`h-7 min-w-[106px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 ${
+                        acc.is_active
+                          ? 'bg-[#22c58b]/14 border-[#22c58b]/30 text-[#34d399] cursor-default'
+                          : isDeactivated
+                            ? 'bg-white/[0.03] border-white/[0.06] text-[#555e6d] cursor-not-allowed'
+                            : 'bg-[#1c2632] hover:bg-[#243140] border-[#6e8eb2]/40 text-[#e9f0f8]'
+                      }`}
+                    >
+                      <ArrowRightLeft className="w-3 h-3 shrink-0" />
+                      <span>
+                        {isSwitching
+                          ? '...'
+                          : acc.is_active
+                            ? 'Активен'
+                            : 'Переключить'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onRunAction(acc.alias, 'open', { headless: false })}
+                      title="Открыть видимое окно браузера AliasMode"
+                      className="h-7 px-2 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.08] text-[11.5px] text-[#c7cdd8] flex items-center gap-1 transition-colors shrink-0"
+                    >
+                      <Monitor className="w-3 h-3 text-[#8aa8c9]" />
+                      <span>Браузер</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onRunAction(acc.alias, 'check')}
+                      title="Проверить квоты (read-only wham/usage)"
+                      className="h-7 px-2 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.08] text-[11.5px] text-[#c7cdd8] flex items-center gap-1 transition-colors shrink-0"
+                    >
+                      <Sparkles className="w-3 h-3 text-[#8aa8c9]" />
+                      <span>Квоты</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onRunAction(acc.alias, 'probe-jail')}
+                      title="Проверить на capacity jail (probe-jail)"
+                      className="h-7 px-2 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.08] text-[11.5px] text-[#c7cdd8] flex items-center gap-1 transition-colors shrink-0"
+                    >
+                      <ShieldCheck className="w-3 h-3 text-[#8aa8c9]" />
+                      <span>Jail</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!acc.has_totp}
+                      onClick={() => acc.has_totp && onOpen2FA(acc.alias)}
+                      title={acc.has_totp ? 'Показать 2FA код и QR' : '2FA не привязан'}
+                      className={`h-7 w-[52px] justify-center rounded-lg border text-[11.5px] flex items-center gap-1 transition-colors shrink-0 ${
+                        acc.has_totp
+                          ? 'bg-[#171a21] hover:bg-[#1f242e] border-white/[0.08] text-[#c7cdd8]'
+                          : 'bg-white/[0.02] border-white/[0.05] text-[#4c5563] cursor-not-allowed opacity-50'
+                      }`}
+                    >
+                      <KeyRound className={`w-3 h-3 ${acc.has_totp ? 'text-[#22c58b]' : 'text-[#4c5563]'}`} />
+                      <span>2FA</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => openMoreMenu(e, acc)}
+                      title="Дополнительные действия"
+                      className={`h-7 w-7 rounded-lg border flex items-center justify-center transition-colors shrink-0 ${
+                        menuAnchor?.account.alias === acc.alias
+                          ? 'bg-[#222733] border-[#6e8eb2]/50 text-[#edf0f4]'
+                          : 'bg-[#171a21] hover:bg-[#1f242e] border-white/[0.08] text-[#98a0ae] hover:text-[#edf0f4]'
+                      }`}
+                    >
+                      <MoreHorizontal className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Portal Popover Menu for "Ещё" (•••) */}
+      {menuAnchor &&
+        createPortal(
+          <div
+            ref={menuRef}
+            style={{
+              position: 'fixed',
+              left: `${menuAnchor.left}px`,
+              top: menuAnchor.openUp ? undefined : `${menuAnchor.top}px`,
+              bottom: menuAnchor.openUp ? `${window.innerHeight - menuAnchor.top}px` : undefined,
+            }}
+            className="z-50 w-[244px] max-h-[calc(100vh-24px)] overflow-y-auto rounded-xl bg-[#161921] border border-white/[0.12] shadow-[0_18px_48px_rgba(0,0,0,0.75)] py-1.5 text-[12px] animate-modal"
+          >
+            <div className="px-3 py-1 text-[11px] font-mono-num font-semibold text-[#7c8594]">
+              {menuAnchor.account.alias}
+            </div>
+
+            <MenuBtn
+              icon={LogIn}
+              label="Войти (Login)"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'login');
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={ShieldCheck}
+              label="Codex OAuth"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'codex-auth');
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={LogOut}
+              label="Сбросить сессии (Log out all)"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'logout-all');
+                setMenuAnchor(null);
+              }}
+            />
+
+            <div className="my-1 border-t border-white/[0.07]" />
+
+            <MenuBtn
+              icon={MailCheck}
+              label="Проверить смену email"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'check-email-ready');
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={KeyRound}
+              label="Сменить 2FA"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'rotate-2fa');
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={Phone}
+              label="Привязать телефон"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'bind-phone');
+                setMenuAnchor(null);
+              }}
+            />
+
+            <div className="my-1 border-t border-white/[0.07]" />
+
+            {menuAnchor.account.in_cooldown ? (
+              <MenuBtn
+                icon={Snowflake}
+                label="Снять Cooldown"
+                tone="live"
+                onClick={() => {
+                  onRunAction(menuAnchor.account.alias, 'clear-cooldown');
+                  setMenuAnchor(null);
+                }}
+              />
+            ) : (
+              <MenuBtn
+                icon={Clock}
+                label="Поставить Cooldown (24ч)"
+                tone="amber"
+                onClick={() => {
+                  onRunAction(menuAnchor.account.alias, 'cooldown', { hours: 24 });
+                  setMenuAnchor(null);
+                }}
+              />
+            )}
+
+            <MenuBtn
+              icon={Globe}
+              label="Сменить прокси"
+              onClick={() => {
+                onOpenProxyPicker(menuAnchor.account);
+                setMenuAnchor(null);
+              }}
+            />
+
+            <div className="my-1 border-t border-white/[0.07]" />
+
+            <MenuBtn
+              icon={Trash2}
+              label="Удалить"
+              tone="danger"
+              onClick={() => {
+                onRequestDelete(menuAnchor.account, false);
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={ShieldAlert}
+              label="Удалить + Чёрный список"
+              tone="danger"
+              onClick={() => {
+                onRequestDelete(menuAnchor.account, true);
+                setMenuAnchor(null);
+              }}
+            />
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+}
+
+function MenuBtn({
+  icon: Icon,
+  label,
+  tone = 'default',
+  onClick,
+}: {
+  icon: typeof LogIn;
+  label: string;
+  tone?: 'default' | 'live' | 'amber' | 'danger';
+  onClick: () => void;
+}) {
+  const toneCls =
+    tone === 'danger'
+      ? 'text-[#f07575] hover:bg-[#e55b5b]/12'
+      : tone === 'amber'
+        ? 'text-[#f0b454] hover:bg-[#e5a03b]/12'
+        : tone === 'live'
+          ? 'text-[#34d399] hover:bg-[#22c58b]/12'
+          : 'text-[#d0d5df] hover:bg-white/[0.06]';
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`w-full px-3 py-1.5 text-left flex items-center gap-2 transition-colors ${toneCls}`}
+    >
+      <Icon className="w-3.5 h-3.5 shrink-0 opacity-85" />
+      <span className="truncate">{label}</span>
+    </button>
+  );
+}

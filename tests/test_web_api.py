@@ -1,0 +1,716 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from codex_mgr.config import Settings, account_dir, ensure_data_dirs
+from codex_mgr.db import VaultDB
+from codex_mgr.oauth import save_codex_auth_files
+from codex_mgr.router import InMemoryProxyRouter
+from codex_mgr.web.api import create_app
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    data_dir = tmp_path / "data"
+    s = Settings(
+        root_dir=tmp_path,
+        data_dir=data_dir,
+        db_path=data_dir / "vault.db",
+        proxies_file=data_dir / "proxies.txt",
+        accounts_dir=data_dir / "accounts",
+        aliasmode_api_url="http://127.0.0.1:50400",
+        herosms_api_key="SECRET_HEROSMS_KEY_SHOULD_NEVER_LEAK",
+        herosms_countries=[4, 16, 10, 52],
+        app_settings_path=data_dir / "app_settings.json",
+    )
+    ensure_data_dirs(s)
+    return s
+
+
+def _seed_db(settings: Settings) -> VaultDB:
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+    p1 = db.upsert_proxy(
+        raw_url="http://proxyuser:SUPER_SECRET_PROXY_PASS@10.0.0.1:8000",
+        host="10.0.0.1",
+        port=8000,
+        username="proxyuser",
+        password="SUPER_SECRET_PROXY_PASS",
+        exit_ip="198.51.100.1",
+        country="US",
+        timezone_name="America/New_York",
+        is_hosting=False,
+        openai_latency_ms=320,
+        verdict="good",
+        verdict_reason="ok",
+    )
+    p2 = db.upsert_proxy(
+        raw_url="http://proxyuser2:ANOTHER_PROXY_PASS@10.0.0.2:8001",
+        host="10.0.0.2",
+        port=8001,
+        username="proxyuser2",
+        password="ANOTHER_PROXY_PASS",
+        exit_ip="198.51.100.2",
+        country="DE",
+        timezone_name="Europe/Berlin",
+        is_hosting=True,
+        openai_latency_ms=540,
+        verdict="warn",
+        verdict_reason="datacenter_ip",
+    )
+    db.create_account(
+        alias="acc01",
+        email="alpha@example.com",
+        password="MY_ULTRA_SECRET_PASSWORD_1",
+        proxy_id=p1,
+        totp_secret="JBSWY3DPEHPK3PXPJBSWY3DP",
+        aliasmode_profile_id="prof_01",
+    )
+    db.update_account("acc01", status="codex_ready", plan_type="plus", quota_5h_used_pct=12.0, quota_weekly_used_pct=25.0)
+    save_codex_auth_files(
+        account_dir(settings, "acc01"),
+        {
+            "access_token": "SECRET_ACCESS_TOKEN_1",
+            "refresh_token": "SECRET_REFRESH_TOKEN_1",
+            "id_token": "SECRET_ID_TOKEN_1",
+            "account_id": "acct-uuid-1",
+        },
+    )
+
+    db.create_account(
+        alias="acc02",
+        email="beta@example.com",
+        password="MY_ULTRA_SECRET_PASSWORD_2",
+        proxy_id=p2,
+        totp_secret="MFRGGZDFMZTWQ2LKMFRGGZDF",
+        aliasmode_profile_id="prof_02",
+    )
+    db.update_account("acc02", status="jailed_403", plan_type="plus")
+    save_codex_auth_files(
+        account_dir(settings, "acc02"),
+        {
+            "access_token": "SECRET_ACCESS_TOKEN_2",
+            "refresh_token": "SECRET_REFRESH_TOKEN_2",
+            "id_token": "SECRET_ID_TOKEN_2",
+            "account_id": "acct-uuid-2",
+        },
+    )
+    return db
+
+
+def _assert_no_secrets(payload_obj: object) -> None:
+    dumped = json.dumps(payload_obj, ensure_ascii=False)
+    for secret in (
+        "SUPER_SECRET_PROXY_PASS",
+        "ANOTHER_PROXY_PASS",
+        "MY_ULTRA_SECRET_PASSWORD_1",
+        "MY_ULTRA_SECRET_PASSWORD_2",
+        "JBSWY3DPEHPK3PXPJBSWY3DP",
+        "MFRGGZDFMZTWQ2LKMFRGGZDF",
+        "SECRET_ACCESS_TOKEN_1",
+        "SECRET_REFRESH_TOKEN_1",
+        "SECRET_ID_TOKEN_1",
+        "SECRET_HEROSMS_KEY_SHOULD_NEVER_LEAK",
+    ):
+        assert secret not in dumped, f"Secret leaked in API response: {secret}"
+
+
+def test_web_api_overview_2fa_switch_blacklist_and_secret_hygiene(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    _seed_db(settings)
+    codex_dir = tmp_path / "codex_home_mock"
+    router = InMemoryProxyRouter(host="127.0.0.1", port=0)
+
+    app = create_app(
+        settings=settings,
+        router=router,
+        codex_dir=codex_dir,
+        enable_router=True,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 12.34,
+    )
+
+    with TestClient(app) as client:
+        # 1. Overview & secret hygiene
+        r = client.get("/api/overview")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["ok"] is True
+        assert len(data["accounts"]) == 2
+        assert data["accounts"][0]["proxy_info"]["country_flag"] == "🇺🇸"
+        assert data["herosms"]["balance"] == 12.34
+        assert data["router"]["running"] is True
+        _assert_no_secrets(data)
+
+        # 2. 2FA code + QR data URI (without raw secret)
+        r2 = client.get("/api/accounts/acc01/2fa")
+        assert r2.status_code == 200
+        totp_data = r2.json()
+        assert len(totp_data["code"]) == 6
+        assert totp_data["qr_data_uri"].startswith("data:image/png;base64,")
+        _assert_no_secrets(totp_data)
+
+        # 3. Switch to acc01 (ok) and acc02 (needs_confirm, then force=True)
+        sw1 = client.post("/api/accounts/acc01/switch", json={"force": False}).json()
+        assert sw1["ok"] is True
+        assert sw1["router_updated"] is True
+        assert (codex_dir / "auth.json").exists()
+        assert (codex_dir / "installation_id").exists()
+
+        sw2_soft = client.post("/api/accounts/acc02/switch", json={"force": False}).json()
+        assert sw2_soft["ok"] is False
+        assert sw2_soft["status"] == "needs_confirm"
+        assert sw2_soft["warning_reason"] == "jailed_403"
+
+        sw2_force = client.post("/api/accounts/acc02/switch", json={"force": True}).json()
+        assert sw2_force["ok"] is True
+        assert sw2_force["previous_alias"] == "acc01"
+
+        # 4. Cooldown set & clear
+        cd = client.post("/api/accounts/acc01/action/cooldown", json={"hours": 12}).json()
+        assert cd["ok"] is True and cd["cooldown_until"] is not None
+        cd_clear = client.post("/api/accounts/acc01/action/clear-cooldown", json={}).json()
+        assert cd_clear["ok"] is True and cd_clear["cooldown_until"] is None
+
+        # 5. Proxies list & import
+        p_imp = client.post(
+            "/api/proxies/import",
+            json={"proxies_text": "10.0.0.3:8002:u3:PASS_3_SECRET\n10.0.0.4:8003:u4:PASS_4_SECRET\n"},
+        ).json()
+        assert p_imp["ok"] is True and p_imp["imported"] == 2
+        p_list = client.get("/api/proxies").json()
+        assert len(p_list["proxies"]) == 4
+        _assert_no_secrets(p_list)
+        assert "PASS_3_SECRET" not in json.dumps(p_list)
+
+        # 6. Blacklist CRUD
+        bl_add = client.post("/api/blacklist", json={"email": "banned@example.com", "reason": "account_deactivated"}).json()
+        assert bl_add["ok"] is True
+        bl_list = client.get("/api/blacklist").json()
+        assert any(row["email"] == "banned@example.com" for row in bl_list["blacklist"])
+
+        # 7. Batch preview + batch add with otpauth:// auto-matching
+        batch_accounts = (
+            "gamma@example.com\tGAMMA_PASS_SECRET\n"
+            "banned@example.com\tBANNED_PASS\n"
+            "alpha@example.com\tDUP_PASS\n"
+        )
+        batch_totp = "otpauth://totp/OpenAI:gamma@example.com?secret=NB2W45DFOIZA45DF&issuer=OpenAI\n"
+        prev = client.post(
+            "/api/accounts/batch/preview",
+            json={"accounts_text": batch_accounts, "totp_text": batch_totp},
+        ).json()
+        assert prev["ok"] is True
+        assert prev["ready_count"] == 1
+        assert prev["matched_totp_count"] == 1
+        assert "GAMMA_PASS_SECRET" not in json.dumps(prev)
+        assert "NB2W45DFOIZA45DF" not in json.dumps(prev)
+
+        # Mark imported proxy good so auto_proxy can pick it
+        db = VaultDB(settings.db_path)
+        for prow in db.list_proxies(free_only=True):
+            db.set_proxy_verdict(prow["id"], "good", "ok")
+
+        b_add = client.post(
+            "/api/accounts/batch",
+            json={
+                "accounts_text": batch_accounts,
+                "totp_text": batch_totp,
+                "auto_proxy": True,
+                "no_create_profile": True,
+            },
+        ).json()
+        assert b_add["ok"] is True
+        assert len(b_add["added"]) == 1
+        assert b_add["added"][0]["account"]["alias"] == "acc03"
+        assert b_add["added"][0]["account"]["has_totp"] is True
+        assert len(b_add["skipped"]) == 2
+        assert "GAMMA_PASS_SECRET" not in json.dumps(b_add)
+        assert "NB2W45DFOIZA45DF" not in json.dumps(b_add)
+
+        # 8. Events, Jobs, Settings
+        ev_resp = client.get("/api/events").json()
+        assert ev_resp["ok"] is True and len(ev_resp["events"]) >= 2
+        _assert_no_secrets(ev_resp)
+
+        st_patch = client.patch(
+            "/api/settings",
+            json={"headless_default": True, "isolate_installation_id": False},
+        ).json()
+        assert st_patch["ok"] is True
+        assert st_patch["settings"]["headless_default"] is True
+        assert st_patch["settings"]["isolate_installation_id"] is False
+
+        # 9. Delete acc03 + blacklist
+        del_r = client.delete("/api/accounts/acc03?blacklist=true&reason=test_cleanup").json()
+        assert del_r["ok"] is True and del_r["blacklisted"] is True
+
+        # 10. Remove from blacklist
+        rm_bl = client.delete("/api/blacklist/banned@example.com").json()
+        assert rm_bl["ok"] is True and rm_bl["removed"] is True
+
+
+def test_web_api_async_job_and_check_mock(tmp_path: Path, monkeypatch) -> None:
+    settings = _make_settings(tmp_path)
+    _seed_db(settings)
+
+    class _FakeCheckRes:
+        status = "healthy"
+        plan_type = "plus"
+        quota_5h_used_pct = 5.0
+        quota_weekly_used_pct = 18.0
+        jail_probe_status = "ok"
+        probe_latency_ms = 1420
+        probe_latencies_ms = [1420]
+        probe_attempts = 1
+        retry_after_sec = None
+        raw_error = None
+        tokens_refreshed_by_cli = False
+        refreshed_token_expires_at = None
+
+        def to_dict(self):
+            return {
+                "status": self.status,
+                "plan_type": self.plan_type,
+                "quota_5h_used_pct": self.quota_5h_used_pct,
+                "quota_weekly_used_pct": self.quota_weekly_used_pct,
+                "jail_probe_status": self.jail_probe_status,
+                "probe_latency_ms": self.probe_latency_ms,
+                "probe_latencies_ms": self.probe_latencies_ms,
+            }
+
+    import codex_mgr.web.api as web_api_mod
+
+    monkeypatch.setattr(web_api_mod, "check_account_http", lambda *a, **kw: _FakeCheckRes())
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+    )
+    with TestClient(app) as client:
+        resp = client.post("/api/accounts/acc01/action/check", json={}).json()
+        assert resp["ok"] is True
+        job_id = resp["job"]["id"]
+        deadline = time.monotonic() + 5.0
+        final_job = None
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/jobs/{job_id}").json()["job"]
+            if j["status"] in ("ok", "error"):
+                final_job = j
+                break
+            time.sleep(0.05)
+        assert final_job is not None
+        assert final_job["status"] == "ok"
+        assert final_job["progress"] == 100
+        _assert_no_secrets(final_job)
+
+
+def test_web_api_exclusive_per_alias_job_conflict_409(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import codex_mgr.web.api as web_api_mod
+
+    settings = _make_settings(tmp_path)
+    _seed_db(settings)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_browser_action(rt, alias, action, req, ctx):
+        started.set()
+        release.wait(timeout=5.0)
+        return {"ok": True, "status": "ok", "message": "done"}
+
+    monkeypatch.setattr(web_api_mod, "_execute_browser_action_job", _blocking_browser_action)
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+    )
+    with TestClient(app) as client:
+        r1 = client.post("/api/accounts/acc01/action/login", json={})
+        assert r1.status_code == 200
+        assert started.wait(timeout=3.0)
+
+        # Second concurrent browser action on the SAME alias must return 409 Conflict
+        r2 = client.post("/api/accounts/acc01/action/codex-auth", json={})
+        assert r2.status_code == 409
+        assert "acc01" in r2.json()["detail"]
+
+        # Different alias is allowed concurrently
+        r3 = client.post("/api/accounts/acc02/action/open", json={})
+        assert r3.status_code == 200
+
+        release.set()
+
+
+def test_web_api_probe_jail_throttled_reserve_marks_account_capacity_jail(tmp_path: Path, monkeypatch) -> None:
+    import codex_mgr.web.api as web_api_mod
+
+    settings = _make_settings(tmp_path)
+    db = _seed_db(settings)
+    # Add a free reserve good proxy
+    db.upsert_proxy(
+        raw_url="http://res:PASS_RES@10.0.0.9:8009",
+        host="10.0.0.9",
+        port=8009,
+        username="res",
+        password="PASS_RES",
+        country="NL",
+        openai_latency_ms=250,
+        verdict="good",
+        verdict_reason="ok",
+    )
+
+    class _PrimaryOverloaded:
+        status = "jailed_403"
+        plan_type = "plus"
+        quota_5h_used_pct = 10.0
+        quota_weekly_used_pct = 20.0
+        jail_probe_status = "server_is_overloaded"
+        probe_latency_ms = 7100
+        probe_latencies_ms = [7100]
+        probe_attempts = 1
+        retry_after_sec = 360
+        raw_error = "server_is_overloaded: Selected model is at capacity"
+        tokens_refreshed_by_cli = False
+        refreshed_token_expires_at = None
+
+        def to_dict(self):
+            return {
+                "status": self.status,
+                "jail_probe_status": self.jail_probe_status,
+                "probe_latency_ms": self.probe_latency_ms,
+                "raw_error": self.raw_error,
+            }
+
+    class _ReserveThrottled:
+        status = "healthy"
+        plan_type = "plus"
+        quota_5h_used_pct = 10.0
+        quota_weekly_used_pct = 20.0
+        jail_probe_status = "throttled_suspect"
+        probe_latency_ms = 6200
+        probe_latencies_ms = [6200, 6100, 6300]
+        probe_attempts = 3
+        retry_after_sec = None
+        raw_error = None
+        tokens_refreshed_by_cli = False
+        refreshed_token_expires_at = None
+
+        def to_dict(self):
+            return {
+                "status": self.status,
+                "jail_probe_status": self.jail_probe_status,
+                "probe_latency_ms": self.probe_latency_ms,
+            }
+
+    call_n = {"n": 0}
+
+    def _fake_check(*args, **kwargs):
+        call_n["n"] += 1
+        return _PrimaryOverloaded() if call_n["n"] == 1 else _ReserveThrottled()
+
+    monkeypatch.setattr(web_api_mod, "check_account_http", _fake_check)
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/accounts/acc01/action/probe-jail",
+            json={"verify_reserve": 1, "auto_swap_proxy": True},
+        ).json()
+        job_id = resp["job"]["id"]
+        deadline = time.monotonic() + 5.0
+        final_job = None
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/jobs/{job_id}").json()["job"]
+            if j["status"] in ("ok", "error"):
+                final_job = j
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None
+        assert final_job["result"]["diagnosis"] == "account_capacity_jail"
+        assert final_job["result"]["effective_status"] == "jailed_403"
+        acc = VaultDB(settings.db_path).get_account("acc01")
+        assert acc is not None and acc["status"] == "jailed_403"
+        assert acc["cooldown_until"] is not None
+
+
+def test_web_api_proxy_pac_and_probe_jail_proxy_issue_status_ok(tmp_path: Path, monkeypatch) -> None:
+    import codex_mgr.web.api as web_api_mod
+    from codex_mgr.browser.aliasmode import AliasModeError
+
+    settings = _make_settings(tmp_path)
+    db = _seed_db(settings)
+    db.upsert_proxy(
+        raw_url="http://res2:PASS_RES2@10.0.0.10:8010",
+        host="10.0.0.10",
+        port=8010,
+        username="res2",
+        password="PASS_RES2",
+        country="NL",
+        openai_latency_ms=210,
+        verdict="good",
+        verdict_reason="ok",
+    )
+
+    class _PrimaryError:
+        status = "error"
+        plan_type = None
+        quota_5h_used_pct = None
+        quota_weekly_used_pct = None
+        jail_probe_status = "http_403"
+        probe_latency_ms = 900
+        probe_latencies_ms = [900]
+        probe_attempts = 1
+        retry_after_sec = None
+        raw_error = "cf_challenge"
+        tokens_refreshed_by_cli = False
+        refreshed_token_expires_at = None
+
+        def to_dict(self):
+            return {"status": self.status, "jail_probe_status": self.jail_probe_status, "raw_error": self.raw_error}
+
+    class _ReserveClean:
+        status = "healthy"
+        plan_type = "plus"
+        quota_5h_used_pct = 7.0
+        quota_weekly_used_pct = 15.0
+        jail_probe_status = "ok"
+        probe_latency_ms = 1250
+        probe_latencies_ms = [1250, 1300, 1280]
+        probe_attempts = 3
+        retry_after_sec = None
+        raw_error = None
+        tokens_refreshed_by_cli = False
+        refreshed_token_expires_at = None
+
+        def to_dict(self):
+            return {"status": self.status, "jail_probe_status": self.jail_probe_status}
+
+    calls = {"n": 0}
+
+    def _fake_check(*args, **kwargs):
+        calls["n"] += 1
+        return _PrimaryError() if calls["n"] == 1 else _ReserveClean()
+
+    class _FailingAliasMode:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def update_profile_proxy(self, *a, **kw):
+            raise AliasModeError("AliasMode offline")
+
+    monkeypatch.setattr(web_api_mod, "check_account_http", _fake_check)
+    monkeypatch.setattr(web_api_mod, "AliasModeDriver", _FailingAliasMode)
+
+    router = InMemoryProxyRouter(host="127.0.0.1", port=0)
+    app = create_app(
+        settings=settings,
+        router=router,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=True,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+    )
+    with TestClient(app) as client:
+        # 1. Verify /proxy.pac headers and host coverage
+        pac = client.get("/proxy.pac")
+        assert pac.status_code == 200
+        assert "application/x-ns-proxy-autoconfig" in pac.headers.get("content-type", "")
+        assert pac.headers.get("cache-control") == "no-store"
+        for host in ("chatgpt.com", ".chatgpt.com", "auth.openai.com", "api.openai.com"):
+            assert host in pac.text
+        assert f"PROXY 127.0.0.1:{router.bound_port}" in pac.text
+
+        # 2. Verify probe-jail auto-swap on primary error sets job status="ok" (not overwritten by res.status="error")
+        resp = client.post(
+            "/api/accounts/acc01/action/probe-jail",
+            json={"verify_reserve": 1, "auto_swap_proxy": True},
+        ).json()
+        job_id = resp["job"]["id"]
+        deadline = time.monotonic() + 5.0
+        final_job = None
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/jobs/{job_id}").json()["job"]
+            if j["status"] in ("ok", "error"):
+                final_job = j
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None
+        assert final_job["status"] == "ok"
+        assert final_job["result"]["ok"] is True
+        assert final_job["result"]["diagnosis"] == "proxy_issue"
+        assert final_job["result"]["aliasmode_updated"] is False
+        assert "AliasMode" in (final_job["result"]["warning"] or "")
+        # Reserve quota metrics propagated to DB
+        acc = VaultDB(settings.db_path).get_account("acc01")
+        assert acc is not None and acc["quota_5h_used_pct"] == 7.0 and acc["quota_weekly_used_pct"] == 15.0
+
+
+def test_cli_acc_switch_routes_through_live_api(monkeypatch) -> None:
+    import httpx
+    from typer.testing import CliRunner
+    from codex_mgr.cli import app as cli_app
+
+    captured: dict[str, object] = {}
+    post_status = {"code": 200}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {"content-type": "application/json"}
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            captured["trust_env"] = kwargs.get("trust_env")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            captured["health_url"] = url
+            return _FakeResp(200, {"ok": True, "service": "codex-manager", "version": "2.0.0"})
+
+        def post(self, url, json=None):
+            captured["url"] = url
+            captured["json"] = json
+            if post_status["code"] == 200:
+                return _FakeResp(
+                    200,
+                    {
+                        "ok": True,
+                        "status": "ok",
+                        "alias": "acc02",
+                        "router_updated": True,
+                        "message": "Switched via live API",
+                    },
+                )
+            return _FakeResp(500, {"detail": "Internal failure"})
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["acc", "switch", "acc02", "--force", "--api-url", "http://127.0.0.1:8787", "--json"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.output)
+    assert out["ok"] is True
+    assert out["router_updated"] is True
+    assert captured["trust_env"] is False
+    assert captured["health_url"] == "http://127.0.0.1:8787/api/health"
+    assert captured["url"] == "http://127.0.0.1:8787/api/accounts/acc02/switch"
+    assert captured["json"] == {"force": True, "restart_codex": False}
+
+    # On 500 from a live API, CLI must NOT silently fall back to router=None local switch
+    post_status["code"] = 500
+    res_err = runner.invoke(cli_app, ["acc", "switch", "acc02", "--api-url", "http://127.0.0.1:8787", "--json"])
+    assert res_err.exit_code == 1
+    out_err = json.loads(res_err.output)
+    assert out_err["ok"] is False
+    assert "Internal failure" in out_err["message"]
+
+
+def test_web_api_backup_export_import_and_aliasmode_unavailable(tmp_path: Path):
+    src_settings = _make_settings(tmp_path / "src")
+    _seed_db(src_settings)
+    src_app = create_app(
+        settings=src_settings,
+        codex_dir=tmp_path / "src_codex",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 7.5,
+        aliasmode_health_fn=lambda: False,
+    )
+
+    with TestClient(src_app) as client:
+        # Overview exposes aliasmode availability without crashing
+        ov = client.get("/api/overview").json()
+        assert ov["aliasmode"]["available"] is False
+
+        # Browser action fails fast with friendly 503 Russian message when AliasMode is absent
+        r_open = client.post("/api/accounts/acc01/action/open", json={})
+        assert r_open.status_code == 503
+        assert "AliasMode не установлен или не запущен" in r_open.json()["detail"]
+
+        # Export JSON download works and sets Content-Disposition attachment
+        r_exp = client.get("/api/backup/export?include_env=false&download=true")
+        assert r_exp.status_code == 200
+        assert "attachment;" in r_exp.headers.get("content-disposition", "")
+        exported = r_exp.json()
+        assert exported["schema_version"] == 1
+        assert exported["counts"]["accounts"] >= 2
+
+    # Import onto fresh target instance
+    dst_root = tmp_path / "dst"
+    dst_data = dst_root / "data"
+    dst_settings = Settings(
+        root_dir=dst_root,
+        data_dir=dst_data,
+        db_path=dst_data / "vault.db",
+        proxies_file=dst_data / "proxies.txt",
+        accounts_dir=dst_data / "accounts",
+        aliasmode_api_url="http://127.0.0.1:50400",
+        herosms_api_key="",
+        herosms_countries=[4, 16, 10, 52],
+        app_settings_path=dst_data / "app_settings.json",
+    )
+    dst_app = create_app(
+        settings=dst_settings,
+        codex_dir=tmp_path / "dst_codex",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 0.0,
+        aliasmode_health_fn=lambda: False,
+    )
+    with TestClient(dst_app) as dst_client:
+        r_imp = dst_client.post(
+            "/api/backup/import",
+            json={
+                "payload": exported,
+                "mode": "merge",
+                "reset_aliasmode_profiles": True,
+                "include_env": False,
+                "include_sessions": True,
+            },
+        )
+        assert r_imp.status_code == 200, r_imp.text
+        body = r_imp.json()
+        assert body["ok"] is True
+        assert body["accounts_created"] >= 2
+        assert "SUPER_SECRET_PROXY_PASS" not in r_imp.text
+
+        ov_dst = dst_client.get("/api/overview").json()
+        aliases = {a["alias"]: a for a in ov_dst["accounts"]}
+        assert "acc01" in aliases
+        assert aliases["acc01"]["aliasmode_profile_id"] is None
+        assert aliases["acc01"]["has_codex_auth"] is True
+

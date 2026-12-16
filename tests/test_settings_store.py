@@ -1,0 +1,50 @@
+import os
+import stat
+
+import pytest
+
+from codex_mgr.settings_store import AppSettings, SettingsStore
+
+
+def test_settings_store_defaults_update_and_permissions(tmp_path):
+    store = SettingsStore(tmp_path / "app_settings.json")
+    defaults = store.load()
+    assert defaults == AppSettings(
+        router_port=18088,
+        headless_default=False,
+        isolate_installation_id=True,
+        auto_check_enabled=False,
+        auto_check_interval_min=30,
+        active_alias=None,
+    )
+
+    updated = store.update(
+        router_port=18080,
+        headless_default=True,
+        isolate_installation_id=False,
+        auto_check_enabled=True,
+        auto_check_interval_min=15,
+        active_alias="acc01",
+    )
+    assert updated.router_port == 18080
+    assert updated.headless_default is True
+    assert updated.isolate_installation_id is False
+    assert updated.auto_check_enabled is True
+    assert updated.auto_check_interval_min == 15
+    assert updated.active_alias == "acc01"
+
+    mode = stat.S_IMODE(os.stat(store.path).st_mode)
+    assert mode == 0o600
+
+    reloaded = store.load()
+    assert reloaded == updated
+
+
+def test_settings_store_validation(tmp_path):
+    store = SettingsStore(tmp_path / "app_settings.json")
+    with pytest.raises(ValueError):
+        store.update(router_port=80)
+    with pytest.raises(ValueError):
+        store.update(auto_check_interval_min=1)
+    with pytest.raises(ValueError):
+        store.update(unknown_key=123)

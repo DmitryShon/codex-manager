@@ -1,0 +1,48 @@
+# Secrets, backups & local runtime data (NEVER commit)
+.env
+.env.*
+!.env.example
+data/
+proxies.txt
+proxy.txt
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*auth.json
+*session.json
+*accounts.json
+passkey.json
+*backup*.json
+*export*.json
+*.cmbackup
+*.enc
+*.tar.gz
+*.tgz
+*.zip
+*.png
+*.jpg
+*.jpeg
+.codex-mgr-home
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.log
+
+# Frontend dependencies
+ui/node_modules/
+ui/.vite/

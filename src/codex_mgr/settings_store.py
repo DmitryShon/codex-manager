@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_ROUTER_PORT = 18088
+DEFAULT_AUTO_CHECK_INTERVAL_MIN = 30
+
+
+@dataclass
+class AppSettings:
+    router_port: int = DEFAULT_ROUTER_PORT
+    headless_default: bool = False
+    isolate_installation_id: bool = True
+    auto_check_enabled: bool = False
+    auto_check_interval_min: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN
+    active_alias: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "router_port",
+        "headless_default",
+        "isolate_installation_id",
+        "auto_check_enabled",
+        "auto_check_interval_min",
+        "active_alias",
+    }
+)
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _validate_port(value: Any, default: int = DEFAULT_ROUTER_PORT) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid router_port: {value!r}") from None
+    if not (1024 <= port <= 65535):
+        raise ValueError(f"router_port must be between 1024 and 65535, got {port}")
+    return port
+
+
+def _validate_interval(value: Any, default: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN) -> int:
+    try:
+        mins = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid auto_check_interval_min: {value!r}") from None
+    if not (5 <= mins <= 1440):
+        raise ValueError(f"auto_check_interval_min must be between 5 and 1440, got {mins}")
+    return mins
+
+
+class SettingsStore:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def load(self) -> AppSettings:
+        if not self.path.exists():
+            return AppSettings()
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return AppSettings()
+        if not isinstance(raw, dict):
+            return AppSettings()
+
+        try:
+            router_port = _validate_port(raw.get("router_port", DEFAULT_ROUTER_PORT))
+        except ValueError:
+            router_port = DEFAULT_ROUTER_PORT
+
+        try:
+            interval = _validate_interval(raw.get("auto_check_interval_min", DEFAULT_AUTO_CHECK_INTERVAL_MIN))
+        except ValueError:
+            interval = DEFAULT_AUTO_CHECK_INTERVAL_MIN
+
+        active_alias = raw.get("active_alias")
+        if active_alias is not None:
+            active_alias = str(active_alias).strip() or None
+
+        return AppSettings(
+            router_port=router_port,
+            headless_default=_coerce_bool(raw.get("headless_default"), False),
+            isolate_installation_id=_coerce_bool(raw.get("isolate_installation_id"), True),
+            auto_check_enabled=_coerce_bool(raw.get("auto_check_enabled"), False),
+            auto_check_interval_min=interval,
+            active_alias=active_alias,
+        )
+
+    def save(self, settings: AppSettings) -> AppSettings:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(settings.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        os.chmod(self.path, 0o600)
+        return settings
+
+    def update(self, **changes: Any) -> AppSettings:
+        unknown = set(changes.keys()) - ALLOWED_SETTING_KEYS
+        if unknown:
+            raise ValueError(f"Unknown setting key(s): {sorted(unknown)}")
+
+        current = self.load()
+        data = current.to_dict()
+        for key, value in changes.items():
+            if key == "router_port":
+                data[key] = _validate_port(value)
+            elif key == "auto_check_interval_min":
+                data[key] = _validate_interval(value)
+            elif key in ("headless_default", "isolate_installation_id", "auto_check_enabled"):
+                data[key] = _coerce_bool(value, bool(data[key]))
+            elif key == "active_alias":
+                data[key] = (str(value).strip() or None) if value is not None else None
+
+        updated = AppSettings(**data)
+        return self.save(updated)

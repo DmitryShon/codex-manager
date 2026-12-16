@@ -1,0 +1,269 @@
+export interface ProxyInfo {
+  id: number;
+  proxy: string;
+  host: string;
+  port: number;
+  exit_ip: string | null;
+  country: string | null;
+  country_flag: string;
+  timezone: string | null;
+  is_hosting: boolean;
+  openai_latency_ms: number | null;
+  verdict: 'good' | 'warn' | 'burned' | 'dead' | 'unchecked' | string;
+  verdict_reason: string | null;
+  assigned_alias: string | null;
+  last_checked_at: string | null;
+}
+
+export interface AccountItem {
+  id: number;
+  alias: string;
+  email: string;
+  has_totp: boolean;
+  phone: string | null;
+  proxy_id: number | null;
+  proxy: string | null;
+  proxy_info: ProxyInfo | null;
+  aliasmode_profile_id: string | null;
+  status:
+    | 'codex_ready'
+    | 'cooldown'
+    | 'jailed_403'
+    | 'logged_in'
+    | 'new'
+    | 'session_expired'
+    | 'deactivated'
+    | 'email_change_ready'
+    | string;
+  plan_type: string | null;
+  subscription_expires_at: string | null;
+  quota_5h_used_pct: number | null;
+  quota_weekly_used_pct: number | null;
+  token_expires_at: string | null;
+  first_login_at: string | null;
+  email_change_after: string | null;
+  email_change_ready: boolean;
+  email_change_waiting: boolean;
+  email_change_remaining_sec: number | null;
+  cooldown_until: string | null;
+  in_cooldown: boolean;
+  cooldown_remaining_sec: number | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+  is_active: boolean;
+  has_codex_auth: boolean;
+  has_web_session: boolean;
+  last_probe_latency_ms: number | null;
+  last_probe_latencies_ms: number[];
+  last_jail_status: string | null;
+  last_diagnosis: string | null;
+  last_checked_at: string | null;
+}
+
+export interface RouterStats {
+  total_requests?: number;
+  connect_requests?: number;
+  http_requests?: number;
+  blocked_requests?: number;
+  upstream_errors?: number;
+  active_connections?: number;
+  bytes_tx?: number;
+  bytes_rx?: number;
+}
+
+export interface RouterStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  active_alias: string | null;
+  upstream_masked: string | null;
+  upstream_host?: string | null;
+  upstream_port?: number | null;
+  upstream_country?: string | null;
+  upstream_exit_ip?: string | null;
+  upstream_verdict?: string | null;
+  fail_closed: boolean;
+  started_at?: string | null;
+  last_switch_at?: string | null;
+  stats: RouterStats;
+}
+
+export interface ProxySummary {
+  total: number;
+  free: number;
+  good: number;
+  warn: number;
+  burned: number;
+  dead: number;
+  unchecked: number;
+}
+
+export interface AppSettings {
+  router_port: number;
+  headless_default: boolean;
+  isolate_installation_id: boolean;
+  auto_check_enabled: boolean;
+  auto_check_interval_min: number;
+  active_alias: string | null;
+}
+
+export interface HeroSmsInfo {
+  configured: boolean;
+  balance: number | null;
+  error: string | null;
+  cached_at: string | null;
+}
+
+export interface AliasModeInfo {
+  available: boolean;
+  api_url: string;
+  checked_at?: string | null;
+}
+
+export interface SkillTargetStatus {
+  installed: boolean;
+  path: string;
+  is_symlink: boolean;
+}
+
+export interface SetupStatusResponse {
+  ok: boolean;
+  root_dir: string;
+  home_pointer: string | null;
+  cli_installed: boolean;
+  cli_path: string;
+  cli_in_path: boolean;
+  skill_source_found: boolean;
+  skills: Record<string, SkillTargetStatus>;
+  aliasmode?: AliasModeInfo;
+}
+
+export interface BackupImportResult {
+  ok: boolean;
+  mode: 'merge' | 'replace' | string;
+  reset_aliasmode_profiles: boolean;
+  proxies_imported: number;
+  accounts_created: number;
+  accounts_updated: number;
+  files_restored: number;
+  blacklist_imported: number;
+  app_settings_restored: boolean;
+  env_keys_updated: string[];
+  warnings: string[];
+}
+
+export interface OverviewResponse {
+  ok: boolean;
+  active_alias: string | null;
+  accounts: AccountItem[];
+  router: RouterStatus;
+  proxy_summary: ProxySummary;
+  settings: AppSettings;
+  herosms: HeroSmsInfo;
+  aliasmode?: AliasModeInfo;
+  active_jobs: number;
+  blacklist_count: number;
+}
+
+export interface SwitchResult {
+  ok: boolean;
+  status: 'ok' | 'needs_confirm' | 'blocked_deactivated' | 'missing_auth' | 'error' | string;
+  alias: string;
+  previous_alias: string | null;
+  synced_back_alias: string | null;
+  router_updated: boolean;
+  installation_id_updated: boolean;
+  codex_restarted: boolean;
+  warning_reason: string | null;
+  cooldown_until: string | null;
+  proxy_masked: string | null;
+  message: string;
+  details: Record<string, unknown>;
+}
+
+export interface TwoFAResponse {
+  ok: boolean;
+  alias: string;
+  email: string;
+  code: string;
+  seconds_remaining: number;
+  qr_data_uri: string;
+}
+
+export interface JobLogEntry {
+  ts: string;
+  text: string;
+}
+
+export interface JobRecord {
+  id: string;
+  kind: string;
+  target: string;
+  status: 'queued' | 'running' | 'ok' | 'needs_human' | 'needs_agent' | 'error' | string;
+  progress: number | null;
+  message: string;
+  logs: JobLogEntry[];
+  result: Record<string, unknown> | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface BlacklistItem {
+  id: number;
+  email: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface EventItem {
+  id: number;
+  account_id: number | null;
+  alias: string | null;
+  event_type: string;
+  status: string;
+  details: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface BatchPreviewItem {
+  line: number;
+  alias: string | null;
+  email: string;
+  has_totp: boolean;
+  totp_source?: string;
+  status: 'ready' | 'blacklisted' | 'duplicate' | 'invalid' | string;
+  reason: string;
+}
+
+export interface BatchPreviewResponse {
+  ok: boolean;
+  items: BatchPreviewItem[];
+  ready_count: number;
+  matched_totp_count: number;
+}
+
+export interface BatchAddResponse {
+  ok: boolean;
+  added: Array<{ account: AccountItem; warning: string | null }>;
+  skipped: BatchPreviewItem[];
+  errors: Array<{ alias: string | null; email: string | null; error: string }>;
+}
+
+export type NavSection = 'accounts' | 'proxies' | 'operations' | 'settings';
+
+export type ToastTone = 'success' | 'warning' | 'error' | 'info';
+
+export interface ToastItem {
+  id: string;
+  tone: ToastTone;
+  title: string;
+  description?: string;
+}
+
+export interface StreamEvent {
+  type: 'connected' | 'job_update' | 'overview_changed' | string;
+  ts: string;
+  data?: unknown;
+}

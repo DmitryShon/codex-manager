@@ -1,0 +1,145 @@
+---
+name: codex-manager
+description: Управление пулом аккаунтов OpenAI / ChatGPT / Codex на macOS через локальный CLI `codex-mgr --json` (изоляция 1:1:1, сканер прокси под OpenAI, AliasMode Chromium, Hero-SMS, OAuth2 PKCE, быстрый HTTP-чекер квот, свитчер и перенос бэкапа в JSON). Использовать при любых запросах про аккаунты Codex/ChatGPT, переключение аккаунтов, прокси, 2FA, привязку телефона, релогин, проверку квот и экспорт/импорт настроек.
+---
+
+# `codex-manager` — Универсальный протокол работы AI-агента (Antigravity, Codex CLI, Claude Code, Cursor)
+
+## Как запускать `codex-mgr` из любого проекта
+
+Скилл работает **из любой рабочей директории** — жёстко привязываться к папке проекта не нужно.
+
+1. **Основной способ (после установки из `CodexManager.app` → Настройки → «Установить CLI и скилл» или `./install.sh`):**
+   ```bash
+   codex-mgr <команда> --json
+   ```
+2. **Если `codex-mgr` не найден в `PATH`**, используй первый доступный фоллбэк:
+   - `~/.local/bin/codex-mgr <команда> --json`
+   - `~/Library/Application\ Support/CodexManager/runtime/app/.venv/bin/codex-mgr <команда> --json` (standalone `.dmg`)
+   - Если сохранён `~/.config/codex-mgr/home`: `"$(cat ~/.config/codex-mgr/home)/.venv/bin/codex-mgr" <команда> --json`
+   - Внутри клонированного репозитория `codex-manager`: `uv run codex-mgr <команда> --json`
+3. **Поиск рабочей папки данных (`data/vault.db` и `.env`):** `codex-mgr` сам находит корень по приоритету `CODEX_MGR_HOME` → текущая папка (если это репо/данные `codex-mgr`) → `~/.config/codex-mgr/home`.
+
+---
+
+## Главные правила экономии токенов и антифрода
+
+1. **Всегда CLI `--json` вместо пошагового браузера:**
+   - Штатные операции (переключение акка, проверка квот/джейла, скан прокси, логин, 2FA, телефон, OAuth, экспорт/импорт) выполняются **одной командой** `codex-mgr ... --json`.
+   - **Запрещено** вручную кликать ChatGPT/OpenAI через браузерные инструменты/MCP, если есть команда `codex-mgr`.
+2. **Строгая изоляция `1:1:1`:**
+   - 1 аккаунт ↔ 1 статичная HTTP-прокси ↔ 1 Chromium-профиль AliasMode (опционально, нужен только для браузера) ↔ 1 постоянная директория `data/accounts/<alias>/codex_home/`.
+   - Никогда не обходить прокси и не делиться одной прокси между двумя аккаунтами.
+3. **AliasMode не обязателен на рабочем Mac:**
+   - `acc switch`, встроенный прокси-роутер, `acc check --probe-jail`, `acc 2fa-code`, `backup export/import` работают **полностью без AliasMode**.
+   - Если браузерная команда вернула `status="aliasmode_unavailable"` — это не баг: сообщи пользователю, что AliasMode не установлен/не запущен на этой машине и нужен только для браузерных действий.
+4. **Защита `refresh_token` и Circuit Breaker:**
+   - `acc check` по умолчанию **не** вызывает refresh; передавать `--refresh` только при явной необходимости.
+   - Если команда вернула `status="blocked_by_cooldown"` или `status="jailed_403"` — **не ретраить** и не передавать `--force` без прямого указания пользователя.
+5. **CAPTCHA:**
+   - При `status="needs_human"` и `next_action="human_captcha"` — **никогда не пытаться решать или обходить капчу**. Браузер оставлен открытым: сообщи пользователю `profile_id` и попроси пройти капчу вручную.
+6. **Гигиена секретов:**
+   - Никогда не печатай пароли, `totp_secret`, `HERO_SMS_API_KEY`, пароли прокси, `access_token`/`refresh_token` и содержимое JSON-бэкапов в чат и не коммить `.env`, `data/` или `*backup*.json`.
+
+---
+
+## Маппинг фраз пользователя → команды `codex-mgr`
+
+| Что сказал пользователь | Команда |
+|---|---|
+| «Покажи статус всех акков» | `codex-mgr acc list --json` |
+| «Переключи активный аккаунт Codex» | `codex-mgr acc switch acc02 [--force] [--restart-codex] --json` (sync-back `refresh_token`, hot-swap прокси, `installation_id` по умолчанию ВКЛ) |
+| «Проверь квоты / подписку» | `codex-mgr acc check acc01 --json` (только `wham/usage`, не тратит генерацию) |
+| «Проверь capacity jail / живой ли акк» | `codex-mgr acc check acc01 --probe-jail --json` (3 SSE-запроса `reasoning=medium`, fail-fast; `--verify-reserve 1 --auto-swap-proxy` для разделения `proxy_issue` vs `account_capacity_jail`) |
+| «Просканируй прокси / проверь пул прокси» | `codex-mgr proxy scan data/proxies.txt --concurrency 10 --json` |
+| «Отсей медленные прокси и оставь топ-25» | `codex-mgr proxy scan data/proxies.txt --max-latency-ms 2500 --top 25 --prune-bad --json` |
+| «Покажи свободные прокси» | `codex-mgr proxy list --free-only --json` |
+| «Заведи акк `acc01` с авто-прокси» | `codex-mgr acc add acc01 --email ... --password ... [--totp ...] --auto-proxy --json` |
+| «Перевесь прокси на акке» | `codex-mgr acc set-proxy acc01 <proxy_or_id> --json` |
+| «Залогинь акк» | `codex-mgr acc login acc01 --json` (после успеха закрывает браузер; `--keep-open` чтобы оставить; `--headless` для теневого режима) |
+| «Закрой окно браузера акка» | `codex-mgr acc close acc01 --json` |
+| «Привяжи временный виртуальный Passkey» | `codex-mgr acc bind-passkey acc01 --json` |
+| «Снеси все Passkeys на акке» | `codex-mgr acc clear-passkeys acc01 --json` |
+| «Смени 2FA и покажи QR» | `codex-mgr acc bind-passkey acc01 --json` → `codex-mgr acc rotate-2fa acc01 --json` → `codex-mgr acc clear-passkeys acc01 --json` → `codex-mgr acc 2fa-qr acc01 --save-png` |
+| «Полный автомат онбординга акка одной командой» | `codex-mgr acc onboard acc10 --email ... --password ... [--totp ...] [--rotate-2fa] --json` |
+| «Дай текущий 2FA код» | `codex-mgr acc 2fa-code acc01 --json` |
+| «Проверь, прошла ли отлёжка 24ч под смену почты» | `codex-mgr acc check-email-ready acc01 --json` (или `--all`) |
+| «Смени почту / пароль» | `codex-mgr acc change-email acc01 --new-email ... [--code ...] --json` / `change-password` |
+| «Привяжи номер телефона» | `codex-mgr acc bind-phone acc01 --json` (Hero-SMS, сервис `dr`, страны `4,16,10,52`, авто-возврат `setStatus=8`) |
+| «Получи `codex_auth.json` / релогинь Codex» | `codex-mgr acc codex-auth acc01 --json` (с `--manual` — без AliasMode: выдаёт `OAUTH_AUTHORIZE_URL` для обычного браузера) |
+| «Добавь личный акк без антидетекта» | `codex-mgr acc add main --email <e> --no-create-profile --auto-proxy --json` → `codex-mgr acc codex-auth main --manual --json` → `codex-mgr acc check main --probe-jail --json` |
+| «Удали мёртвый акк и занеси в ЧС» | `codex-mgr acc delete acc06 --blacklist --reason account_deactivated --json` |
+| «Покажи чёрный список email» | `codex-mgr acc blacklist --json` |
+| «Сбрось все сессии и отправь в отлёгу» | `codex-mgr acc logout-all acc03 --cooldown-hours 24 --force --json` |
+| «Поставь на паузу / сними cooldown» | `codex-mgr acc cooldown acc01 --hours 24 --json` / `--clear` |
+| «Сделай экспорт / бэкап всех акков и настроек» | `codex-mgr backup export -o ~/Desktop/codex-mgr-backup.json --json` (`--no-env` чтобы не включать `.env`) |
+| «Импортируй бэкап с другого Mac» | `codex-mgr backup import ~/Desktop/codex-mgr-backup.json --mode merge --json` (`--mode replace` для полной замены; профили AliasMode сбрасываются по умолчанию) |
+| «Поставь / обнови скилл и глобальный CLI» | `codex-mgr skill install --json` (`codex-mgr skill status --json` для проверки) |
+| «Запусти UI и встроенный прокси-роутер» | `codex-mgr serve [--port 8787] [--router-port 18088]` или `codex-mgr up` |
+
+---
+
+## Типовой порядок онбординга: «добавь акк» vs «новый акк»
+
+Различай с полуслова две формулировки пользователя:
+
+### A. «Добавь акк / добавь акки / закинь акки» (ПО ДЕФОЛТУ — без смены кредов!)
+Когда пользователь просит просто добавить существующий аккаунт(ы) в пул, **НЕ менять пароль, почту, 2FA**:
+1. `codex-mgr proxy scan data/proxies.txt --json` (только если свободных проверенных прокси ещё нет).
+2. `codex-mgr acc onboard <alias> --email <e> --password <p> [--totp <t>] --json`
+   - В одном окне: `add --auto-proxy → login → codex-auth (+ Hero-SMS при запросе телефона) → close browser → check --probe-jail`.
+
+### B. «Новый акк» (с безопасной сменой 2FA!)
+**Только если пользователь явно сказал «новый акк»** (или прямо попросил сменить 2FA):
+1. `codex-mgr acc onboard <alias> --email <e> --password <p> [--totp <t>] --rotate-2fa --json`
+   - Цикл: `add → login → bind-passkey → rotate-2fa → clear-passkeys → codex-auth + Hero-SMS → close → check --probe-jail`.
+2. После отлёжки 24ч+ (по команде пользователя): `check-email-ready` → `change-email` → `change-password`.
+
+---
+
+## Протокол перехвата руля (`needs_agent`, `needs_human`, `aliasmode_unavailable`)
+
+Браузерные команды возвращают единый `FlowResult`:
+```json
+{
+  "ok": false,
+  "status": "needs_agent | needs_human | aliasmode_unavailable | ok | error | blocked_by_cooldown",
+  "account": "acc01",
+  "profile_id": "prof_id",
+  "cdp_url": "ws://127.0.0.1:9333/devtools/browser/...",
+  "current_url": "https://...",
+  "next_action": "agent_takeover | human_captcha | email_code | none",
+  "message": "...",
+  "data": {}
+}
+```
+
+- **`status == "aliasmode_unavailable"`:** AliasMode не установлен или не запущен. Сообщи пользователю, что для `acc switch` / `acc check` / прокси-роутера он не нужен, а для браузерных действий нужно запустить AliasMode (или использовать `acc codex-auth --manual`).
+- **`status == "needs_agent"`:** окно AliasMode открыто и ждёт.
+  - Если в текущей среде доступен MCP AliasMode — подключись к `profile_id`, сделай один снимок экрана/DOM, довыполни шаг (или обнови селектор в `src/codex_mgr/flows/*.py` и прогони `uv run pytest -v`).
+  - Если MCP AliasMode недоступен (например, в чистом Codex CLI) — сообщи пользователю `profile_id`, `current_url` и `message`, чтобы завершить шаг в открытом окне браузера, затем повтори команду.
+  - Если `totp_secret` или токены обновились вручную — обязательно синхронизируй их в `vault.db` и `data/accounts/<alias>/`.
+- **`status == "needs_human"`:**
+  - `next_action == "human_captcha"` → не трогай браузер, попроси пользователя пройти CAPTCHA вручную, затем повтори команду.
+  - `next_action == "email_code"` → попроси у пользователя код с почты и вызови команду повторно с `--code <CODE>`.
+
+---
+
+## Диагностика квот и Capacity Jail (`acc check`)
+
+1. **Два разных режима — не путать:**
+   - `codex-mgr acc check <alias> --json` — только `GET /backend-api/wham/usage` (план, 5h/weekly квоты, срок JWT). Генерацию не тратит и **не** проверяет capacity jail.
+   - `codex-mgr acc check <alias> --probe-jail --json` — проверяет capacity jail: по умолчанию **3 SSE-запроса** (`--probe-count 3`, `--reasoning medium`, пауза `1.5s`, **fail-fast без ретраев**).
+   - Если `wham/usage` показал `limit_reached=True` (0% квоты), запрос к модели пропускается (`skipped_quota_exhausted`).
+2. **Разделение «сдох прокси» vs «джейл аккаунта» (`--verify-reserve`):**
+   - При сбое/таймауте прогоняй `codex-mgr acc check <alias> --probe-jail --verify-reserve 1 --json` (можно с `--auto-swap-proxy`):
+     - `diagnosis="proxy_issue"` → аккаунт **живой** (cooldown не ставится), перевесь прокси через `acc set-proxy`;
+     - `diagnosis="account_capacity_jail"` → подтверждён джейл аккаунта, ставится cooldown — **не ретраить**.
+3. **Когда нужен `--via cli`:**
+   - Основной путь — `--via http` (`curl_cffi` SSE). `--via cli` — только для явной ручной сверки, без автофоллбэка.
+4. **OAuth-токены и рефреш:**
+   - `access_token` живёт ~10 дней и продлевается фоновым POST-запросом через `refresh_token` (`acc check <alias> --refresh`) — **браузер не нужен**. `refresh_token` одноразовый: никогда не рефрешить во временной папке без сохранения новой пары обратно.
+5. **Протокол отлёжки после `account_capacity_jail`:**
+   1. Сбросить сессии (`acc logout-all <alias>` или `change-password --logout-all` + `rotate-2fa` для покупных акков).
+   2. Отлёжка 24–72ч (`codex-mgr acc cooldown <alias> --hours 48 --json`) — полная тишина.
+   3. После отлёжки: `acc cooldown <alias> --clear` → чистый вход (`acc login` + `acc codex-auth`) → `acc check <alias> --probe-jail --json`.

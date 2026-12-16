@@ -1,0 +1,2029 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal
+from urllib.parse import parse_qs, unquote, urlparse
+
+import qrcode
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from codex_mgr.backup import BackupError, export_backup, import_backup
+from codex_mgr.browser.aliasmode import AliasModeDriver, AliasModeError, AliasModeUnavailableError
+from codex_mgr.installer import get_setup_status, install_cli_and_skills
+from codex_mgr.checker import (
+    THROTTLE_LATENCY_MS,
+    check_account_http,
+    is_capacity_overload_error,
+)
+from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
+from codex_mgr.db import VaultDB, _parse_iso, utc_now_iso
+from codex_mgr.flows.codex_oauth import run_codex_oauth_flow
+from codex_mgr.flows.common import (
+    FlowResult,
+    capture_headless_screenshot_if_needed,
+    connect_cdp_page,
+    reopen_visible_on_takeover,
+)
+from codex_mgr.flows.credentials import (
+    run_check_email_ready_flow,
+    run_logout_all_flow,
+)
+from codex_mgr.flows.login import run_login_flow
+from codex_mgr.flows.phone import run_bind_phone_flow
+from codex_mgr.flows.rotate_2fa import run_rotate_2fa_flow
+from codex_mgr.herosms import HeroSMSClient, HeroSMSError
+from codex_mgr.oauth import (
+    OAuthError,
+    decode_jwt_exp,
+    load_codex_auth_file,
+    refresh_oauth_tokens,
+    save_codex_auth_files,
+)
+from codex_mgr.proxy import ParsedProxy, check_proxy, parse_proxy, scan_proxies
+from codex_mgr.router import InMemoryProxyRouter
+from codex_mgr.settings_store import SettingsStore
+from codex_mgr.switcher import detect_active_alias, switch_account
+from codex_mgr.totp import build_otpauth_uri, extract_secret, generate_code
+from codex_mgr.web.jobs import JobConflictError, JobContext, JobManager
+
+SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "totp_secret",
+        "raw_url",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "herosms_api_key",
+        "secret",
+    }
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+HEROSMS_CACHE_TTL_SEC = 300.0
+ALIASMODE_CACHE_TTL_SEC = 15.0
+
+
+def country_code_to_flag(code: str | None) -> str:
+    if not code:
+        return "🌐"
+    clean = code.strip().upper()
+    if len(clean) != 2 or not clean.isalpha():
+        return "🌐"
+    return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in clean)
+
+
+def strip_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: strip_secrets(v) for k, v in obj.items() if str(k).lower() not in SECRET_KEYS}
+    if isinstance(obj, list):
+        return [strip_secrets(item) for item in obj]
+    return obj
+
+
+def _mask_proxy_row(row: dict[str, Any]) -> dict[str, Any]:
+    masked = (
+        f"http://{row['username']}:***@{row['host']}:{row['port']}"
+        if row.get("username")
+        else f"http://{row['host']}:{row['port']}"
+    )
+    country = row.get("country")
+    return {
+        "id": row["id"],
+        "proxy": masked,
+        "host": row["host"],
+        "port": row["port"],
+        "exit_ip": row.get("exit_ip"),
+        "country": country,
+        "country_flag": country_code_to_flag(country),
+        "timezone": row.get("timezone"),
+        "is_hosting": bool(row.get("is_hosting")),
+        "openai_latency_ms": row.get("openai_latency_ms"),
+        "verdict": row.get("verdict"),
+        "verdict_reason": row.get("verdict_reason"),
+        "assigned_alias": row.get("assigned_alias"),
+        "last_checked_at": row.get("last_checked_at"),
+    }
+
+
+def _parsed_from_row(row: dict[str, Any]) -> ParsedProxy:
+    return ParsedProxy(
+        raw_url=row["raw_url"],
+        host=row["host"],
+        port=int(row["port"]),
+        username=row.get("username"),
+        password=row.get("password"),
+    )
+
+
+def _remaining_seconds(iso_ts: str | None) -> int | None:
+    dt = _parse_iso(iso_ts)
+    if dt is None:
+        return None
+    diff = int((dt - datetime.now(timezone.utc)).total_seconds())
+    return diff if diff > 0 else 0
+
+
+def _latest_check_metrics_by_account(db: VaultDB) -> dict[int, dict[str, Any]]:
+    metrics: dict[int, dict[str, Any]] = {}
+    events = db.list_events(limit=300)
+    for ev in events:
+        if ev.get("event_type") != "check":
+            continue
+        acc_id = ev.get("account_id")
+        if acc_id is None or acc_id in metrics:
+            continue
+        raw = ev.get("details_json")
+        if not raw:
+            continue
+        try:
+            details = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(details, dict):
+            metrics[int(acc_id)] = {
+                "last_probe_latency_ms": details.get("probe_latency_ms"),
+                "last_probe_latencies_ms": details.get("probe_latencies_ms") or [],
+                "last_jail_status": details.get("jail_probe_status"),
+                "last_diagnosis": details.get("diagnosis"),
+                "last_checked_at": ev.get("created_at"),
+            }
+    return metrics
+
+
+def _sanitize_account_rich(
+    settings: Settings,
+    db: VaultDB,
+    acc: dict[str, Any],
+    proxy_row: dict[str, Any] | None,
+    *,
+    active_alias: str | None = None,
+    check_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    in_cd, cd_until = db.is_in_cooldown(acc)
+    waiting_24h, after_ts = db.is_email_change_waiting(acc)
+    acc_path = settings.accounts_dir / acc["alias"]
+    masked_proxy = _mask_proxy_row(proxy_row) if proxy_row else None
+    cm = check_metrics or {}
+    return {
+        "id": acc["id"],
+        "alias": acc["alias"],
+        "email": acc["email"],
+        "has_totp": bool(acc.get("totp_secret")),
+        "phone": acc.get("phone"),
+        "proxy_id": acc.get("proxy_id"),
+        "proxy": masked_proxy["proxy"] if masked_proxy else None,
+        "proxy_info": masked_proxy,
+        "aliasmode_profile_id": acc.get("aliasmode_profile_id"),
+        "status": acc.get("status"),
+        "plan_type": acc.get("plan_type"),
+        "subscription_expires_at": acc.get("subscription_expires_at"),
+        "quota_5h_used_pct": acc.get("quota_5h_used_pct"),
+        "quota_weekly_used_pct": acc.get("quota_weekly_used_pct"),
+        "token_expires_at": acc.get("token_expires_at"),
+        "first_login_at": acc.get("first_login_at"),
+        "email_change_after": acc.get("email_change_after"),
+        "email_change_ready": bool(acc.get("email_change_ready")),
+        "email_change_waiting": waiting_24h,
+        "email_change_remaining_sec": _remaining_seconds(after_ts) if waiting_24h else 0,
+        "cooldown_until": acc.get("cooldown_until"),
+        "in_cooldown": in_cd,
+        "cooldown_remaining_sec": _remaining_seconds(cd_until) if in_cd else 0,
+        "notes": acc.get("notes"),
+        "created_at": acc.get("created_at"),
+        "updated_at": acc.get("updated_at"),
+        "is_active": acc["alias"] == active_alias,
+        "has_codex_auth": (acc_path / "codex_auth.json").exists(),
+        "has_web_session": (acc_path / "web_session.json").exists(),
+        "last_probe_latency_ms": cm.get("last_probe_latency_ms"),
+        "last_probe_latencies_ms": cm.get("last_probe_latencies_ms") or [],
+        "last_jail_status": cm.get("last_jail_status"),
+        "last_diagnosis": cm.get("last_diagnosis"),
+        "last_checked_at": cm.get("last_checked_at"),
+    }
+
+
+def parse_totp_mapping(totp_text: str | None) -> dict[str, str]:
+    """Parse otpauth:// URIs or `email<sep>secret` lines into {email_lower: base32_secret}."""
+    mapping: dict[str, str] = {}
+    if not totp_text:
+        return mapping
+    for raw_line in totp_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("otpauth://"):
+            try:
+                parsed = urlparse(line)
+                secret = extract_secret(line)
+                label = unquote(parsed.path.lstrip("/"))
+                email_match = re.search(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", label)
+                if not email_match:
+                    qs = parse_qs(parsed.query)
+                    for vals in qs.values():
+                        for v in vals:
+                            m = re.search(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", unquote(v))
+                            if m:
+                                email_match = m
+                                break
+                if email_match:
+                    mapping[email_match.group(0).lower()] = secret
+            except Exception:
+                continue
+        else:
+            parts = re.split(r"[\t;, ]+", line)
+            if len(parts) >= 2 and "@" in parts[0]:
+                try:
+                    mapping[parts[0].strip().lower()] = extract_secret(parts[1])
+                except Exception:
+                    continue
+    return mapping
+
+
+def _next_free_alias(used: set[str], prefix: str = "acc") -> str:
+    idx = 1
+    while True:
+        cand = f"{prefix}{idx:02d}"
+        if cand not in used:
+            used.add(cand)
+            return cand
+        idx += 1
+
+
+def parse_batch_accounts_input(
+    accounts_text: str,
+    totp_text: str | None,
+    *,
+    existing_aliases: set[str],
+    existing_emails: set[str],
+    blacklisted_emails: set[str],
+    alias_prefix: str = "acc",
+) -> list[dict[str, Any]]:
+    totp_map = parse_totp_mapping(totp_text)
+    used_aliases = set(existing_aliases)
+    seen_emails = set(existing_emails)
+    items: list[dict[str, Any]] = []
+
+    for lineno, raw_line in enumerate(accounts_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        alias: str | None = None
+        email: str = ""
+        password: str = ""
+        inline_totp: str | None = None
+
+        if "\t" in line:
+            parts = [p.strip() for p in line.split("\t") if p.strip()]
+        elif ";" in line:
+            parts = [p.strip() for p in line.split(";") if p.strip()]
+        elif ":" in line and "@" in line.split(":", 1)[0]:
+            # email:password[:totp]
+            parts = [p.strip() for p in line.split(":")]
+        else:
+            parts = line.split()
+
+        if len(parts) < 2:
+            items.append(
+                {
+                    "line": lineno,
+                    "alias": None,
+                    "email": line[:64],
+                    "has_totp": False,
+                    "status": "invalid",
+                    "reason": "Нужно минимум 2 поля: email и password",
+                }
+            )
+            continue
+
+        if "@" in parts[0]:
+            email = parts[0]
+            password = parts[1]
+            if len(parts) >= 3:
+                inline_totp = parts[2]
+        elif len(parts) >= 3 and "@" in parts[1]:
+            alias = parts[0]
+            email = parts[1]
+            password = parts[2]
+            if len(parts) >= 4:
+                inline_totp = parts[3]
+        else:
+            items.append(
+                {
+                    "line": lineno,
+                    "alias": None,
+                    "email": parts[0][:64],
+                    "has_totp": False,
+                    "status": "invalid",
+                    "reason": "Не найден email в строке",
+                }
+            )
+            continue
+
+        email_norm = email.strip().lower()
+        resolved_totp: str | None = None
+        totp_source = "none"
+        if inline_totp:
+            try:
+                resolved_totp = extract_secret(inline_totp)
+                totp_source = "inline"
+            except Exception:
+                resolved_totp = None
+        if not resolved_totp and email_norm in totp_map:
+            resolved_totp = totp_map[email_norm]
+            totp_source = "otpauth_matched"
+
+        status = "ready"
+        reason = "Готов к добавлению"
+        if email_norm in blacklisted_emails:
+            status = "blacklisted"
+            reason = "Email в чёрном списке"
+        elif email_norm in seen_emails:
+            status = "duplicate"
+            reason = "Email уже существует в базе"
+        elif alias and alias in used_aliases:
+            status = "duplicate"
+            reason = f"Алиас '{alias}' уже занят"
+        else:
+            if not alias:
+                alias = _next_free_alias(used_aliases, prefix=alias_prefix)
+            else:
+                used_aliases.add(alias)
+            seen_emails.add(email_norm)
+
+        items.append(
+            {
+                "line": lineno,
+                "alias": alias,
+                "email": email.strip(),
+                "password": password,
+                "totp_secret": resolved_totp,
+                "has_totp": bool(resolved_totp),
+                "totp_source": totp_source,
+                "status": status,
+                "reason": reason,
+            }
+        )
+    return items
+
+
+# ======================== REQUEST MODELS ========================
+
+
+class CreateAccountRequest(BaseModel):
+    alias: str = Field(..., min_length=1, max_length=64)
+    email: str = Field(..., min_length=3, max_length=256)
+    password: str = Field(..., min_length=1, max_length=512)
+    totp: str | None = None
+    proxy: str | None = None
+    auto_proxy: bool = True
+    profile_id: str | None = None
+    no_create_profile: bool = False
+    notes: str | None = None
+    mode: str = "normal"  # normal | new_account
+
+
+class BatchPreviewRequest(BaseModel):
+    accounts_text: str
+    totp_text: str | None = None
+    alias_prefix: str = "acc"
+
+
+class BatchAddRequest(BaseModel):
+    accounts_text: str
+    totp_text: str | None = None
+    alias_prefix: str = "acc"
+    auto_proxy: bool = True
+    no_create_profile: bool = False
+    mode: str = "normal"  # normal | new_account
+
+
+class SwitchAccountRequest(BaseModel):
+    force: bool = False
+    restart_codex: bool = False
+
+
+class AccountActionRequest(BaseModel):
+    headless: bool | None = None
+    force: bool = False
+    hours: float = 24.0
+    cooldown_hours: float = 24.0
+    close_profile: bool = True
+    refresh: bool = False
+    probe_count: int = Field(default=3, ge=1, le=5)
+    reasoning: Literal["none", "low", "medium", "high"] = "medium"
+    verify_reserve: int = Field(default=1, ge=0, le=3)
+    auto_swap_proxy: bool = True
+    via: Literal["http", "cli"] = "http"
+    model: str = "gpt-6.2-sol"
+    url: str | None = None
+    port: int = 1455
+
+
+class SetProxyRequest(BaseModel):
+    proxy_id: int | None = None
+    proxy: str | None = None
+    force: bool = False
+
+
+class ProxyImportRequest(BaseModel):
+    proxies_text: str
+
+
+class ProxyScanRequest(BaseModel):
+    concurrency: int = Field(default=10, ge=1, le=50)
+    timeout: float = Field(default=8.0, ge=2.0, le=30.0)
+    max_latency_ms: int | None = None
+    prune_bad: bool = False
+
+
+class BlacklistAddRequest(BaseModel):
+    email: str
+    reason: str = "deactivated"
+
+
+class SettingsPatchRequest(BaseModel):
+    router_port: int | None = None
+    headless_default: bool | None = None
+    isolate_installation_id: bool | None = None
+    auto_check_enabled: bool | None = None
+    auto_check_interval_min: int | None = None
+
+
+class BackupImportRequest(BaseModel):
+    payload: dict[str, Any]
+    mode: Literal["merge", "replace"] = "merge"
+    reset_aliasmode_profiles: bool = True
+    include_env: bool = True
+    include_sessions: bool = True
+
+
+class InstallSkillRequest(BaseModel):
+    targets: list[str] | None = None
+    install_cli: bool = True
+
+
+@dataclass
+class AppRuntime:
+    settings: Settings
+    db: VaultDB
+    settings_store: SettingsStore
+    jobs: JobManager
+    router: InMemoryProxyRouter | None
+    codex_dir: Path | None
+    enable_router: bool
+    enable_scheduler: bool
+    herosms_balance_fn: Callable[[], float] | None = None
+    herosms_cache: dict[str, Any] = field(default_factory=dict)
+    herosms_cached_monotonic: float = 0.0
+    aliasmode_health_fn: Callable[[], bool] | None = None
+    aliasmode_cache: dict[str, Any] = field(default_factory=dict)
+    aliasmode_cached_monotonic: float = 0.0
+    scheduler_task: asyncio.Task[Any] | None = None
+
+
+def _sync_router_to_active(rt: AppRuntime) -> str | None:
+    active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+    if rt.router is None:
+        return active_alias
+    if not active_alias:
+        rt.router.clear_upstream()
+        return None
+    acc = rt.db.get_account(active_alias)
+    if not acc or acc.get("status") == "deactivated" or not acc.get("proxy_id"):
+        rt.router.clear_upstream()
+        return active_alias
+    proxy_row = rt.db.get_proxy(acc["proxy_id"])
+    if not proxy_row:
+        rt.router.clear_upstream()
+        return active_alias
+    rt.router.set_upstream(
+        _parsed_from_row(proxy_row),
+        alias=active_alias,
+        country=proxy_row.get("country"),
+        exit_ip=proxy_row.get("exit_ip"),
+        verdict=proxy_row.get("verdict"),
+    )
+    return active_alias
+
+
+def _get_herosms_info(rt: AppRuntime, *, refresh: bool = False) -> dict[str, Any]:
+    if not rt.settings.herosms_api_key and rt.herosms_balance_fn is None:
+        return {"configured": False, "balance": None, "error": None, "cached_at": None}
+
+    now_m = time.monotonic()
+    if not refresh and rt.herosms_cache and (now_m - rt.herosms_cached_monotonic) < HEROSMS_CACHE_TTL_SEC:
+        return dict(rt.herosms_cache)
+
+    try:
+        if rt.herosms_balance_fn is not None:
+            bal = float(rt.herosms_balance_fn())
+        else:
+            client = HeroSMSClient(rt.settings.herosms_api_key, timeout=8.0)
+            try:
+                bal = client.get_balance()
+            finally:
+                client.close()
+        info = {"configured": True, "balance": round(bal, 4), "error": None, "cached_at": utc_now_iso()}
+    except Exception as exc:
+        info = {
+            "configured": True,
+            "balance": rt.herosms_cache.get("balance"),
+            "error": str(exc) if isinstance(exc, HeroSMSError) else type(exc).__name__,
+            "cached_at": utc_now_iso(),
+        }
+
+    rt.herosms_cache = info
+    rt.herosms_cached_monotonic = now_m
+    return dict(info)
+
+
+def _get_aliasmode_info(rt: AppRuntime, *, refresh: bool = False) -> dict[str, Any]:
+    now_m = time.monotonic()
+    if not refresh and rt.aliasmode_cache and (now_m - rt.aliasmode_cached_monotonic) < ALIASMODE_CACHE_TTL_SEC:
+        return dict(rt.aliasmode_cache)
+
+    available = False
+    try:
+        if rt.aliasmode_health_fn is not None:
+            available = bool(rt.aliasmode_health_fn())
+        else:
+            with AliasModeDriver(rt.settings.aliasmode_api_url, timeout=0.35) as drv:
+                available = drv.healthcheck()
+    except Exception:
+        available = False
+
+    info = {
+        "available": available,
+        "api_url": rt.settings.aliasmode_api_url,
+        "checked_at": utc_now_iso(),
+    }
+    rt.aliasmode_cache = info
+    rt.aliasmode_cached_monotonic = now_m
+    return dict(info)
+
+
+def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
+    checked = 0
+    for acc in rt.db.list_accounts():
+        if acc.get("status") != "codex_ready":
+            continue
+        in_cd, _ = rt.db.is_in_cooldown(acc)
+        if in_cd or not acc.get("proxy_id"):
+            continue
+        proxy_row = rt.db.get_proxy(acc["proxy_id"])
+        if not proxy_row or proxy_row.get("verdict") in ("dead", "burned"):
+            continue
+        acc_path = rt.settings.accounts_dir / acc["alias"]
+        auth_doc = load_codex_auth_file(acc_path)
+        if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+            continue
+        try:
+            res = check_account_http(
+                dict(auth_doc["tokens"]),
+                proxy_row["raw_url"],
+                probe_jail=False,
+                account_dir=acc_path,
+                codex_cli_bin=rt.settings.codex_cli_bin,
+                proxy_timezone=proxy_row.get("timezone"),
+            )
+            updates: dict[str, Any] = {}
+            if res.plan_type is not None:
+                updates["plan_type"] = res.plan_type
+            if res.quota_5h_used_pct is not None:
+                updates["quota_5h_used_pct"] = res.quota_5h_used_pct
+            if res.quota_weekly_used_pct is not None:
+                updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
+            if res.status == "session_expired":
+                updates["status"] = "session_expired"
+            if updates:
+                rt.db.update_account(acc["alias"], **updates)
+            checked += 1
+        except Exception:
+            continue
+    if checked > 0:
+        rt.jobs.broadcast("overview_changed", {"source": "auto_check", "checked": checked})
+    return checked
+
+
+async def _auto_check_loop(rt: AppRuntime) -> None:
+    while True:
+        cfg = rt.settings_store.load()
+        sleep_sec = max(60, int(cfg.auto_check_interval_min) * 60)
+        try:
+            await asyncio.sleep(sleep_sec)
+        except asyncio.CancelledError:
+            return
+        cfg = rt.settings_store.load()
+        if not cfg.auto_check_enabled:
+            continue
+        await asyncio.to_thread(_run_read_only_auto_check_once, rt)
+
+
+def _create_account_record(
+    rt: AppRuntime,
+    *,
+    alias: str,
+    email: str,
+    password: str,
+    totp: str | None = None,
+    proxy: str | None = None,
+    auto_proxy: bool = True,
+    profile_id: str | None = None,
+    no_create_profile: bool = False,
+    notes: str | None = None,
+    mode: str = "normal",
+) -> tuple[dict[str, Any], str | None]:
+    bl_entry = rt.db.get_blacklist_entry(email)
+    if bl_entry is not None:
+        raise ValueError(f"Email '{email}' в чёрном списке ({bl_entry['reason']})")
+    if rt.db.get_account(alias) is not None:
+        raise ValueError(f"Алиас '{alias}' уже существует")
+    existing_email = rt.db.get_account_by_email(email)
+    if existing_email is not None:
+        raise ValueError(f"Email '{email}' уже привязан к '{existing_email['alias']}'")
+
+    warning: str | None = None
+    proxy_row: dict[str, Any] | None = None
+
+    if proxy:
+        raw = proxy.strip()
+        if raw.isdigit():
+            proxy_row = rt.db.get_proxy(int(raw))
+            if not proxy_row:
+                raise ValueError(f"Прокси id={raw} не найдена")
+        else:
+            parsed = parse_proxy(raw)
+            existing = rt.db.get_proxy_by_url(parsed.raw_url)
+            if existing:
+                proxy_row = existing
+            else:
+                pid = rt.db.upsert_proxy(
+                    raw_url=parsed.raw_url,
+                    host=parsed.host,
+                    port=parsed.port,
+                    username=parsed.username,
+                    password=parsed.password,
+                )
+                proxy_row = rt.db.get_proxy(pid)
+        assert proxy_row is not None
+        if proxy_row.get("assigned_alias"):
+            raise ValueError(f"Прокси id={proxy_row['id']} уже занята '{proxy_row['assigned_alias']}'")
+        if proxy_row.get("verdict") in ("dead", "burned"):
+            raise ValueError(f"Прокси id={proxy_row['id']} имеет статус '{proxy_row['verdict']}'")
+        if proxy_row.get("verdict") == "warn":
+            warning = "Выбрана датацентровая прокси (verdict=warn)."
+    elif auto_proxy:
+        proxy_row = rt.db.pick_best_free_proxy()
+        if not proxy_row:
+            raise ValueError("Нет свободных прокси со статусом good/warn. Сначала просканируйте пул прокси.")
+        if proxy_row.get("verdict") == "warn":
+            warning = "Выбрана датацентровая прокси (verdict=warn)."
+
+    norm_totp = extract_secret(totp) if totp else None
+    resolved_profile_id = profile_id
+    if not resolved_profile_id and not no_create_profile and proxy_row is not None:
+        with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+            resolved_profile_id = drv.create_profile(alias, _parsed_from_row(proxy_row), group="codex")
+
+    note_final = notes
+    if mode == "new_account":
+        tag = "[new_account: перепривязка после 24ч]"
+        note_final = f"{note_final} {tag}".strip() if note_final else tag
+
+    acc_id = rt.db.create_account(
+        alias=alias,
+        email=email.strip(),
+        password=password,
+        proxy_id=proxy_row["id"] if proxy_row else None,
+        totp_secret=norm_totp,
+        aliasmode_profile_id=resolved_profile_id,
+        notes=note_final,
+    )
+    account_dir(rt.settings, alias)
+    rt.db.log_event(acc_id, "account_add", "ok", {"proxy_id": proxy_row["id"] if proxy_row else None, "mode": mode})
+    acc = rt.db.get_account(alias)
+    assert acc is not None
+    return acc, warning
+
+
+def _execute_account_check_job(
+    rt: AppRuntime,
+    alias: str,
+    req: AccountActionRequest,
+    *,
+    probe_jail: bool,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    acc = rt.db.get_account(alias)
+    if not acc:
+        return {"ok": False, "status": "error", "message": f"Аккаунт '{alias}' не найден"}
+    if not req.force:
+        in_cd, until = rt.db.is_in_cooldown(acc)
+        if in_cd:
+            return {
+                "ok": False,
+                "status": "error",
+                "message": f"Аккаунт '{alias}' в cooldown до {until} (передайте force=true)",
+            }
+    if not acc.get("proxy_id"):
+        return {"ok": False, "status": "error", "message": f"У '{alias}' нет прокси (fail-closed)"}
+    proxy_row = rt.db.get_proxy(acc["proxy_id"])
+    assert proxy_row is not None
+
+    acc_path = account_dir(rt.settings, alias)
+    auth_doc = load_codex_auth_file(acc_path)
+    if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+        return {"ok": False, "status": "error", "message": f"Нет codex_auth.json для '{alias}'"}
+
+    tokens = dict(auth_doc["tokens"])
+    refreshed = False
+    if req.refresh:
+        ctx.log("Обновление OAuth-токенов через refresh_token...")
+        ref_tok = tokens.get("refresh_token")
+        if not ref_tok:
+            return {"ok": False, "status": "error", "message": "Нет refresh_token"}
+        try:
+            new_tokens = refresh_oauth_tokens(str(ref_tok), proxy_row["raw_url"])
+        except OAuthError as exc:
+            rt.db.update_account(alias, status="session_expired")
+            return {"ok": False, "status": "error", "message": f"Ошибка рефреша OAuth: {exc}"}
+        save_codex_auth_files(acc_path, new_tokens)
+        exp_dt = decode_jwt_exp(new_tokens.get("access_token"))
+        if exp_dt:
+            rt.db.update_account(alias, token_expires_at=exp_dt.isoformat())
+        tokens = new_tokens
+        refreshed = True
+
+    ctx.set_progress(30, f"Запрос к OpenAI ({'probe-jail' if probe_jail else 'wham/usage'})...")
+    res = check_account_http(
+        tokens,
+        proxy_row["raw_url"],
+        probe_jail=probe_jail,
+        probe_via=req.via,
+        model=req.model,
+        reasoning=req.reasoning,
+        probe_count=req.probe_count,
+        account_dir=acc_path,
+        codex_cli_bin=rt.settings.codex_cli_bin,
+        proxy_timezone=proxy_row.get("timezone"),
+    )
+
+    updates: dict[str, Any] = {}
+    if res.tokens_refreshed_by_cli and res.refreshed_token_expires_at:
+        updates["token_expires_at"] = res.refreshed_token_expires_at
+        refreshed = True
+    if res.plan_type is not None:
+        updates["plan_type"] = res.plan_type
+    if res.quota_5h_used_pct is not None:
+        updates["quota_5h_used_pct"] = res.quota_5h_used_pct
+    if res.quota_weekly_used_pct is not None:
+        updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
+
+    effective_status = res.status
+    effective_retry_after = res.retry_after_sec
+    diagnosis: str | None = None
+    reserve_checks: list[dict[str, Any]] = []
+    swap_aliasmode_updated: bool | None = None
+    swap_warning: str | None = None
+
+    if probe_jail and req.verify_reserve > 0 and res.status in ("jailed_403", "error"):
+        ctx.set_progress(65, "Проверка на резервном прокси (отделяем proxy_issue от джейла)...")
+        latest_doc = load_codex_auth_file(acc_path)
+        if latest_doc and isinstance(latest_doc.get("tokens"), dict):
+            tokens = dict(latest_doc["tokens"])
+
+        candidates = [
+            p
+            for p in rt.db.list_proxies(free_only=True)
+            if p.get("verdict") in ("good", "warn") and p["id"] != acc["proxy_id"]
+        ][: req.verify_reserve]
+        if not candidates:
+            diagnosis = "no_free_reserve_proxies"
+        else:
+            for rp in candidates:
+                r_res = check_account_http(
+                    tokens,
+                    rp["raw_url"],
+                    probe_jail=True,
+                    probe_via=req.via,
+                    model=req.model,
+                    reasoning=req.reasoning,
+                    probe_count=req.probe_count,
+                    account_dir=acc_path,
+                    codex_cli_bin=rt.settings.codex_cli_bin,
+                    proxy_timezone=rp.get("timezone"),
+                )
+                if r_res.tokens_refreshed_by_cli:
+                    refreshed = True
+                    if r_res.refreshed_token_expires_at:
+                        updates["token_expires_at"] = r_res.refreshed_token_expires_at
+                    latest_doc = load_codex_auth_file(acc_path)
+                    if latest_doc and isinstance(latest_doc.get("tokens"), dict):
+                        tokens = dict(latest_doc["tokens"])
+                if r_res.plan_type is not None and "plan_type" not in updates:
+                    updates["plan_type"] = r_res.plan_type
+                if r_res.quota_5h_used_pct is not None and "quota_5h_used_pct" not in updates:
+                    updates["quota_5h_used_pct"] = r_res.quota_5h_used_pct
+                if r_res.quota_weekly_used_pct is not None and "quota_weekly_used_pct" not in updates:
+                    updates["quota_weekly_used_pct"] = r_res.quota_weekly_used_pct
+
+                masked_rp = _mask_proxy_row(rp)
+                reserve_checks.append(
+                    {
+                        "proxy_id": rp["id"],
+                        "proxy": masked_rp["proxy"],
+                        "status": r_res.status,
+                        "jail_probe_status": r_res.jail_probe_status,
+                        "probe_latency_ms": r_res.probe_latency_ms,
+                        "retry_after_sec": r_res.retry_after_sec,
+                    }
+                )
+                reserve_throttled = r_res.jail_probe_status == "throttled_suspect" or (
+                    r_res.probe_latency_ms is not None and r_res.probe_latency_ms >= THROTTLE_LATENCY_MS
+                )
+                if r_res.status == "healthy" and not reserve_throttled:
+                    break
+
+            clean_winners = [
+                c
+                for c in reserve_checks
+                if c["status"] == "healthy"
+                and c.get("jail_probe_status") != "throttled_suspect"
+                and not (c.get("probe_latency_ms") is not None and c["probe_latency_ms"] >= THROTTLE_LATENCY_MS)
+            ]
+            throttled_reserve_hits = [
+                c
+                for c in reserve_checks
+                if c["status"] == "healthy"
+                and (
+                    c.get("jail_probe_status") == "throttled_suspect"
+                    or (c.get("probe_latency_ms") is not None and c["probe_latency_ms"] >= THROTTLE_LATENCY_MS)
+                )
+            ]
+
+            if clean_winners:
+                diagnosis = "proxy_issue"
+                effective_status = "healthy"
+                if req.auto_swap_proxy and not is_capacity_overload_error(res.raw_error):
+                    winner = clean_winners[0]
+                    old_pid = acc["proxy_id"]
+                    new_pid = winner["proxy_id"]
+                    rt.db.set_account_proxy(alias, new_pid)
+                    rt.db.set_proxy_verdict(old_pid, "burned", "proxy_blocked_codex")
+                    ctx.log(f"Автозамена прокси: id={old_pid} (burned) → id={new_pid}")
+                    new_prow = rt.db.get_proxy(new_pid)
+                    if new_prow and acc.get("aliasmode_profile_id"):
+                        try:
+                            with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                                drv.update_profile_proxy(acc["aliasmode_profile_id"], _parsed_from_row(new_prow))
+                            swap_aliasmode_updated = True
+                        except AliasModeError as exc:
+                            swap_aliasmode_updated = False
+                            swap_warning = (
+                                f"Прокси перевешена в vault.db на id={new_pid}, но AliasMode-профиль "
+                                f"({acc['aliasmode_profile_id']}) не обновился: {exc}"
+                            )
+                            ctx.log(f"Предупреждение: {swap_warning}")
+                    if rt.router and rt.router.status().get("active_alias") == alias and new_prow:
+                        rt.router.set_upstream(
+                            _parsed_from_row(new_prow),
+                            alias=alias,
+                            country=new_prow.get("country"),
+                            exit_ip=new_prow.get("exit_ip"),
+                            verdict=new_prow.get("verdict"),
+                        )
+            elif any(c["status"] == "jailed_403" for c in reserve_checks) or (
+                throttled_reserve_hits and (res.status == "jailed_403" or is_capacity_overload_error(res.raw_error))
+            ):
+                diagnosis = "account_capacity_jail"
+                effective_status = "jailed_403"
+                for c in reserve_checks:
+                    if c.get("retry_after_sec") and not effective_retry_after:
+                        effective_retry_after = c["retry_after_sec"]
+            else:
+                diagnosis = "inconclusive_reserve_errors"
+
+    if effective_status == "healthy" and res.jail_probe_status == "throttled_suspect" and diagnosis is None:
+        if (proxy_row.get("openai_latency_ms") or 0) < 1500:
+            diagnosis = "suspected_capacity_throttle"
+
+    if effective_status == "healthy":
+        updates["status"] = "codex_ready"
+        updates["cooldown_until"] = None
+    elif effective_status == "session_expired":
+        updates["status"] = "session_expired"
+    elif effective_status == "jailed_403":
+        updates["status"] = "jailed_403"
+        cd_seconds = (
+            24 * 3600
+            if diagnosis == "account_capacity_jail"
+            else (effective_retry_after if (effective_retry_after and effective_retry_after > 60) else 24 * 3600)
+        )
+        updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
+
+    if updates:
+        rt.db.update_account(alias, **updates)
+
+    payload = strip_secrets(
+        {
+            **res.to_dict(),
+            "ok": effective_status == "healthy",
+            "status": "ok" if effective_status == "healthy" else "error",
+            "account": alias,
+            "effective_status": effective_status,
+            "refreshed": refreshed,
+            "diagnosis": diagnosis,
+            "reserve_checks": reserve_checks,
+            "aliasmode_updated": swap_aliasmode_updated,
+            "warning": swap_warning,
+            "message": (
+                f"{alias}: {effective_status}, 5h={updates.get('quota_5h_used_pct', res.quota_5h_used_pct)}%, "
+                f"weekly={updates.get('quota_weekly_used_pct', res.quota_weekly_used_pct)}%, "
+                f"jail={res.jail_probe_status or '-'}"
+                + (f" ({swap_warning})" if swap_warning else "")
+            ),
+        }
+    )
+    rt.db.log_event(
+        acc["id"],
+        "check",
+        effective_status,
+        {**res.to_dict(), "diagnosis": diagnosis, "aliasmode_updated": swap_aliasmode_updated, "warning": swap_warning},
+    )
+    rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "probe-jail" if probe_jail else "check"})
+    return payload
+
+
+def _maybe_reopen_visible(settings: Settings, session: Any, res: FlowResult) -> FlowResult:
+    if not getattr(session, "headless", False) or res.status not in ("needs_human", "needs_agent"):
+        return res
+    with AliasModeDriver(settings.aliasmode_api_url) as drv:
+        return reopen_visible_on_takeover(drv, session, res)
+
+
+def _execute_browser_action_job(
+    rt: AppRuntime,
+    alias: str,
+    action: str,
+    req: AccountActionRequest,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    acc = rt.db.get_account(alias)
+    if not acc:
+        return {"ok": False, "status": "error", "message": f"Аккаунт '{alias}' не найден"}
+
+    if action != "open" and not req.force:
+        in_cd, until = rt.db.is_in_cooldown(acc)
+        if in_cd:
+            return {"ok": False, "status": "error", "message": f"Аккаунт '{alias}' в cooldown до {until}"}
+
+    profile_id = acc.get("aliasmode_profile_id")
+    cfg = rt.settings_store.load()
+    headless = False if action == "open" else (cfg.headless_default if req.headless is None else bool(req.headless))
+    acc_path = account_dir(rt.settings, alias)
+
+    def _run_core() -> dict[str, Any]:
+        nonlocal profile_id
+        try:
+            with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                if not profile_id:
+                    proxy_row = rt.db.get_proxy(acc["proxy_id"]) if acc.get("proxy_id") else None
+                    if not proxy_row:
+                        return {
+                            "ok": False,
+                            "status": "error",
+                            "message": f"У '{alias}' не задан профиль AliasMode и не привязана прокси. Сначала назначьте прокси.",
+                        }
+                    ctx.set_progress(15, f"Создание профиля AliasMode для {alias}...")
+                    profile_id = drv.create_profile(name=alias, proxy=_parsed_from_row(proxy_row))
+                    rt.db.update_account(alias, aliasmode_profile_id=profile_id)
+                ctx.set_progress(25, f"Открытие профиля AliasMode ({profile_id}, headless={headless})...")
+                session = drv.open_profile(profile_id, headless=headless)
+        except AliasModeUnavailableError as exc:
+            return {"ok": False, "status": "aliasmode_unavailable", "message": str(exc)}
+        except AliasModeError as exc:
+            return {"ok": False, "status": "error", "message": f"Ошибка AliasMode: {exc}"}
+
+        if action == "open":
+            target_url = req.url or "https://chatgpt.com"
+            with connect_cdp_page(session) as (_, _, page):
+                if target_url:
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+            return {
+                "ok": True,
+                "status": "ok",
+                "profile_id": session.profile_id,
+                "debug_port": session.debug_port,
+                "message": f"Браузер открыт для '{alias}' (профиль {session.profile_id})",
+            }
+
+        if action == "login":
+            ctx.set_progress(45, "Выполнение входа (email + password + 2FA)...")
+            with connect_cdp_page(session, new_tab=True) as (_, _, page):
+                res = run_login_flow(page, session, acc, acc_path)
+                capture_headless_screenshot_if_needed(page, session, res, acc_path)
+                if res.ok or res.status == "deactivated":
+                    page.close()
+            res = _maybe_reopen_visible(rt.settings, session, res)
+            if res.ok:
+                upd: dict[str, Any] = {
+                    "status": "logged_in",
+                    "first_login_at": res.data.get("first_login_at"),
+                    "email_change_after": res.data.get("email_change_after"),
+                }
+                if res.data.get("plan_type"):
+                    upd["plan_type"] = res.data["plan_type"]
+                if res.data.get("subscription_expires_at"):
+                    upd["subscription_expires_at"] = res.data["subscription_expires_at"]
+                rt.db.update_account(alias, **upd)
+            elif res.status == "deactivated":
+                rt.db.update_account(alias, status="deactivated", notes=res.message)
+            rt.db.log_event(acc["id"], "login", res.status, {"message": res.message})
+            return strip_secrets(res.to_dict())
+
+        if action == "codex-auth":
+            if not acc.get("proxy_id"):
+                return {"ok": False, "status": "error", "message": "Нет прокси (fail-closed)"}
+            proxy_row = rt.db.get_proxy(acc["proxy_id"])
+            assert proxy_row is not None
+            ctx.set_progress(45, "Выполнение OAuth2 PKCE через прокси аккаунта...")
+            with connect_cdp_page(session, new_tab=True) as (_, _, page):
+                res = run_codex_oauth_flow(page, session, acc, proxy_row["raw_url"], acc_path, port=req.port)
+                capture_headless_screenshot_if_needed(page, session, res, acc_path)
+                if res.ok:
+                    page.close()
+            res = _maybe_reopen_visible(rt.settings, session, res)
+            if res.ok:
+                upd = {"status": "codex_ready"}
+                if res.data.get("token_expires_at"):
+                    upd["token_expires_at"] = res.data["token_expires_at"]
+                rt.db.update_account(alias, **upd)
+            rt.db.log_event(acc["id"], "codex_auth", res.status, {"message": res.message})
+            return strip_secrets(res.to_dict())
+
+        if action == "logout-all":
+            ctx.set_progress(50, "Сброс всех активных сессий (Log out of all devices)...")
+            with connect_cdp_page(session, new_tab=True) as (_, _, page):
+                res = run_logout_all_flow(page, session, acc)
+                capture_headless_screenshot_if_needed(page, session, res, acc_path)
+                if res.ok:
+                    page.close()
+            res = _maybe_reopen_visible(rt.settings, session, res)
+            if res.ok:
+                upd = {"status": "session_expired", "token_expires_at": None}
+                if req.cooldown_hours > 0:
+                    until = (datetime.now(timezone.utc) + timedelta(hours=req.cooldown_hours)).isoformat()
+                    upd["status"] = "cooldown"
+                    upd["cooldown_until"] = until
+                rt.db.update_account(alias, **upd)
+                if req.close_profile:
+                    try:
+                        with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                            drv.close_profile(session.profile_id)
+                    except Exception:
+                        pass
+            rt.db.log_event(acc["id"], "logout_all", res.status, {"message": res.message})
+            return strip_secrets(res.to_dict())
+
+        if action == "check-email-ready":
+            ctx.set_progress(50, "Проверка доступности смены email...")
+            with connect_cdp_page(session, new_tab=True) as (_, _, page):
+                res = run_check_email_ready_flow(page, session, acc)
+                capture_headless_screenshot_if_needed(page, session, res, acc_path)
+                if res.ok:
+                    page.close()
+            res = _maybe_reopen_visible(rt.settings, session, res)
+            if res.ok and res.data.get("email_change_ready"):
+                rt.db.update_account(alias, email_change_ready=1, status="email_change_ready")
+            rt.db.log_event(acc["id"], "check_email_ready", res.status, strip_secrets(res.data))
+            return strip_secrets(res.to_dict())
+
+        if action == "rotate-2fa":
+            ctx.set_progress(50, "Смена 2FA (TOTP)...")
+            with connect_cdp_page(session, new_tab=True) as (_, _, page):
+                res = run_rotate_2fa_flow(page, session, acc, acc_path)
+                capture_headless_screenshot_if_needed(page, session, res, acc_path)
+                if res.ok:
+                    page.close()
+            res = _maybe_reopen_visible(rt.settings, session, res)
+            if res.ok and res.data.get("totp_secret"):
+                rt.db.record_credential_backup(acc["id"], "totp_secret", acc.get("totp_secret"))
+                rt.db.update_account(alias, totp_secret=res.data["totp_secret"])
+            rt.db.log_event(acc["id"], "rotate_2fa", res.status, {"message": res.message})
+            return strip_secrets(res.to_dict())
+
+        if action == "bind-phone":
+            if not rt.settings.herosms_api_key:
+                return {"ok": False, "status": "error", "message": "HERO_SMS_API_KEY не задан в .env"}
+            ctx.set_progress(40, "Заказ номера Hero-SMS и привязка телефона...")
+            sms_client = HeroSMSClient(rt.settings.herosms_api_key)
+            try:
+                with connect_cdp_page(session) as (_, _, page):
+                    res = run_bind_phone_flow(page, session, acc, sms_client, rt.settings.herosms_countries)
+            finally:
+                sms_client.close()
+            if res.ok and res.data.get("phone"):
+                rt.db.update_account(alias, phone=res.data["phone"])
+            rt.db.log_event(acc["id"], "bind_phone", res.status, {"message": res.message})
+            return strip_secrets(res.to_dict())
+
+        return {"ok": False, "status": "error", "message": f"Неизвестное действие: {action}"}
+
+    if action == "codex-auth":
+        ctx.log("Ожидание блокировки порта OAuth :1455...")
+        with rt.jobs.oauth_lock:
+            out = _run_core()
+    else:
+        out = _run_core()
+
+    rt.jobs.broadcast("overview_changed", {"alias": alias, "action": action})
+    return out
+
+
+# ======================== APP FACTORY ========================
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    router: InMemoryProxyRouter | None = None,
+    codex_dir: Path | None = None,
+    enable_router: bool = True,
+    enable_scheduler: bool = True,
+    herosms_balance_fn: Callable[[], float] | None = None,
+    aliasmode_health_fn: Callable[[], bool] | None = None,
+    static_dir: Path | None = None,
+) -> FastAPI:
+    cfg_settings = settings or load_settings()
+    ensure_data_dirs(cfg_settings)
+    db = VaultDB(cfg_settings.db_path)
+    db.init_schema()
+    settings_store = SettingsStore(cfg_settings.resolved_app_settings_path())
+    app_cfg = settings_store.load()
+    jobs = JobManager(max_workers=4)
+
+    resolved_router = router
+    if enable_router and resolved_router is None:
+        resolved_router = InMemoryProxyRouter(host="127.0.0.1", port=app_cfg.router_port)
+
+    rt = AppRuntime(
+        settings=cfg_settings,
+        db=db,
+        settings_store=settings_store,
+        jobs=jobs,
+        router=resolved_router,
+        codex_dir=codex_dir,
+        enable_router=enable_router,
+        enable_scheduler=enable_scheduler,
+        herosms_balance_fn=herosms_balance_fn,
+        aliasmode_health_fn=aliasmode_health_fn,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if rt.enable_router and rt.router is not None:
+            try:
+                await rt.router.start()
+            except OSError:
+                # Port already busy (e.g. external service); keep API alive and report router stopped
+                pass
+            _sync_router_to_active(rt)
+        if rt.enable_scheduler:
+            rt.scheduler_task = asyncio.create_task(_auto_check_loop(rt))
+        try:
+            yield
+        finally:
+            if rt.scheduler_task is not None:
+                rt.scheduler_task.cancel()
+                try:
+                    await rt.scheduler_task
+                except asyncio.CancelledError:
+                    pass
+            if rt.router is not None:
+                await rt.router.stop()
+            rt.jobs.shutdown()
+
+    app = FastAPI(title="CodexManager Local API", version="2.0.0", lifespan=lifespan)
+    app.state.runtime = rt
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        ],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ---- Health & Overview ----
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "codex-manager",
+            "version": "2.0.0",
+            "data_dir": str(rt.settings.data_dir.resolve()),
+        }
+
+    @app.get("/proxy.pac")
+    def serve_proxy_pac() -> PlainTextResponse:
+        port = rt.router.bound_port if (rt.router is not None and rt.router.is_running) else rt.settings_store.load().router_port
+        pac = (
+            "function FindProxyForURL(url, host) {\n"
+            "  var h = (host || \"\").toLowerCase();\n"
+            '  if (h === "chatgpt.com" || dnsDomainIs(h, ".chatgpt.com") || h === "auth.openai.com" || h === "api.openai.com") {\n'
+            f'    return "PROXY 127.0.0.1:{port}";\n'
+            "  }\n"
+            '  return "DIRECT";\n'
+            "}\n"
+        )
+        return PlainTextResponse(
+            content=pac,
+            media_type="application/x-ns-proxy-autoconfig",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/overview")
+    def api_overview(refresh_balance: bool = False) -> dict[str, Any]:
+        active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+        accounts_raw = rt.db.list_accounts()
+        proxies_raw = rt.db.list_proxies()
+        proxy_by_id = {p["id"]: p for p in proxies_raw}
+        check_metrics = _latest_check_metrics_by_account(rt.db)
+
+        accounts = [
+            _sanitize_account_rich(
+                rt.settings,
+                rt.db,
+                acc,
+                proxy_by_id.get(acc["proxy_id"]) if acc.get("proxy_id") else None,
+                active_alias=active_alias,
+                check_metrics=check_metrics.get(acc["id"]),
+            )
+            for acc in accounts_raw
+        ]
+
+        proxy_summary = {
+            "total": len(proxies_raw),
+            "free": sum(1 for p in proxies_raw if not p.get("assigned_alias")),
+            "good": sum(1 for p in proxies_raw if p.get("verdict") == "good"),
+            "warn": sum(1 for p in proxies_raw if p.get("verdict") == "warn"),
+            "burned": sum(1 for p in proxies_raw if p.get("verdict") == "burned"),
+            "dead": sum(1 for p in proxies_raw if p.get("verdict") == "dead"),
+            "unchecked": sum(1 for p in proxies_raw if p.get("verdict") == "unchecked"),
+        }
+        router_status = (
+            rt.router.status()
+            if rt.router is not None
+            else {
+                "running": False,
+                "host": "127.0.0.1",
+                "port": rt.settings_store.load().router_port,
+                "active_alias": active_alias,
+                "upstream_masked": None,
+                "fail_closed": True,
+                "stats": {},
+            }
+        )
+        return {
+            "ok": True,
+            "active_alias": active_alias,
+            "accounts": accounts,
+            "router": router_status,
+            "proxy_summary": proxy_summary,
+            "settings": rt.settings_store.load().to_dict(),
+            "herosms": _get_herosms_info(rt, refresh=refresh_balance),
+            "aliasmode": _get_aliasmode_info(rt, refresh=False),
+            "active_jobs": rt.jobs.active_count(),
+            "blacklist_count": len(rt.db.list_blacklist()),
+        }
+
+    # ---- Accounts ----
+
+    @app.post("/api/accounts")
+    def api_create_account(req: CreateAccountRequest) -> dict[str, Any]:
+        try:
+            acc, warning = _create_account_record(
+                rt,
+                alias=req.alias.strip(),
+                email=req.email.strip(),
+                password=req.password,
+                totp=req.totp,
+                proxy=req.proxy,
+                auto_proxy=req.auto_proxy,
+                profile_id=req.profile_id,
+                no_create_profile=req.no_create_profile,
+                notes=req.notes,
+                mode=req.mode,
+            )
+        except (ValueError, AliasModeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        proxy_row = rt.db.get_proxy(acc["proxy_id"]) if acc.get("proxy_id") else None
+        active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+        rt.jobs.broadcast("overview_changed", {"alias": acc["alias"], "action": "add"})
+        return {
+            "ok": True,
+            "account": _sanitize_account_rich(rt.settings, rt.db, acc, proxy_row, active_alias=active_alias),
+            "warning": warning,
+        }
+
+    @app.post("/api/accounts/batch/preview")
+    def api_batch_preview(req: BatchPreviewRequest) -> dict[str, Any]:
+        existing_aliases = {a["alias"] for a in rt.db.list_accounts()}
+        existing_emails = {a["email"].strip().lower() for a in rt.db.list_accounts()}
+        bl_emails = {b["email"].strip().lower() for b in rt.db.list_blacklist()}
+        parsed = parse_batch_accounts_input(
+            req.accounts_text,
+            req.totp_text,
+            existing_aliases=existing_aliases,
+            existing_emails=existing_emails,
+            blacklisted_emails=bl_emails,
+            alias_prefix=req.alias_prefix or "acc",
+        )
+        safe_items = [strip_secrets(item) for item in parsed]
+        return {
+            "ok": True,
+            "items": safe_items,
+            "ready_count": sum(1 for i in safe_items if i["status"] == "ready"),
+            "matched_totp_count": sum(1 for i in safe_items if i.get("has_totp")),
+        }
+
+    @app.post("/api/accounts/batch")
+    def api_batch_add(req: BatchAddRequest) -> dict[str, Any]:
+        existing_aliases = {a["alias"] for a in rt.db.list_accounts()}
+        existing_emails = {a["email"].strip().lower() for a in rt.db.list_accounts()}
+        bl_emails = {b["email"].strip().lower() for b in rt.db.list_blacklist()}
+        parsed = parse_batch_accounts_input(
+            req.accounts_text,
+            req.totp_text,
+            existing_aliases=existing_aliases,
+            existing_emails=existing_emails,
+            blacklisted_emails=bl_emails,
+            alias_prefix=req.alias_prefix or "acc",
+        )
+
+        added: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+
+        for item in parsed:
+            if item["status"] != "ready":
+                skipped.append(strip_secrets(item))
+                continue
+            try:
+                acc, warning = _create_account_record(
+                    rt,
+                    alias=str(item["alias"]),
+                    email=str(item["email"]),
+                    password=str(item["password"]),
+                    totp=item.get("totp_secret"),
+                    auto_proxy=req.auto_proxy,
+                    no_create_profile=req.no_create_profile,
+                    mode=req.mode,
+                )
+                proxy_row = rt.db.get_proxy(acc["proxy_id"]) if acc.get("proxy_id") else None
+                added.append(
+                    {
+                        "account": _sanitize_account_rich(rt.settings, rt.db, acc, proxy_row, active_alias=active_alias),
+                        "warning": warning,
+                    }
+                )
+            except Exception as exc:
+                errors.append({"alias": item.get("alias"), "email": item.get("email"), "error": str(exc)})
+
+        if added:
+            rt.jobs.broadcast("overview_changed", {"action": "batch_add", "count": len(added)})
+        return {
+            "ok": len(errors) == 0,
+            "added": added,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    @app.post("/api/accounts/{alias}/switch")
+    def api_switch_account(alias: str, req: SwitchAccountRequest) -> dict[str, Any]:
+        if rt.db.get_account(alias) is None:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+        res = switch_account(
+            rt.settings,
+            rt.db,
+            alias,
+            force=req.force,
+            restart_codex=req.restart_codex,
+            router=rt.router,
+            settings_store=rt.settings_store,
+            codex_dir=rt.codex_dir,
+        )
+        if res.ok:
+            rt.jobs.broadcast("overview_changed", {"active_alias": alias, "action": "switch"})
+        return res.to_dict()
+
+    @app.get("/api/accounts/{alias}/2fa")
+    def api_account_2fa(alias: str) -> dict[str, Any]:
+        acc = rt.db.get_account(alias)
+        if acc is None:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+        if not acc.get("totp_secret"):
+            raise HTTPException(status_code=404, detail=f"У аккаунта '{alias}' не задан 2FA секрет")
+        code, rem = generate_code(acc["totp_secret"])
+        uri = build_otpauth_uri(acc["totp_secret"], acc["email"])
+        img = qrcode.make(uri)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return {
+            "ok": True,
+            "alias": alias,
+            "email": acc["email"],
+            "code": code,
+            "seconds_remaining": rem,
+            "qr_data_uri": f"data:image/png;base64,{b64}",
+        }
+
+    @app.post("/api/accounts/{alias}/action/{action}")
+    def api_account_action(alias: str, action: str, req: AccountActionRequest | None = None) -> dict[str, Any]:
+        body = req or AccountActionRequest()
+        acc = rt.db.get_account(alias)
+        if acc is None:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+
+        act = action.strip().lower()
+        if act == "cooldown":
+            hours = max(0.25, float(body.hours))
+            until = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+            rt.db.update_account(alias, status="cooldown", cooldown_until=until)
+            rt.db.log_event(acc["id"], "cooldown_set", "ok", {"hours": hours, "cooldown_until": until})
+            rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "cooldown"})
+            return {"ok": True, "alias": alias, "cooldown_until": until}
+
+        if act == "clear-cooldown":
+            new_status = "codex_ready" if acc["status"] in ("cooldown", "jailed_403") else acc["status"]
+            rt.db.update_account(alias, cooldown_until=None, status=new_status)
+            rt.db.log_event(acc["id"], "cooldown_clear", "ok", {})
+            rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "clear-cooldown"})
+            return {"ok": True, "alias": alias, "cooldown_until": None, "status": new_status}
+
+        if act in ("check", "probe-jail"):
+            probe = act == "probe-jail"
+            try:
+                job = rt.jobs.submit(
+                    act,
+                    alias,
+                    lambda ctx: _execute_account_check_job(rt, alias, body, probe_jail=probe, ctx=ctx),
+                    initial_message=f"Проверка {'capacity jail' if probe else 'квот'} для {alias}...",
+                    exclusive_target=bool(body.refresh),
+                )
+            except JobConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            return {"ok": True, "job": job}
+
+        if act in ("login", "codex-auth", "logout-all", "open", "check-email-ready", "rotate-2fa", "bind-phone"):
+            am_info = _get_aliasmode_info(rt, refresh=True)
+            if not am_info["available"]:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"AliasMode не установлен или не запущен ({rt.settings.aliasmode_api_url}). "
+                        "Для переключения аккаунтов, роутера и проверки квот он не нужен; "
+                        "установите и запустите AliasMode только для браузерных действий."
+                    ),
+                )
+            try:
+                job = rt.jobs.submit(
+                    act,
+                    alias,
+                    lambda ctx: _execute_browser_action_job(rt, alias, act, body, ctx),
+                    initial_message=f"Запуск {act} для {alias}...",
+                    exclusive_target=True,
+                )
+            except JobConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            return {"ok": True, "job": job}
+
+        raise HTTPException(status_code=400, detail=f"Неизвестное действие '{action}'")
+
+    @app.delete("/api/accounts/{alias}")
+    def api_delete_account(
+        alias: str,
+        blacklist: bool = False,
+        reason: str = "deactivated",
+        keep_files: bool = False,
+    ) -> dict[str, Any]:
+        acc = rt.db.get_account(alias)
+        if acc is None:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+
+        email = acc["email"]
+        profile_id = acc.get("aliasmode_profile_id")
+        freed_proxy_id = acc.get("proxy_id")
+
+        if profile_id:
+            try:
+                with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                    drv.close_profile(profile_id)
+            except Exception:
+                pass
+
+        # If deleting the active account, drop router upstream immediately (fail-closed)
+        current_active = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+        if current_active == alias:
+            if rt.router is not None:
+                rt.router.clear_upstream()
+            rt.settings_store.update(active_alias=None)
+
+        rt.db.delete_account(alias)
+        if blacklist:
+            rt.db.add_blacklist(email, reason)
+
+        acc_path = rt.settings.accounts_dir / alias
+        files_deleted = False
+        if not keep_files and acc_path.exists():
+            shutil.rmtree(acc_path, ignore_errors=True)
+            files_deleted = True
+
+        rt.db.log_event(
+            None,
+            "account_delete",
+            "ok",
+            {"alias": alias, "email": email, "blacklisted": blacklist, "reason": reason if blacklist else None},
+        )
+        rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "delete"})
+        return {
+            "ok": True,
+            "deleted_alias": alias,
+            "email": email,
+            "freed_proxy_id": freed_proxy_id,
+            "blacklisted": blacklist,
+            "files_deleted": files_deleted,
+        }
+
+    # ---- Proxies ----
+
+    @app.get("/api/proxies")
+    def api_list_proxies(free_only: bool = False) -> dict[str, Any]:
+        rows = [_mask_proxy_row(r) for r in rt.db.list_proxies(free_only=free_only)]
+        return {"ok": True, "proxies": rows}
+
+    @app.post("/api/proxies/import")
+    def api_import_proxies(req: ProxyImportRequest) -> dict[str, Any]:
+        imported = 0
+        skipped: list[dict[str, str]] = []
+        for raw_line in req.proxies_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                parsed = parse_proxy(line)
+                rt.db.upsert_proxy(
+                    raw_url=parsed.raw_url,
+                    host=parsed.host,
+                    port=parsed.port,
+                    username=parsed.username,
+                    password=parsed.password,
+                )
+                imported += 1
+            except Exception as exc:
+                skipped.append({"line": line[:48], "error": str(exc)})
+        rt.db.log_event(None, "proxy_import", "ok", {"imported": imported, "skipped": len(skipped)})
+        rt.jobs.broadcast("overview_changed", {"action": "proxy_import", "imported": imported})
+        return {"ok": True, "imported": imported, "skipped": skipped}
+
+    @app.post("/api/proxies/scan")
+    def api_scan_proxies(req: ProxyScanRequest | None = None) -> dict[str, Any]:
+        body = req or ProxyScanRequest()
+
+        def _scan_job(ctx: JobContext) -> dict[str, Any]:
+            existing = rt.db.list_proxies()
+            if not existing:
+                return {"ok": False, "status": "error", "message": "Нет прокси в базе для сканирования"}
+            proxies = [_parsed_from_row(r) for r in existing]
+            total = len(proxies)
+            ctx.log(f"Начинаю проверку {total} прокси (concurrency={body.concurrency})...")
+            done = 0
+
+            def _wrapped_check(p: ParsedProxy):
+                nonlocal done
+                r = check_proxy(p, timeout=body.timeout, max_latency_ms=body.max_latency_ms)
+                done += 1
+                pct = int((done / total) * 90) + 5
+                ctx.set_progress(pct, f"Проверено {done}/{total} ({p.host}:{p.port} → {r.verdict})")
+                return r
+
+            results = scan_proxies(
+                proxies,
+                concurrency=body.concurrency,
+                timeout=body.timeout,
+                checker=_wrapped_check,
+                max_latency_ms=body.max_latency_ms,
+            )
+            now_iso = utc_now_iso()
+            for r in results:
+                rt.db.upsert_proxy(
+                    raw_url=r.proxy.raw_url,
+                    host=r.proxy.host,
+                    port=r.proxy.port,
+                    username=r.proxy.username,
+                    password=r.proxy.password,
+                    exit_ip=r.exit_ip,
+                    country=r.country,
+                    timezone_name=r.timezone,
+                    is_hosting=r.is_hosting,
+                    openai_latency_ms=r.openai_latency_ms,
+                    verdict=r.verdict,
+                    verdict_reason=r.reason,
+                    last_checked_at=now_iso,
+                )
+            pruned = rt.db.delete_unused_proxies() if body.prune_bad else 0
+            counts = {
+                "good": sum(1 for r in results if r.verdict == "good"),
+                "warn": sum(1 for r in results if r.verdict == "warn"),
+                "burned": sum(1 for r in results if r.verdict == "burned"),
+                "dead": sum(1 for r in results if r.verdict == "dead"),
+            }
+            rt.db.log_event(None, "proxy_scan", "ok", {"total": total, **counts, "pruned": pruned})
+            rt.jobs.broadcast("overview_changed", {"action": "proxy_scan"})
+            return {
+                "ok": True,
+                "status": "ok",
+                "summary": counts,
+                "pruned": pruned,
+                "message": f"Просканировано {total}: good={counts['good']}, warn={counts['warn']}, burned={counts['burned']}, dead={counts['dead']}",
+            }
+
+        job = rt.jobs.submit("proxy-scan", "pool", _scan_job, initial_message="Запуск сканирования пула прокси...")
+        return {"ok": True, "job": job}
+
+    @app.post("/api/accounts/{alias}/proxy")
+    def api_set_account_proxy(alias: str, req: SetProxyRequest) -> dict[str, Any]:
+        acc = rt.db.get_account(alias)
+        if acc is None:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+
+        if req.proxy_id is None and not req.proxy:
+            rt.db.set_account_proxy(alias, None)
+            rt.db.log_event(acc["id"], "unbind_proxy", "ok", {})
+            if rt.router is not None and rt.router.status().get("active_alias") == alias:
+                rt.router.clear_upstream()
+            rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "unbind_proxy"})
+            return {"ok": True, "alias": alias, "proxy": None}
+
+        if req.proxy_id is not None:
+            proxy_row = rt.db.get_proxy(req.proxy_id)
+            if not proxy_row:
+                raise HTTPException(status_code=404, detail=f"Прокси id={req.proxy_id} не найдена")
+        else:
+            assert req.proxy is not None
+            try:
+                parsed = parse_proxy(req.proxy)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            existing = rt.db.get_proxy_by_url(parsed.raw_url)
+            if existing:
+                proxy_row = existing
+            else:
+                pid = rt.db.upsert_proxy(
+                    raw_url=parsed.raw_url,
+                    host=parsed.host,
+                    port=parsed.port,
+                    username=parsed.username,
+                    password=parsed.password,
+                )
+                proxy_row = rt.db.get_proxy(pid)
+            assert proxy_row is not None
+
+        if proxy_row.get("assigned_alias") and proxy_row["assigned_alias"] != alias:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Прокси id={proxy_row['id']} уже занята аккаунтом '{proxy_row['assigned_alias']}'",
+            )
+        if not req.force and proxy_row.get("verdict") in ("dead", "burned"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Прокси id={proxy_row['id']} имеет статус '{proxy_row['verdict']}'",
+            )
+
+        rt.db.set_account_proxy(alias, proxy_row["id"])
+        aliasmode_updated = False
+        warning: str | None = None
+        if acc.get("aliasmode_profile_id"):
+            try:
+                with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                    drv.update_profile_proxy(acc["aliasmode_profile_id"], _parsed_from_row(proxy_row))
+                aliasmode_updated = True
+            except AliasModeError as exc:
+                warning = f"AliasMode профиль не обновился: {exc}"
+
+        if rt.router is not None and rt.router.status().get("active_alias") == alias:
+            rt.router.set_upstream(
+                _parsed_from_row(proxy_row),
+                alias=alias,
+                country=proxy_row.get("country"),
+                exit_ip=proxy_row.get("exit_ip"),
+                verdict=proxy_row.get("verdict"),
+            )
+
+        rt.db.log_event(acc["id"], "set_proxy", "ok", {"proxy_id": proxy_row["id"], "aliasmode_updated": aliasmode_updated})
+        rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "set_proxy"})
+        return {
+            "ok": True,
+            "alias": alias,
+            "proxy": _mask_proxy_row(proxy_row),
+            "aliasmode_updated": aliasmode_updated,
+            "warning": warning,
+        }
+
+    # ---- Blacklist, Events, Jobs ----
+
+    @app.get("/api/blacklist")
+    def api_list_blacklist() -> dict[str, Any]:
+        return {"ok": True, "blacklist": rt.db.list_blacklist()}
+
+    @app.post("/api/blacklist")
+    def api_add_blacklist(req: BlacklistAddRequest) -> dict[str, Any]:
+        email = req.email.strip().lower()
+        if not email or "@" not in email:
+            raise HTTPException(status_code=400, detail="Некорректный email")
+        bl_id = rt.db.add_blacklist(email, req.reason)
+        rt.db.log_event(None, "blacklist_add", "ok", {"email": email, "reason": req.reason})
+        rt.jobs.broadcast("overview_changed", {"action": "blacklist_add"})
+        return {"ok": True, "id": bl_id, "email": email, "reason": req.reason}
+
+    @app.delete("/api/blacklist/{email:path}")
+    def api_remove_blacklist(email: str) -> dict[str, Any]:
+        removed = rt.db.remove_blacklist(email)
+        rt.jobs.broadcast("overview_changed", {"action": "blacklist_remove"})
+        return {"ok": True, "email": email.strip().lower(), "removed": removed}
+
+    @app.get("/api/events")
+    def api_list_events(limit: int = Query(default=100, ge=1, le=500), alias: str | None = None) -> dict[str, Any]:
+        acc_map = {a["id"]: a["alias"] for a in rt.db.list_accounts()}
+        account_id: int | None = None
+        if alias:
+            acc = rt.db.get_account(alias)
+            if acc is None:
+                return {"ok": True, "events": []}
+            account_id = acc["id"]
+        rows = rt.db.list_events(account_id=account_id, limit=limit)
+        out = []
+        for ev in rows:
+            details: Any = None
+            if ev.get("details_json"):
+                try:
+                    details = strip_secrets(json.loads(ev["details_json"]))
+                except Exception:
+                    details = None
+            out.append(
+                {
+                    "id": ev["id"],
+                    "account_id": ev.get("account_id"),
+                    "alias": acc_map.get(ev["account_id"]) if ev.get("account_id") else None,
+                    "event_type": ev["event_type"],
+                    "status": ev["status"],
+                    "details": details,
+                    "created_at": ev["created_at"],
+                }
+            )
+        return {"ok": True, "events": out}
+
+    @app.get("/api/jobs")
+    def api_list_jobs(limit: int = Query(default=50, ge=1, le=100)) -> dict[str, Any]:
+        return {"ok": True, "jobs": rt.jobs.list_jobs(limit=limit)}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_get_job(job_id: str) -> dict[str, Any]:
+        job = rt.jobs.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        return {"ok": True, "job": job}
+
+    # ---- Settings & Router ----
+
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "settings": rt.settings_store.load().to_dict(),
+            "router": rt.router.status() if rt.router is not None else None,
+            "herosms": _get_herosms_info(rt, refresh=False),
+        }
+
+    @app.patch("/api/settings")
+    async def api_patch_settings(req: SettingsPatchRequest) -> dict[str, Any]:
+        changes = {k: v for k, v in req.model_dump().items() if v is not None}
+        if not changes:
+            return {"ok": True, "settings": rt.settings_store.load().to_dict()}
+
+        prev = rt.settings_store.load()
+        try:
+            updated = rt.settings_store.update(**changes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        if "router_port" in changes and rt.router is not None and updated.router_port != prev.router_port:
+            try:
+                await rt.router.rebind(updated.router_port)
+            except Exception as exc:
+                rt.settings_store.update(router_port=prev.router_port)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Не удалось переключить порт роутера на {updated.router_port}: {exc}",
+                ) from None
+
+        rt.jobs.broadcast("overview_changed", {"action": "settings_updated"})
+        return {
+            "ok": True,
+            "settings": updated.to_dict(),
+            "router": rt.router.status() if rt.router is not None else None,
+        }
+
+    # ---- Backup (Export / Import JSON) ----
+
+    @app.get("/api/backup/export")
+    def api_backup_export(
+        include_env: bool = True,
+        include_sessions: bool = True,
+        download: bool = True,
+    ):
+        payload = export_backup(
+            rt.settings,
+            rt.db,
+            include_env=include_env,
+            include_sessions=include_sessions,
+        )
+        if download:
+            date_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            filename = f"codex-mgr-backup-{date_tag}.json"
+            body_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            return Response(
+                content=body_bytes,
+                media_type="application/json; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/backup/import")
+    async def api_backup_import(req: BackupImportRequest) -> dict[str, Any]:
+        prev_settings = rt.settings_store.load()
+        try:
+            summary = import_backup(
+                rt.settings,
+                rt.db,
+                req.payload,
+                mode=req.mode,
+                reset_aliasmode_profiles=req.reset_aliasmode_profiles,
+                include_env=req.include_env,
+                include_sessions=req.include_sessions,
+            )
+        except BackupError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        # Refresh in-memory settings from updated .env if env keys were imported
+        if summary.get("env_keys_updated"):
+            from dotenv import dotenv_values
+
+            env_vals = dotenv_values(rt.settings.root_dir / ".env")
+            new_hero_key = str(env_vals.get("HERO_SMS_API_KEY") or rt.settings.herosms_api_key or "").strip()
+            new_am_url = str(env_vals.get("ALIASMODE_API_URL") or rt.settings.aliasmode_api_url).strip().rstrip("/")
+            new_cli_bin = str(env_vals.get("CODEX_CLI_BIN") or rt.settings.codex_cli_bin).strip()
+            rt.settings = Settings(
+                root_dir=rt.settings.root_dir,
+                data_dir=rt.settings.data_dir,
+                db_path=rt.settings.db_path,
+                proxies_file=rt.settings.proxies_file,
+                accounts_dir=rt.settings.accounts_dir,
+                aliasmode_api_url=new_am_url,
+                herosms_api_key=new_hero_key,
+                herosms_countries=rt.settings.herosms_countries,
+                herosms_max_price=rt.settings.herosms_max_price,
+                codex_cli_bin=new_cli_bin,
+                app_settings_path=rt.settings.app_settings_path,
+            )
+            rt.herosms_cache = {}
+            rt.herosms_cached_monotonic = 0.0
+            rt.aliasmode_cache = {}
+            rt.aliasmode_cached_monotonic = 0.0
+
+        new_app_cfg = rt.settings_store.load()
+        if rt.router is not None and new_app_cfg.router_port != prev_settings.router_port:
+            try:
+                await rt.router.rebind(new_app_cfg.router_port)
+            except Exception as exc:
+                summary["warnings"].append(
+                    f"Порт роутера ({new_app_cfg.router_port}) занят или недоступен: {exc}"
+                )
+
+        _sync_router_to_active(rt)
+        rt.jobs.broadcast("overview_changed", {"action": "backup_imported"})
+        return strip_secrets(summary)
+
+    # ---- Setup (CLI & Agent Skills) ----
+
+    @app.get("/api/setup/status")
+    def api_setup_status(refresh_aliasmode: bool = False) -> dict[str, Any]:
+        return {
+            "ok": True,
+            **get_setup_status(rt.settings),
+            "aliasmode": _get_aliasmode_info(rt, refresh=refresh_aliasmode),
+        }
+
+    @app.post("/api/setup/install-skill")
+    def api_setup_install_skill(req: InstallSkillRequest | None = None) -> dict[str, Any]:
+        body = req or InstallSkillRequest()
+        try:
+            res = install_cli_and_skills(
+                rt.settings,
+                targets=body.targets,
+                install_cli=body.install_cli,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {
+            **res,
+            "status": get_setup_status(rt.settings),
+        }
+
+    # ---- SSE Stream ----
+
+    @app.get("/api/stream")
+    async def api_stream(request: Request) -> StreamingResponse:
+        sub_q = rt.jobs.subscribe()
+
+        async def _event_gen():
+            try:
+                yield f"data: {json.dumps({'type': 'connected', 'ts': utc_now_iso()}, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.to_thread(sub_q.get, True, 15.0)
+                        yield f"data: {json.dumps(strip_secrets(evt), ensure_ascii=False)}\n\n"
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+            finally:
+                rt.jobs.unsubscribe(sub_q)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # ---- Static Frontend Bundle ----
+
+    resolved_static = static_dir or STATIC_DIR
+    assets_dir = resolved_static / "assets"
+    if assets_dir.exists() and assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            return JSONResponse({"ok": False, "detail": "Not found"}, status_code=404)
+        candidate = (resolved_static / full_path).resolve()
+        try:
+            candidate.relative_to(resolved_static.resolve())
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not found") from None
+        if full_path and candidate.exists() and candidate.is_file():
+            return FileResponse(str(candidate))
+        index_html = resolved_static / "index.html"
+        if index_html.exists():
+            return FileResponse(str(index_html))
+        return JSONResponse(
+            {"ok": True, "message": "CodexManager API running. Build frontend into src/codex_mgr/web/static/."},
+            status_code=200,
+        )
+
+    return app
