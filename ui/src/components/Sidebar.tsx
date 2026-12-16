@@ -2,6 +2,7 @@ import {
   Activity,
   Copy,
   Globe,
+  Play,
   Plus,
   Settings,
   ShieldAlert,
@@ -17,6 +18,8 @@ interface Props {
   overview: OverviewResponse | null;
   updateInfo: UpdateCheckResponse | null;
   sseConnected: boolean;
+  launchingAlias: string | null;
+  onLaunchActiveCodex: () => void;
   onOpenAddModal: () => void;
   onNotify: (tone: 'success' | 'info' | 'warning' | 'error', title: string, description?: string) => void;
 }
@@ -27,6 +30,8 @@ export function Sidebar({
   overview,
   updateInfo,
   sseConnected,
+  launchingAlias,
+  onLaunchActiveCodex,
   onOpenAddModal,
   onNotify,
 }: Props) {
@@ -221,6 +226,16 @@ export function Sidebar({
                   </span>
                 )}
               </div>
+              <button
+                type="button"
+                disabled={Boolean(launchingAlias)}
+                onClick={onLaunchActiveCodex}
+                title="Запустить Codex.app под активным аккаунтом и его прокси"
+                className="mt-1.5 w-full h-7 px-2.5 rounded-md bg-[#22c58b]/15 hover:bg-[#22c58b]/25 border border-[#22c58b]/35 text-[11.5px] font-medium text-[#34d399] flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors"
+              >
+                <Play className="w-3 h-3 fill-current shrink-0" />
+                <span>{launchingAlias ? 'Запуск Codex...' : 'Открыть Codex'}</span>
+              </button>
             </div>
           ) : (
             <div className="mt-2 text-[11px] text-[#8a93a2] leading-snug">

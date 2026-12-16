@@ -255,6 +255,197 @@ def _default_restart_codex(
     return restarted
 
 
+def find_codex_desktop_app(explicit_path: Path | None = None) -> Path | None:
+    """Locate Codex.app (preferred) or ChatGPT.app on macOS."""
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(Path(explicit_path).expanduser())
+    env_path = os.environ.get("CODEX_APP_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    home = Path.home()
+    candidates.extend(
+        [
+            Path("/Applications/Codex.app"),
+            home / "Applications" / "Codex.app",
+            Path("/Applications/ChatGPT.app"),
+            home / "Applications" / "ChatGPT.app",
+        ]
+    )
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def launch_codex_app(
+    *,
+    router_host: str = "127.0.0.1",
+    router_port: int = 18088,
+    proxy_timezone: str | None = None,
+    restart: bool = True,
+    app_path: Path | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+    kill_fn: Callable[[int, int], None] = os.kill,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Launch (or cleanly restart) Codex.app / ChatGPT.app strictly bound to the local fail-closed proxy router."""
+    if sys.platform != "darwin":
+        return {
+            "ok": False,
+            "status": "error",
+            "message": "Запуск Codex.app поддерживается только на macOS.",
+        }
+
+    resolved_app = find_codex_desktop_app(app_path)
+    if resolved_app is None:
+        proxy_url = f"http://{router_host}:{router_port}"
+        return {
+            "ok": False,
+            "status": "app_not_found",
+            "proxy_url": proxy_url,
+            "message": (
+                "Не найдено приложение Codex.app (или ChatGPT.app) в /Applications. "
+                f"Установите Codex Desktop или запускайте CLI через прокси {proxy_url}."
+            ),
+        }
+
+    app_name = resolved_app.stem  # "Codex" or "ChatGPT"
+    proxy_url = f"http://{router_host}:{router_port}"
+
+    if restart:
+        # Gracefully stop existing desktop app + app-server so new auth.json, installation_id and proxy flags apply cleanly
+        if _is_proc_running(app_name, runner=runner):
+            try:
+                runner(
+                    ["osascript", "-e", f'tell application "{app_name}" to quit'],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except Exception:
+                pass
+            deadline = time.monotonic() + 2.5
+            while _is_proc_running(app_name, runner=runner) and time.monotonic() < deadline:
+                sleep_fn(0.1)
+            if _is_proc_running(app_name, runner=runner):
+                try:
+                    runner(
+                        ["pkill", "-x", app_name],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+                grace = time.monotonic() + 1.5
+                while _is_proc_running(app_name, runner=runner) and time.monotonic() < grace:
+                    sleep_fn(0.1)
+
+        srv_pids = _find_app_server_pids(runner=runner)
+        for pid in srv_pids:
+            try:
+                kill_fn(pid, signal.SIGTERM)
+            except OSError:
+                continue
+        if srv_pids:
+            deadline = time.monotonic() + 1.5
+            while _find_app_server_pids(runner=runner) and time.monotonic() < deadline:
+                sleep_fn(0.1)
+
+    # Propagate proxy env to launchd user session so helper processes (codex app-server) inherit it
+    for key, val in (
+        ("HTTP_PROXY", proxy_url),
+        ("HTTPS_PROXY", proxy_url),
+        ("ALL_PROXY", proxy_url),
+        ("http_proxy", proxy_url),
+        ("https_proxy", proxy_url),
+        ("all_proxy", proxy_url),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ):
+        try:
+            runner(
+                ["launchctl", "setenv", key, val],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            pass
+
+    cmd = [
+        "open",
+        "-na",
+        str(resolved_app),
+        "--env",
+        f"HTTP_PROXY={proxy_url}",
+        "--env",
+        f"HTTPS_PROXY={proxy_url}",
+        "--env",
+        f"ALL_PROXY={proxy_url}",
+        "--env",
+        f"http_proxy={proxy_url}",
+        "--env",
+        f"https_proxy={proxy_url}",
+        "--env",
+        f"all_proxy={proxy_url}",
+        "--env",
+        "NO_PROXY=127.0.0.1,localhost",
+        "--env",
+        "no_proxy=127.0.0.1,localhost",
+        "--env",
+        "LANG=en_US.UTF-8",
+    ]
+    if proxy_timezone:
+        cmd.extend(["--env", f"TZ={proxy_timezone}"])
+    cmd.extend(["--args", f"--proxy-server={proxy_url}", "--disable-quic"])
+
+    try:
+        res = runner(
+            cmd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=8,
+        )
+        rc = getattr(res, "returncode", 0)
+        if rc != 0:
+            err_txt = (getattr(res, "stderr", "") or "").strip()
+            return {
+                "ok": False,
+                "status": "error",
+                "app_name": app_name,
+                "app_path": str(resolved_app),
+                "proxy_url": proxy_url,
+                "message": f"Не удалось запустить {app_name}.app: {err_txt or f'exit {rc}'}",
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "error",
+            "app_name": app_name,
+            "app_path": str(resolved_app),
+            "proxy_url": proxy_url,
+            "message": f"Ошибка запуска {app_name}.app: {exc}",
+        }
+
+    tz_note = f", TZ={proxy_timezone}" if proxy_timezone else ""
+    return {
+        "ok": True,
+        "status": "ok",
+        "app_name": app_name,
+        "app_path": str(resolved_app),
+        "proxy_url": proxy_url,
+        "timezone": proxy_timezone,
+        "message": f"{app_name}.app запущен через роутер {proxy_url}{tz_note}.",
+    }
+
+
 def _sync_back_previous_account(
     settings: Settings,
     db: VaultDB,

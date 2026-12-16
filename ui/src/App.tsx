@@ -65,6 +65,7 @@ export function App() {
   const [accountFilter, setAccountFilter] = useState<AccountFilter>('all');
 
   const [switchingAlias, setSwitchingAlias] = useState<string | null>(null);
+  const [launchingAlias, setLaunchingAlias] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -362,6 +363,37 @@ export function App() {
     }
   };
 
+  const handleLaunchCodex = async (acc: AccountItem, force = false) => {
+    setLaunchingAlias(acc.alias);
+    try {
+      const res = await api.launchCodex(acc.alias, { force, restart: true });
+      if (res.status === 'needs_confirm') {
+        const confirmed = window.confirm(
+          `${res.message}\n\nПереключить и запустить Codex всё равно?`
+        );
+        if (confirmed) {
+          setLaunchingAlias(null);
+          await handleLaunchCodex(acc, true);
+        }
+        return;
+      }
+      if (!res.ok) {
+        notify('warning', `Не удалось открыть Codex (${acc.alias})`, res.message);
+        return;
+      }
+      notify('success', `Codex открыт (${acc.alias})`, res.message);
+      await loadOverview(false);
+    } catch (err) {
+      notify(
+        'error',
+        `Ошибка запуска Codex (${acc.alias})`,
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setLaunchingAlias(null);
+    }
+  };
+
   const handleRunAction = async (
     alias: string,
     action: string,
@@ -466,6 +498,11 @@ export function App() {
         }
         updateInfo={updateInfo}
         sseConnected={sseConnected}
+        launchingAlias={launchingAlias}
+        onLaunchActiveCodex={() => {
+          const active = overview?.accounts.find((a) => a.is_active);
+          if (active) void handleLaunchCodex(active, false);
+        }}
         onOpenAddModal={() => setAddModalOpen(true)}
         onNotify={notify}
       />
@@ -568,9 +605,11 @@ export function App() {
                   filter={accountFilter}
                   onFilterChange={setAccountFilter}
                   switchingAlias={switchingAlias}
+                  launchingAlias={launchingAlias}
                   refreshingBalance={refreshingBalance}
                   onRefreshBalance={() => void handleRefreshBalance()}
                   onSwitch={(acc) => void handleSwitch(acc, false)}
+                  onLaunchCodex={(acc) => void handleLaunchCodex(acc, false)}
                   onRunAction={(alias, action, payload) =>
                     void handleRunAction(alias, action, payload)
                   }

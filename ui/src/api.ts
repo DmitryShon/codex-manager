@@ -126,6 +126,28 @@ export const api = {
     });
   },
 
+  launchCodex(
+    alias: string,
+    payload: { force?: boolean; restart?: boolean } = {}
+  ): Promise<{
+    ok: boolean;
+    status: string;
+    alias: string;
+    app_name?: string;
+    proxy_url?: string;
+    timezone?: string | null;
+    warning_reason?: string | null;
+    message: string;
+  }> {
+    return request(`/api/accounts/${encodeURIComponent(alias)}/launch-codex`, {
+      method: 'POST',
+      body: JSON.stringify({
+        force: Boolean(payload.force),
+        restart: payload.restart !== false,
+      }),
+    });
+  },
+
   getAccount2FA(alias: string): Promise<TwoFAResponse> {
     return request(`/api/accounts/${encodeURIComponent(alias)}/2fa`);
   },

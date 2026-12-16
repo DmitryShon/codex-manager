@@ -15,6 +15,7 @@ import {
   Monitor,
   MoreHorizontal,
   Phone,
+  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -41,9 +42,11 @@ interface Props {
   filter: AccountFilter;
   onFilterChange: (f: AccountFilter) => void;
   switchingAlias: string | null;
+  launchingAlias: string | null;
   refreshingBalance: boolean;
   onRefreshBalance: () => void;
   onSwitch: (acc: AccountItem) => void;
+  onLaunchCodex: (acc: AccountItem) => void;
   onRunAction: (alias: string, action: string, payload?: Record<string, unknown>) => void;
   onOpen2FA: (alias: string) => void;
   onOpenProxyPicker: (acc: AccountItem) => void;
@@ -128,9 +131,11 @@ export function AccountsView({
   filter,
   onFilterChange,
   switchingAlias,
+  launchingAlias,
   refreshingBalance,
   onRefreshBalance,
   onSwitch,
+  onLaunchCodex,
   onRunAction,
   onOpen2FA,
   onOpenProxyPicker,
@@ -645,27 +650,34 @@ export function AccountsView({
 
                   {/* Column 4: Primary actions */}
                   <div className="flex items-center gap-1.5 flex-nowrap xl:justify-end">
-                    <button
-                      type="button"
-                      disabled={isDeactivated || isSwitching || acc.is_active}
-                      onClick={() => onSwitch(acc)}
-                      className={`h-7 min-w-[106px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 ${
-                        acc.is_active
-                          ? 'bg-[#22c58b]/14 border-[#22c58b]/30 text-[#34d399] cursor-default'
-                          : isDeactivated
+                    {acc.is_active ? (
+                      <button
+                        type="button"
+                        disabled={isDeactivated || launchingAlias === acc.alias}
+                        onClick={() => onLaunchCodex(acc)}
+                        title="Запустить (или перезапустить) Codex.app под этим аккаунтом и его прокси"
+                        className="h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 bg-[#22c58b]/16 hover:bg-[#22c58b]/26 border-[#22c58b]/40 text-[#34d399] disabled:opacity-50"
+                      >
+                        <Play className="w-3 h-3 fill-current shrink-0" />
+                        <span>
+                          {launchingAlias === acc.alias ? 'Запуск...' : 'Открыть Codex'}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isDeactivated || isSwitching}
+                        onClick={() => onSwitch(acc)}
+                        className={`h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 ${
+                          isDeactivated
                             ? 'bg-white/[0.03] border-white/[0.06] text-[#555e6d] cursor-not-allowed'
                             : 'bg-[#1c2632] hover:bg-[#243140] border-[#6e8eb2]/40 text-[#e9f0f8]'
-                      }`}
-                    >
-                      <ArrowRightLeft className="w-3 h-3 shrink-0" />
-                      <span>
-                        {isSwitching
-                          ? '...'
-                          : acc.is_active
-                            ? 'Активен'
-                            : 'Переключить'}
-                      </span>
-                    </button>
+                        }`}
+                      >
+                        <ArrowRightLeft className="w-3 h-3 shrink-0" />
+                        <span>{isSwitching ? '...' : 'Переключить'}</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -748,6 +760,20 @@ export function AccountsView({
             <div className="px-3 py-1 text-[11px] font-mono-num font-semibold text-[#7c8594]">
               {menuAnchor.account.alias}
             </div>
+
+            <MenuBtn
+              icon={Play}
+              label={
+                menuAnchor.account.is_active
+                  ? 'Открыть / перезапустить Codex'
+                  : 'Переключить и открыть Codex'
+              }
+              onClick={() => {
+                onLaunchCodex(menuAnchor.account);
+                setMenuAnchor(null);
+              }}
+            />
+            <div className="my-1 border-t border-white/[0.06]" />
 
             <MenuBtn
               icon={LogIn}

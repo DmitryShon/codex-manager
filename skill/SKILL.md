@@ -49,6 +49,7 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 |---|---|
 | «Покажи статус всех акков» | `codex-mgr acc list --json` |
 | «Переключи активный аккаунт Codex» | `codex-mgr acc switch acc02 [--force] [--restart-codex] --json` (sync-back `refresh_token`, hot-swap прокси, `installation_id` по умолчанию ВКЛ) |
+| «Открой Codex под нужным аккаунтом и его прокси» | `codex-mgr acc launch [acc02] [--force] --json` (переключает акк + роутер и запускает `Codex.app`/`ChatGPT.app` с `--proxy-server` и `TZ` прокси) |
 | «Проверь квоты / подписку» | `codex-mgr acc check acc01 --json` (только `wham/usage`, не тратит генерацию) |
 | «Проверь capacity jail / живой ли акк» | `codex-mgr acc check acc01 --probe-jail --json` (3 SSE-запроса `reasoning=medium`, fail-fast; `--verify-reserve 1 --auto-swap-proxy` для разделения `proxy_issue` vs `account_capacity_jail`) |
 | «Просканируй прокси / проверь пул прокси» | `codex-mgr proxy scan data/proxies.txt --concurrency 10 --json` |

@@ -60,7 +60,7 @@ from codex_mgr.oauth import (
 from codex_mgr.proxy import ParsedProxy, check_proxy, parse_proxy, scan_proxies
 from codex_mgr.router import InMemoryProxyRouter
 from codex_mgr.settings_store import SettingsStore
-from codex_mgr.switcher import detect_active_alias, switch_account
+from codex_mgr.switcher import detect_active_alias, launch_codex_app, switch_account
 from codex_mgr.totp import build_otpauth_uri, extract_secret, generate_code
 from codex_mgr.web.jobs import JobConflictError, JobContext, JobManager
 
@@ -423,6 +423,11 @@ class SwitchAccountRequest(BaseModel):
     restart_codex: bool = False
 
 
+class LaunchCodexRequest(BaseModel):
+    force: bool = False
+    restart: bool = True
+
+
 class AccountActionRequest(BaseModel):
     headless: bool | None = None
     force: bool = False
@@ -507,6 +512,7 @@ class AppRuntime:
     update_check_fn: Callable[[], dict[str, Any]] | None = None
     update_cache: dict[str, Any] = field(default_factory=dict)
     update_cached_monotonic: float = 0.0
+    launch_codex_fn: Callable[..., dict[str, Any]] | None = None
     scheduler_task: asyncio.Task[Any] | None = None
 
 
@@ -1195,6 +1201,7 @@ def create_app(
     herosms_balance_fn: Callable[[], float] | None = None,
     aliasmode_health_fn: Callable[[], bool] | None = None,
     update_check_fn: Callable[[], dict[str, Any]] | None = None,
+    launch_codex_fn: Callable[..., dict[str, Any]] | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
     cfg_settings = settings or load_settings()
@@ -1221,6 +1228,7 @@ def create_app(
         herosms_balance_fn=herosms_balance_fn,
         aliasmode_health_fn=aliasmode_health_fn,
         update_check_fn=update_check_fn,
+        launch_codex_fn=launch_codex_fn,
     )
 
     @asynccontextmanager
@@ -1469,6 +1477,59 @@ def create_app(
         if res.ok:
             rt.jobs.broadcast("overview_changed", {"active_alias": alias, "action": "switch"})
         return res.to_dict()
+
+    @app.post("/api/accounts/{alias}/launch-codex")
+    def api_launch_codex(alias: str, req: LaunchCodexRequest | None = None) -> dict[str, Any]:
+        body = req or LaunchCodexRequest()
+        acc = rt.db.get_account(alias)
+        if acc is None:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+
+        # Always ensure target account is active + router upstream is bound to its proxy
+        sw = switch_account(
+            rt.settings,
+            rt.db,
+            alias,
+            force=body.force,
+            restart_codex=False,
+            router=rt.router,
+            settings_store=rt.settings_store,
+            codex_dir=rt.codex_dir,
+        )
+        if not sw.ok:
+            return sw.to_dict()
+
+        rt.jobs.broadcast("overview_changed", {"active_alias": alias, "action": "switch"})
+
+        proxy_row = rt.db.get_proxy(acc["proxy_id"]) if acc.get("proxy_id") else None
+        router_port = (
+            rt.router.bound_port
+            if (rt.router is not None and rt.router.is_running)
+            else rt.settings_store.load().router_port
+        )
+        fn = rt.launch_codex_fn or launch_codex_app
+        launch_res = fn(
+            router_host="127.0.0.1",
+            router_port=router_port,
+            proxy_timezone=proxy_row.get("timezone") if proxy_row else None,
+            restart=body.restart,
+        )
+        rt.db.log_event(
+            acc["id"],
+            "launch_codex",
+            "ok" if launch_res.get("ok") else "error",
+            {
+                "app_name": launch_res.get("app_name"),
+                "proxy_url": launch_res.get("proxy_url"),
+                "timezone": launch_res.get("timezone"),
+                "message": launch_res.get("message"),
+            },
+        )
+        return {
+            **launch_res,
+            "alias": alias,
+            "switched": True,
+        }
 
     @app.get("/api/accounts/{alias}/2fa")
     def api_account_2fa(alias: str) -> dict[str, Any]:

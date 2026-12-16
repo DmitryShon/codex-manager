@@ -754,3 +754,40 @@ def test_web_api_updates_check_endpoint(tmp_path: Path):
         assert data["latest_version"] == "2.3.0"
 
 
+def test_web_api_launch_codex_switches_and_passes_proxy_and_tz(tmp_path: Path):
+    settings = _make_settings(tmp_path / "launch")
+    _seed_db(settings)
+    captured: dict[str, object] = {}
+
+    def _fake_launch(**kwargs):
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "status": "ok",
+            "app_name": "Codex",
+            "proxy_url": f"http://127.0.0.1:{kwargs['router_port']}",
+            "timezone": kwargs.get("proxy_timezone"),
+            "message": "Codex.app launched",
+        }
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_dir",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 0.0,
+        aliasmode_health_fn=lambda: False,
+        launch_codex_fn=_fake_launch,
+    )
+    with TestClient(app) as client:
+        r = client.post("/api/accounts/acc01/launch-codex", json={"force": False, "restart": True})
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["ok"] is True
+        assert data["alias"] == "acc01"
+        assert data["app_name"] == "Codex"
+        assert captured["router_port"] == 18088
+        assert captured["restart"] is True
+
+
+

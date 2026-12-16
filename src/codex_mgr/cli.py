@@ -55,7 +55,7 @@ from codex_mgr.oauth import (
     save_codex_auth_files,
 )
 from codex_mgr.proxy import ParsedProxy, check_proxy, load_proxy_lines, parse_proxy, scan_proxies
-from codex_mgr.switcher import switch_account
+from codex_mgr.switcher import detect_active_alias, launch_codex_app, switch_account
 from codex_mgr.totp import build_otpauth_uri, extract_secret, generate_code, render_qr_ascii, save_qr_png
 
 app = typer.Typer(help="Локальный менеджер аккаунтов Codex/ChatGPT с AliasMode и per-account HTTP-прокси.")
@@ -2394,6 +2394,77 @@ def up_cmd(
                 console.print(f"[green]Открываю {app_bundle}...[/green]")
                 return
     serve_cmd(host="127.0.0.1", port=port, router_port=router_port, no_router=False, no_scheduler=False)
+
+
+@acc_app.command("launch")
+def acc_launch_cmd(
+    alias: str | None = typer.Argument(None, help="Алиас аккаунта (по умолчанию — текущий активный)"),
+    force: bool = typer.Option(False, "--force", help="Переключить и запустить даже при cooldown/jail"),
+    no_restart: bool = typer.Option(False, "--no-restart", help="Не закрывать уже запущенный Codex перед открытием"),
+    api_url: str = typer.Option("http://127.0.0.1:8787", "--api-url", help="URL живого CodexManager API"),
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    import httpx
+    from codex_mgr.settings_store import SettingsStore
+
+    settings, db = _ctx()
+    store = SettingsStore(settings.resolved_app_settings_path())
+    target_alias = alias or detect_active_alias(settings, db, store)
+    if not target_alias:
+        msg = "Не указан алиас и нет активного аккаунта. Выполните: codex-mgr acc launch <alias>"
+        if as_json:
+            _emit_json({"ok": False, "status": "error", "message": msg})
+        else:
+            console.print(f"[red]{msg}[/red]")
+        raise typer.Exit(code=1)
+
+    # Prefer routing through live CodexManager API so the running in-memory router updates too
+    base = api_url.rstrip("/")
+    try:
+        with httpx.Client(trust_env=False, timeout=15.0) as client:
+            h = client.get(f"{base}/api/health")
+            if h.status_code == 200:
+                resp = client.post(
+                    f"{base}/api/accounts/{target_alias}/launch-codex",
+                    json={"force": force, "restart": not no_restart},
+                )
+                data = resp.json()
+                if as_json:
+                    _emit_json(data)
+                else:
+                    style = "green" if data.get("ok") else "yellow"
+                    console.print(f"[{style}]{data.get('message') or data}[/{style}]")
+                if not data.get("ok"):
+                    raise typer.Exit(code=1)
+                return
+    except typer.Exit:
+        raise
+    except Exception:
+        pass
+
+    # Fallback: local switch + launch using configured router_port
+    sw = switch_account(settings, db, target_alias, force=force, restart_codex=False, settings_store=store)
+    if not sw.ok:
+        if as_json:
+            _emit_json(sw.to_dict())
+        else:
+            console.print(f"[yellow]{sw.message}[/yellow]")
+        raise typer.Exit(code=1)
+    acc = db.get_account(target_alias)
+    proxy_row = db.get_proxy(acc["proxy_id"]) if (acc and acc.get("proxy_id")) else None
+    res = launch_codex_app(
+        router_port=store.load().router_port,
+        proxy_timezone=proxy_row.get("timezone") if proxy_row else None,
+        restart=not no_restart,
+    )
+    out = {**res, "alias": target_alias}
+    if as_json:
+        _emit_json(out)
+    else:
+        style = "green" if out.get("ok") else "red"
+        console.print(f"[{style}]{out.get('message')}[/{style}]")
+    if not out.get("ok"):
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------
