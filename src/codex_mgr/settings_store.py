@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ROUTER_PORT = 18088
-DEFAULT_AUTO_CHECK_INTERVAL_MIN = 30
+DEFAULT_AUTO_CHECK_INTERVAL_MIN = 3
 
 
 @dataclass
@@ -15,7 +15,7 @@ class AppSettings:
     router_port: int = DEFAULT_ROUTER_PORT
     headless_default: bool = False
     isolate_installation_id: bool = True
-    auto_check_enabled: bool = False
+    auto_check_enabled: bool = True
     auto_check_interval_min: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN
     active_alias: str | None = None
 
@@ -64,8 +64,8 @@ def _validate_interval(value: Any, default: int = DEFAULT_AUTO_CHECK_INTERVAL_MI
         mins = int(value)
     except (TypeError, ValueError):
         raise ValueError(f"Invalid auto_check_interval_min: {value!r}") from None
-    if not (5 <= mins <= 1440):
-        raise ValueError(f"auto_check_interval_min must be between 5 and 1440, got {mins}")
+    if not (1 <= mins <= 1440):
+        raise ValueError(f"auto_check_interval_min must be between 1 and 1440, got {mins}")
     return mins
 
 
@@ -101,7 +101,7 @@ class SettingsStore:
             router_port=router_port,
             headless_default=_coerce_bool(raw.get("headless_default"), False),
             isolate_installation_id=_coerce_bool(raw.get("isolate_installation_id"), True),
-            auto_check_enabled=_coerce_bool(raw.get("auto_check_enabled"), False),
+            auto_check_enabled=_coerce_bool(raw.get("auto_check_enabled"), True),
             auto_check_interval_min=interval,
             active_alias=active_alias,
         )

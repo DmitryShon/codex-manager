@@ -3,7 +3,12 @@ import json
 import time
 from pathlib import Path
 
-from codex_mgr.checker import check_account_http, parse_sse_events, warmup_account_http
+from codex_mgr.checker import (
+    check_account_http,
+    is_throttled_latencies,
+    parse_sse_events,
+    warmup_account_http,
+)
 from codex_mgr.oauth import load_codex_auth_file, save_codex_auth_files
 
 
@@ -414,3 +419,10 @@ def test_warmup_account_http_starts_5h_window_and_skips_active():
     assert res_skip.quota_5h_reset_at is not None
     assert len(active_calls) == 1
     assert "wham/usage" in active_calls[0]
+
+
+def test_is_throttled_latencies_requires_at_least_two_slow_probes():
+    assert is_throttled_latencies([]) is False
+    assert is_throttled_latencies([9100]) is False
+    assert is_throttled_latencies([9100, 1400]) is False
+    assert is_throttled_latencies([5200, 6100]) is True

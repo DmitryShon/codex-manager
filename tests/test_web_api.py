@@ -293,6 +293,7 @@ def test_web_api_async_job_and_check_mock(tmp_path: Path, monkeypatch) -> None:
         enable_router=False,
         enable_scheduler=False,
         herosms_balance_fn=lambda: 5.0,
+        aliasmode_health_fn=lambda: True,
     )
     with TestClient(app) as client:
         resp = client.post("/api/accounts/acc01/action/check", json={}).json()
@@ -335,6 +336,7 @@ def test_web_api_exclusive_per_alias_job_conflict_409(tmp_path: Path, monkeypatc
         enable_router=False,
         enable_scheduler=False,
         herosms_balance_fn=lambda: 5.0,
+        aliasmode_health_fn=lambda: True,
     )
     with TestClient(app) as client:
         r1 = client.post("/api/accounts/acc01/action/login", json={})
@@ -428,6 +430,7 @@ def test_web_api_probe_jail_throttled_reserve_marks_account_capacity_jail(tmp_pa
         enable_router=False,
         enable_scheduler=False,
         herosms_balance_fn=lambda: 5.0,
+        aliasmode_health_fn=lambda: True,
     )
     with TestClient(app) as client:
         resp = client.post(

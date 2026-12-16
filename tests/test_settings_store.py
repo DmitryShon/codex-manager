@@ -13,8 +13,8 @@ def test_settings_store_defaults_update_and_permissions(tmp_path):
         router_port=18088,
         headless_default=False,
         isolate_installation_id=True,
-        auto_check_enabled=False,
-        auto_check_interval_min=30,
+        auto_check_enabled=True,
+        auto_check_interval_min=3,
         active_alias=None,
     )
 
@@ -45,6 +45,8 @@ def test_settings_store_validation(tmp_path):
     with pytest.raises(ValueError):
         store.update(router_port=80)
     with pytest.raises(ValueError):
-        store.update(auto_check_interval_min=1)
+        store.update(auto_check_interval_min=0)
+    with pytest.raises(ValueError):
+        store.update(auto_check_interval_min=2000)
     with pytest.raises(ValueError):
         store.update(unknown_key=123)

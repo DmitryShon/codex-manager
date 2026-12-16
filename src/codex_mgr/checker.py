@@ -45,7 +45,8 @@ def is_capacity_overload_error(raw_error: str | None) -> bool:
 
 
 def is_throttled_latencies(latencies: list[int] | None, threshold_ms: int = THROTTLE_LATENCY_MS) -> bool:
-    if not latencies:
+    # Require at least 2 consecutive slow probes to avoid false positives from a single cold/slow request.
+    if not latencies or len(latencies) < 2:
         return False
     return min(latencies) >= threshold_ms
 
@@ -1019,7 +1020,7 @@ def warmup_account_http(
         quota_5h_reset_at=post.quota_5h_reset_at or probe.quota_5h_reset_at,
         quota_weekly_reset_at=post.quota_weekly_reset_at or probe.quota_weekly_reset_at,
         token_hours_left=probe.token_hours_left,
-        jail_probe_status="warmed" if probe.jail_probe_status == "ok" else probe.jail_probe_status,
+        jail_probe_status="warmed",
         probe_via="http",
         probe_attempts=probe.probe_attempts,
         probe_latency_ms=probe.probe_latency_ms,

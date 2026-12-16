@@ -670,24 +670,18 @@ def _quota_updates_from_result(res: CheckResult) -> dict[str, Any]:
 
 
 def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
-    checked = 0
+    targets, _ = _select_accounts_for_bulk(rt, include_cooldown=False)
+    if not targets:
+        return 0
+
     checker_fn = rt.check_account_fn or check_account_http
-    for acc in rt.db.list_accounts():
-        if acc.get("status") != "codex_ready":
-            continue
-        in_cd, _ = rt.db.is_in_cooldown(acc)
-        if in_cd or not acc.get("proxy_id"):
-            continue
-        proxy_row = rt.db.get_proxy(acc["proxy_id"])
-        if not proxy_row or proxy_row.get("verdict") in ("dead", "burned"):
-            continue
+
+    def _check_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> bool:
+        acc, proxy_row, tokens = item
         acc_path = rt.settings.accounts_dir / acc["alias"]
-        auth_doc = load_codex_auth_file(acc_path)
-        if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
-            continue
         try:
             res = checker_fn(
-                dict(auth_doc["tokens"]),
+                tokens,
                 proxy_row["raw_url"],
                 probe_jail=False,
                 account_dir=acc_path,
@@ -699,26 +693,46 @@ def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
                 updates["status"] = "session_expired"
             if updates:
                 rt.db.update_account(acc["alias"], **updates)
-            checked += 1
+            return True
         except Exception:
-            continue
+            return False
+
+    checked = 0
+    workers = max(1, min(5, len(targets)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-autocheck") as pool:
+        futs = [pool.submit(_check_one, item) for item in targets]
+        for fut in as_completed(futs):
+            if fut.result():
+                checked += 1
+
     if checked > 0:
         rt.jobs.broadcast("overview_changed", {"source": "auto_check", "checked": checked})
     return checked
 
 
 async def _auto_check_loop(rt: AppRuntime) -> None:
+    # Run an initial read-only quota refresh shortly after startup so limits are fresh right away.
+    try:
+        await asyncio.sleep(8.0)
+    except asyncio.CancelledError:
+        return
+
+    last_run_monotonic = 0.0
     while True:
         cfg = rt.settings_store.load()
-        sleep_sec = max(60, int(cfg.auto_check_interval_min) * 60)
+        interval_sec = max(60, int(cfg.auto_check_interval_min) * 60)
+        now_m = time.monotonic()
+        if cfg.auto_check_enabled and (last_run_monotonic == 0.0 or (now_m - last_run_monotonic) >= interval_sec):
+            last_run_monotonic = now_m
+            try:
+                await asyncio.to_thread(_run_read_only_auto_check_once, rt)
+            except Exception:
+                pass
+        # Poll config every 5s so interval/toggle changes in Settings take effect immediately.
         try:
-            await asyncio.sleep(sleep_sec)
+            await asyncio.sleep(5.0)
         except asyncio.CancelledError:
             return
-        cfg = rt.settings_store.load()
-        if not cfg.auto_check_enabled:
-            continue
-        await asyncio.to_thread(_run_read_only_auto_check_once, rt)
 
 
 def _create_account_record(

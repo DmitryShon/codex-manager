@@ -452,6 +452,32 @@ export function App() {
     }
   };
 
+  const handleToggleAutoCheck = async () => {
+    const currentEnabled = Boolean(overview?.settings?.auto_check_enabled);
+    const currentInterval = overview?.settings?.auto_check_interval_min ?? 3;
+    const nextEnabled = !currentEnabled;
+    const nextInterval = nextEnabled && currentInterval >= 30 ? 3 : currentInterval;
+    try {
+      await api.patchSettings({
+        auto_check_enabled: nextEnabled,
+        auto_check_interval_min: nextInterval,
+      });
+      await loadOverview(false);
+      notify(
+        'info',
+        nextEnabled
+          ? `Автообновление лимитов включено (каждые ${nextInterval} мин)`
+          : 'Автообновление лимитов выключено'
+      );
+    } catch (err) {
+      notify(
+        'error',
+        'Не удалось изменить настройку автообновления',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
   const handleConfirmSubmit = async (opts: { blacklist?: boolean; reason?: string }) => {
     if (!confirmDialog) return;
     setConfirmBusy(true);
@@ -659,6 +685,7 @@ export function App() {
                   bulkWarmupRunning={bulkWarmupRunning}
                   onCheckAllQuotas={() => void handleCheckAllQuotas()}
                   onWarmupAllAccounts={() => void handleWarmupAllAccounts()}
+                  onToggleAutoCheck={() => void handleToggleAutoCheck()}
                   onSwitch={(acc) => void handleSwitch(acc, false)}
                   onLaunchCodex={(acc) => void handleLaunchCodex(acc, false)}
                   onRunAction={(alias, action, payload) =>

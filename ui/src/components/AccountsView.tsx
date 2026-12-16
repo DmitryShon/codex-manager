@@ -52,6 +52,7 @@ interface Props {
   bulkWarmupRunning: boolean;
   onCheckAllQuotas: () => void;
   onWarmupAllAccounts: () => void;
+  onToggleAutoCheck: () => void;
   onSwitch: (acc: AccountItem) => void;
   onLaunchCodex: (acc: AccountItem) => void;
   onRunAction: (alias: string, action: string, payload?: Record<string, unknown>) => void;
@@ -115,7 +116,9 @@ function quotaBarColor(pct: number): string {
 }
 
 function latencyTone(ms: number | null, jailStatus: string | null): string {
-  if (jailStatus === 'jailed_403') return 'text-[#f07575] bg-[#e55b5b]/12 border-[#e55b5b]/25';
+  if (jailStatus === 'jailed_403' || jailStatus === 'jailed' || jailStatus === 'jailed_timeout') {
+    return 'text-[#f07575] bg-[#e55b5b]/12 border-[#e55b5b]/25';
+  }
   if (jailStatus === 'throttled_suspect' || (ms !== null && ms >= 4500)) {
     return 'text-[#f0b454] bg-[#e5a03b]/12 border-[#e5a03b]/25';
   }
@@ -123,6 +126,54 @@ function latencyTone(ms: number | null, jailStatus: string | null): string {
     return 'text-[#e8c170] bg-[#e5a03b]/10 border-[#e5a03b]/20';
   }
   return 'text-[#34d399] bg-[#22c58b]/10 border-[#22c58b]/20';
+}
+
+function formatProbeSuffix(jailStatus: string | null): string | null {
+  if (!jailStatus) return null;
+  switch (jailStatus) {
+    case 'ok':
+    case 'warmed':
+    case 'skipped':
+    case 'skipped_quota_exhausted':
+    case 'already_active':
+      return null;
+    case 'throttled_suspect':
+      return 'медленно';
+    case 'jailed':
+    case 'jailed_403':
+    case 'jailed_timeout':
+      return 'jail';
+    case 'quota_exhausted':
+      return 'лимит';
+    case 'session_expired':
+      return 'токен';
+    default:
+      return jailStatus;
+  }
+}
+
+function formatProbeTooltip(
+  ms: number | null,
+  jailStatus: string | null,
+  diagnosis: string | null
+): string | undefined {
+  const parts: string[] = [];
+  if (ms != null) parts.push(`Ответ: ${formatLatencyMs(ms)}`);
+  if (jailStatus === 'throttled_suspect' || diagnosis === 'suspected_capacity_throttle') {
+    parts.push('Медленный ответ — возможен троттлинг или тормозит прокси (аккаунт отвечает 200 OK, не в джейле)');
+  } else if (jailStatus === 'jailed' || jailStatus === 'jailed_403' || jailStatus === 'jailed_timeout') {
+    parts.push('Capacity jail (сервер перегружен / 403)');
+  } else if (jailStatus === 'warmed') {
+    parts.push('5h окно запущено (прогрев OK)');
+  } else if (jailStatus === 'ok') {
+    parts.push('Проба OK (не в джейле)');
+  } else if (jailStatus) {
+    parts.push(`Статус пробы: ${jailStatus}`);
+  }
+  if (diagnosis && diagnosis !== 'suspected_capacity_throttle') {
+    parts.push(`Диагноз: ${diagnosis}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
 interface MenuAnchor {
@@ -145,6 +196,7 @@ export function AccountsView({
   bulkWarmupRunning,
   onCheckAllQuotas,
   onWarmupAllAccounts,
+  onToggleAutoCheck,
   onSwitch,
   onLaunchCodex,
   onRunAction,
@@ -428,6 +480,34 @@ export function AccountsView({
           })}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          {overview?.settings && (
+            <button
+              type="button"
+              onClick={onToggleAutoCheck}
+              title={
+                overview.settings.auto_check_enabled
+                  ? `Фоновое автообновление лимитов каждые ${overview.settings.auto_check_interval_min} мин (клик — выключить; интервал в Настройках)`
+                  : 'Автообновление лимитов выключено (клик — включить каждые 3 мин)'
+              }
+              className={`h-7 px-2 rounded-lg border text-[11px] font-mono-num inline-flex items-center gap-1.5 transition-colors ${
+                overview.settings.auto_check_enabled
+                  ? 'bg-[#22c58b]/10 hover:bg-[#22c58b]/16 border-[#22c58b]/30 text-[#34d399]'
+                  : 'bg-[#171a21] hover:bg-[#1f242e] border-white/[0.08] text-[#7c8594]'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  overview.settings.auto_check_enabled ? 'bg-[#22c58b]' : 'bg-[#626b7a]'
+                }`}
+              />
+              <span>
+                {overview.settings.auto_check_enabled
+                  ? `Авто ${overview.settings.auto_check_interval_min}м`
+                  : 'Авто выкл'}
+              </span>
+            </button>
+          )}
+
           {latestQuotaCheckedAt && (
             <span
               className="text-[11px] text-[#7c8594] font-mono-num"
@@ -666,37 +746,31 @@ export function AccountsView({
                     </div>
 
                     <div className="flex items-center justify-between gap-1.5 flex-nowrap overflow-hidden text-[10.5px]">
-                      {acc.last_probe_latency_ms != null ||
-                      (acc.last_jail_status &&
-                        acc.last_jail_status !== 'skipped' &&
-                        acc.last_jail_status !== 'skipped_quota_exhausted' &&
-                        acc.last_jail_status !== 'already_active') ? (
-                        <span
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono-num min-w-0 max-w-full ${latencyTone(
-                            acc.last_probe_latency_ms,
-                            acc.last_jail_status
-                          )}`}
-                          title={
-                            [
-                              acc.last_jail_status ? `jail: ${acc.last_jail_status}` : null,
-                              acc.last_diagnosis ? `диагноз: ${acc.last_diagnosis}` : null,
-                            ]
-                              .filter(Boolean)
-                              .join(' | ') || undefined
-                          }
-                        >
-                          <Activity className="w-2.5 h-2.5 shrink-0" />
-                          <span className="shrink-0">{formatLatencyMs(acc.last_probe_latency_ms)}</span>
-                          {acc.last_jail_status &&
-                            acc.last_jail_status !== 'ok' &&
-                            acc.last_jail_status !== 'warmed' &&
-                            acc.last_jail_status !== 'skipped' && (
-                              <span className="opacity-90 truncate">· {acc.last_jail_status}</span>
+                      {(() => {
+                        const probeSuffix = formatProbeSuffix(acc.last_jail_status);
+                        const hasProbe = acc.last_probe_latency_ms != null || probeSuffix !== null;
+                        return hasProbe ? (
+                          <span
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono-num min-w-0 max-w-full ${latencyTone(
+                              acc.last_probe_latency_ms,
+                              acc.last_jail_status
+                            )}`}
+                            title={formatProbeTooltip(
+                              acc.last_probe_latency_ms,
+                              acc.last_jail_status,
+                              acc.last_diagnosis
                             )}
-                        </span>
-                      ) : (
-                        <span className="text-[#7c8594]">Проба не запускалась</span>
-                      )}
+                          >
+                            <Activity className="w-2.5 h-2.5 shrink-0" />
+                            <span className="shrink-0">{formatLatencyMs(acc.last_probe_latency_ms)}</span>
+                            {probeSuffix && (
+                              <span className="opacity-90 truncate">· {probeSuffix}</span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-[#7c8594]">Проба не запускалась</span>
+                        );
+                      })()}
 
                       {acc.quota_checked_at && (
                         <span

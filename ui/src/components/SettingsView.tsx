@@ -57,7 +57,7 @@ export function SettingsView({
   onNotify,
 }: Props) {
   const [selectedPort, setSelectedPort] = useState<number>(settings?.router_port ?? 18088);
-  const [intervalMin, setIntervalMin] = useState<number>(settings?.auto_check_interval_min ?? 30);
+  const [intervalMin, setIntervalMin] = useState<number>(settings?.auto_check_interval_min ?? 3);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
   // Backup state
@@ -673,7 +673,7 @@ export function SettingsView({
                 </p>
               </div>
               <SwitchControl
-                checked={Boolean(settings?.auto_check_enabled ?? false)}
+                checked={Boolean(settings?.auto_check_enabled ?? true)}
                 disabled={savingKey === 'auto_check_enabled'}
                 onChange={(val) =>
                   void patchSetting(
@@ -686,19 +686,47 @@ export function SettingsView({
             </div>
 
             <div
-              className={`flex items-center gap-2.5 transition-opacity ${
+              className={`flex items-center gap-2 flex-wrap transition-opacity ${
                 settings?.auto_check_enabled ? '' : 'opacity-45 pointer-events-none'
               }`}
             >
-              <label className="text-[12px] text-[#98a0ae]">Интервал (5–1440 мин):</label>
+              <div className="inline-flex items-center gap-1">
+                {[1, 2, 3, 5, 15, 30].map((preset) => {
+                  const active = settings?.auto_check_interval_min === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={!settings?.auto_check_enabled || savingKey === 'auto_check_interval_min'}
+                      onClick={() => {
+                        setIntervalMin(preset);
+                        void patchSetting(
+                          'auto_check_interval_min',
+                          { auto_check_interval_min: preset },
+                          `Интервал опроса: ${preset} мин`
+                        );
+                      }}
+                      className={`h-8 px-2.5 rounded-lg border font-mono-num text-[11.5px] transition-colors ${
+                        active
+                          ? 'bg-[#22c58b]/16 border-[#22c58b]/40 text-[#34d399]'
+                          : 'bg-[#0b0c0f] hover:bg-[#171a21] border-white/[0.09] text-[#98a0ae] hover:text-[#e6e8ec]'
+                      }`}
+                    >
+                      {preset}м
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label className="text-[12px] text-[#98a0ae] ml-1">Свой (1–1440 мин):</label>
               <input
                 type="number"
-                min={5}
+                min={1}
                 max={1440}
                 disabled={!settings?.auto_check_enabled}
                 value={intervalMin}
                 onChange={(e) => setIntervalMin(Number(e.target.value))}
-                className="w-24 h-8 px-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] font-mono-num text-[12px] text-[#e6e8ec]"
+                className="w-20 h-8 px-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] font-mono-num text-[12px] text-[#e6e8ec]"
               />
               <button
                 type="button"
@@ -706,7 +734,7 @@ export function SettingsView({
                   !settings?.auto_check_enabled ||
                   savingKey === 'auto_check_interval_min' ||
                   intervalMin === settings?.auto_check_interval_min ||
-                  intervalMin < 5 ||
+                  intervalMin < 1 ||
                   intervalMin > 1440
                 }
                 onClick={() =>
