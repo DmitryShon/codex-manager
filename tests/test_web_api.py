@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from codex_mgr.checker import CheckResult
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs
 from codex_mgr.db import VaultDB
 from codex_mgr.oauth import save_codex_auth_files
@@ -788,6 +789,95 @@ def test_web_api_launch_codex_switches_and_passes_proxy_and_tz(tmp_path: Path):
         assert data["app_name"] == "Codex"
         assert captured["router_port"] == 18088
         assert captured["restart"] is True
+
+
+def test_web_api_bulk_check_quotas_and_warmup_use_account_proxies_and_skip_jailed(tmp_path: Path):
+    settings = _make_settings(tmp_path / "bulk_ops")
+    _seed_db(settings)
+
+    seen_check_proxies: list[str] = []
+    seen_warmup_proxies: list[str] = []
+
+    def _fake_check(tokens, proxy_url, **kwargs):
+        seen_check_proxies.append(proxy_url)
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=4.0,
+            quota_weekly_used_pct=19.0,
+            quota_5h_reset_at="2026-12-16T18:00:00+00:00",
+            quota_weekly_reset_at="2026-12-22T10:00:00+00:00",
+        )
+
+    def _fake_warmup(tokens, proxy_url, **kwargs):
+        seen_warmup_proxies.append(proxy_url)
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=1.0,
+            quota_weekly_used_pct=19.0,
+            quota_5h_reset_at="2026-12-16T19:30:00+00:00",
+            quota_weekly_reset_at="2026-12-22T10:00:00+00:00",
+            jail_probe_status="warmed",
+            probe_attempts=1,
+            probe_latency_ms=850,
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_dir",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 0.0,
+        aliasmode_health_fn=lambda: False,
+        check_account_fn=_fake_check,
+        warmup_account_fn=_fake_warmup,
+    )
+
+    def _wait_job(client: TestClient, job_id: str) -> dict:
+        for _ in range(50):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            job = jr.json()["job"]
+            if job["status"] not in ("queued", "running"):
+                return job
+            time.sleep(0.05)
+        raise AssertionError(f"Job {job_id} did not finish in time")
+
+    with TestClient(app) as client:
+        # 1. Bulk check quotas (acc01 is codex_ready, acc02 is jailed_403 -> acc02 must be skipped)
+        r_check = client.post("/api/accounts/check-all-quotas", json={"include_cooldown": False})
+        assert r_check.status_code == 200, r_check.text
+        job = _wait_job(client, r_check.json()["job"]["id"])
+        assert job["status"] == "ok"
+        assert job["result"]["checked"] == 1
+        assert job["result"]["skipped"]["cooldown"] == 1
+        assert len(seen_check_proxies) == 1
+        assert "10.0.0.1:8000" in seen_check_proxies[0]
+
+        ov = client.get("/api/overview").json()
+        _assert_no_secrets(ov)
+        acc01 = next(a for a in ov["accounts"] if a["alias"] == "acc01")
+        assert acc01["quota_5h_used_pct"] == 4.0
+        assert acc01["quota_5h_reset_at"] == "2026-12-16T18:00:00+00:00"
+        assert acc01["quota_weekly_reset_at"] == "2026-12-22T10:00:00+00:00"
+        assert acc01["quota_checked_at"] is not None
+
+        # 2. Bulk warmup (starts 5h window via acc01's proxy, skips jailed acc02)
+        r_warm = client.post("/api/accounts/warmup-all", json={"only_idle": True})
+        assert r_warm.status_code == 200, r_warm.text
+        wjob = _wait_job(client, r_warm.json()["job"]["id"])
+        assert wjob["status"] == "ok"
+        assert wjob["result"]["warmed"] == 1
+        assert wjob["result"]["skipped"]["cooldown"] == 1
+        assert len(seen_warmup_proxies) == 1
+        assert "10.0.0.1:8000" in seen_warmup_proxies[0]
+
+        ov2 = client.get("/api/overview").json()
+        acc01_after = next(a for a in ov2["accounts"] if a["alias"] == "acc01")
+        assert acc01_after["quota_5h_used_pct"] == 1.0
+        assert acc01_after["quota_5h_reset_at"] == "2026-12-16T19:30:00+00:00"
+
 
 
 

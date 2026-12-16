@@ -21,6 +21,9 @@ ALLOWED_ACCOUNT_COLUMNS: frozenset[str] = frozenset(
         "subscription_expires_at",
         "quota_5h_used_pct",
         "quota_weekly_used_pct",
+        "quota_5h_reset_at",
+        "quota_weekly_reset_at",
+        "quota_checked_at",
         "token_expires_at",
         "first_login_at",
         "email_change_after",
@@ -102,6 +105,9 @@ class VaultDB:
                     subscription_expires_at TEXT,
                     quota_5h_used_pct REAL,
                     quota_weekly_used_pct REAL,
+                    quota_5h_reset_at TEXT,
+                    quota_weekly_reset_at TEXT,
+                    quota_checked_at TEXT,
                     token_expires_at TEXT,
                     first_login_at TEXT,
                     email_change_after TEXT,
@@ -141,6 +147,17 @@ class VaultDB:
                 CREATE INDEX IF NOT EXISTS idx_cred_history_account_id ON credential_history(account_id);
                 """
             )
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(accounts)").fetchall()
+            }
+            for col_name, col_type in (
+                ("quota_5h_reset_at", "TEXT"),
+                ("quota_weekly_reset_at", "TEXT"),
+                ("quota_checked_at", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE accounts ADD COLUMN {col_name} {col_type}")
         if self.db_path.exists():
             os.chmod(self.db_path, 0o600)
 

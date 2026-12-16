@@ -422,6 +422,36 @@ export function App() {
     }
   };
 
+  const handleCheckAllQuotas = async () => {
+    try {
+      const res = await api.checkAllQuotas({ include_cooldown: false });
+      const job = res.job;
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 50));
+      notify('info', 'Обновление всех лимитов запущено', job.message);
+    } catch (err) {
+      notify(
+        'error',
+        'Не удалось запустить обновление лимитов',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
+  const handleWarmupAllAccounts = async () => {
+    try {
+      const res = await api.warmupAllAccounts({ only_idle: true, include_cooldown: false });
+      const job = res.job;
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 50));
+      notify('info', 'Запуск 5h окна для всех аккаунтов', job.message);
+    } catch (err) {
+      notify(
+        'error',
+        'Не удалось запустить 5h окно',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
   const handleConfirmSubmit = async (opts: { blacklist?: boolean; reason?: string }) => {
     if (!confirmDialog) return;
     setConfirmBusy(true);
@@ -478,6 +508,23 @@ export function App() {
 
   const activeUpdateJob = useMemo(
     () => jobs.find((j) => j.kind === 'app_update') ?? null,
+    [jobs]
+  );
+
+  const bulkQuotaRunning = useMemo(
+    () =>
+      jobs.some(
+        (j) =>
+          j.kind === 'check-all-quotas' && (j.status === 'queued' || j.status === 'running')
+      ),
+    [jobs]
+  );
+
+  const bulkWarmupRunning = useMemo(
+    () =>
+      jobs.some(
+        (j) => j.kind === 'warmup-all' && (j.status === 'queued' || j.status === 'running')
+      ),
     [jobs]
   );
 
@@ -608,6 +655,10 @@ export function App() {
                   launchingAlias={launchingAlias}
                   refreshingBalance={refreshingBalance}
                   onRefreshBalance={() => void handleRefreshBalance()}
+                  bulkQuotaRunning={bulkQuotaRunning}
+                  bulkWarmupRunning={bulkWarmupRunning}
+                  onCheckAllQuotas={() => void handleCheckAllQuotas()}
+                  onWarmupAllAccounts={() => void handleWarmupAllAccounts()}
                   onSwitch={(acc) => void handleSwitch(acc, false)}
                   onLaunchCodex={(acc) => void handleLaunchCodex(acc, false)}
                   onRunAction={(alias, action, payload) =>

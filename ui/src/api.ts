@@ -163,6 +163,34 @@ export const api = {
     });
   },
 
+  checkAllQuotas(payload: {
+    include_cooldown?: boolean;
+    concurrency?: number;
+  } = {}): Promise<{ ok: boolean; job: JobRecord }> {
+    return request('/api/accounts/check-all-quotas', {
+      method: 'POST',
+      body: JSON.stringify({
+        include_cooldown: Boolean(payload.include_cooldown),
+        concurrency: payload.concurrency ?? 5,
+      }),
+    });
+  },
+
+  warmupAllAccounts(payload: {
+    only_idle?: boolean;
+    include_cooldown?: boolean;
+    concurrency?: number;
+  } = {}): Promise<{ ok: boolean; job: JobRecord }> {
+    return request('/api/accounts/warmup-all', {
+      method: 'POST',
+      body: JSON.stringify({
+        only_idle: payload.only_idle !== false,
+        include_cooldown: Boolean(payload.include_cooldown),
+        concurrency: payload.concurrency ?? 5,
+      }),
+    });
+  },
+
   deleteAccount(
     alias: string,
     opts: { blacklist?: boolean; reason?: string; keep_files?: boolean } = {}
@@ -390,6 +418,20 @@ export function secondsUntilIso(iso: string | null | undefined, nowMs: number): 
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return 0;
   return Math.max(0, Math.floor((ts - nowMs) / 1000));
+}
+
+export function formatRelativeAge(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return 'не обновлялись';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '—';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return 'только что';
+  const m = Math.floor(diffSec / 60);
+  if (m < 60) return `${m}м назад`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}ч назад`;
+  const d = Math.floor(h / 24);
+  return `${d}д назад`;
 }
 
 export function formatLatencyMs(ms: number | null | undefined): string {

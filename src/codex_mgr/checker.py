@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -67,6 +67,8 @@ class CheckResult:
     plan_type: str | None = None
     quota_5h_used_pct: float | None = None
     quota_weekly_used_pct: float | None = None
+    quota_5h_reset_at: str | None = None
+    quota_weekly_reset_at: str | None = None
     token_hours_left: float | None = None
     jail_probe_status: str = "skipped"
     probe_via: str = "http"
@@ -276,6 +278,38 @@ def _as_float(val: Any) -> float | None:
         return float(val)
     except (TypeError, ValueError):
         return None
+
+
+def _parse_window_reset_at(window: dict[str, Any] | None) -> str | None:
+    """Extract UTC ISO reset timestamp from OpenAI wham/usage rate_limit window."""
+    if not isinstance(window, dict):
+        return None
+    raw_reset_at = window.get("reset_at")
+    if raw_reset_at is not None:
+        if isinstance(raw_reset_at, (int, float)) and raw_reset_at > 0:
+            try:
+                return datetime.fromtimestamp(float(raw_reset_at), tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass
+        elif isinstance(raw_reset_at, str) and raw_reset_at.strip():
+            s = raw_reset_at.strip()
+            try:
+                num = float(s)
+                if num > 0:
+                    return datetime.fromtimestamp(num, tz=timezone.utc).isoformat()
+            except ValueError:
+                pass
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).isoformat()
+            except ValueError:
+                pass
+    raw_after = _as_float(window.get("reset_after_seconds"))
+    if raw_after is not None and raw_after > 0:
+        return (datetime.now(timezone.utc) + timedelta(seconds=raw_after)).isoformat()
+    return None
 
 
 def _classify_error_fields(
@@ -731,6 +765,8 @@ def check_account_http(
     secondary = rate_limit.get("secondary_window") or {}
     q5h = _as_float(primary.get("used_percent"))
     qweekly = _as_float(secondary.get("used_percent"))
+    q5h_reset = _parse_window_reset_at(primary)
+    qweekly_reset = _parse_window_reset_at(secondary)
     plan_str = str(plan_type) if plan_type is not None else None
 
     if not probe_jail:
@@ -739,6 +775,8 @@ def check_account_http(
             plan_type=plan_str,
             quota_5h_used_pct=q5h,
             quota_weekly_used_pct=qweekly,
+            quota_5h_reset_at=q5h_reset,
+            quota_weekly_reset_at=qweekly_reset,
             token_hours_left=token_hours_left,
             jail_probe_status="skipped",
             probe_via=probe_via,
@@ -751,6 +789,8 @@ def check_account_http(
             plan_type=plan_str,
             quota_5h_used_pct=q5h,
             quota_weekly_used_pct=qweekly,
+            quota_5h_reset_at=q5h_reset,
+            quota_weekly_reset_at=qweekly_reset,
             token_hours_left=token_hours_left,
             jail_probe_status="skipped_quota_exhausted",
             probe_via=probe_via,
@@ -809,6 +849,8 @@ def check_account_http(
             plan_type=plan_str,
             quota_5h_used_pct=q5h,
             quota_weekly_used_pct=qweekly,
+            quota_5h_reset_at=q5h_reset,
+            quota_weekly_reset_at=qweekly_reset,
             token_hours_left=token_hours_left,
             jail_probe_status=jail_st,
             probe_via="cli",
@@ -859,6 +901,8 @@ def check_account_http(
                 plan_type=plan_str,
                 quota_5h_used_pct=q5h,
                 quota_weekly_used_pct=qweekly,
+                quota_5h_reset_at=q5h_reset,
+                quota_weekly_reset_at=qweekly_reset,
                 token_hours_left=token_hours_left,
                 jail_probe_status="error",
                 probe_via="http",
@@ -882,6 +926,8 @@ def check_account_http(
         plan_type=plan_str,
         quota_5h_used_pct=q5h,
         quota_weekly_used_pct=qweekly,
+        quota_5h_reset_at=q5h_reset,
+        quota_weekly_reset_at=qweekly_reset,
         token_hours_left=token_hours_left,
         jail_probe_status=jail_st,
         probe_via="http",
@@ -890,4 +936,92 @@ def check_account_http(
         probe_latencies_ms=latencies_http,
         retry_after_sec=retry_after,
         raw_error=raw_err,
+    )
+
+
+def warmup_account_http(
+    tokens: dict[str, Any],
+    proxy_url: str,
+    *,
+    only_idle: bool = True,
+    model: str = DEFAULT_PROBE_MODEL,
+    reasoning: str = "low",
+    http_call: HttpCallFn | None = None,
+    timeout: float = 15.0,
+    probe_timeout: float = 20.0,
+) -> CheckResult:
+    """Start the 5h quota window with a single lightweight request strictly via the account's proxy.
+
+    1. Checks `wham/usage` (read-only). If `only_idle=True` and 5h window already has usage > 0%,
+       skips the model request and returns fresh quotas + reset timestamps (`jail_probe_status='already_active'`).
+    2. Otherwise sends a single lightweight `codex/responses` request (0 retries / Circuit Breaker).
+    3. Re-reads `wham/usage` after a successful request so `quota_5h_used_pct` and `quota_5h_reset_at`
+       immediately reflect the newly started 5h window.
+    """
+    pre = check_account_http(
+        tokens,
+        proxy_url,
+        probe_jail=False,
+        http_call=http_call,
+        timeout=timeout,
+    )
+    if pre.status != "healthy":
+        return pre
+
+    if only_idle and pre.quota_5h_used_pct is not None and pre.quota_5h_used_pct > 0:
+        return CheckResult(
+            status="healthy",
+            plan_type=pre.plan_type,
+            quota_5h_used_pct=pre.quota_5h_used_pct,
+            quota_weekly_used_pct=pre.quota_weekly_used_pct,
+            quota_5h_reset_at=pre.quota_5h_reset_at,
+            quota_weekly_reset_at=pre.quota_weekly_reset_at,
+            token_hours_left=pre.token_hours_left,
+            jail_probe_status="already_active",
+            probe_via="http",
+            probe_attempts=0,
+        )
+
+    probe = check_account_http(
+        tokens,
+        proxy_url,
+        probe_jail=True,
+        http_call=http_call,
+        timeout=timeout,
+        probe_via="http",
+        model=model,
+        reasoning=reasoning,
+        probe_count=1,
+        probe_delay_sec=0.0,
+        probe_timeout=probe_timeout,
+    )
+    if probe.status != "healthy":
+        return probe
+
+    post = check_account_http(
+        tokens,
+        proxy_url,
+        probe_jail=False,
+        http_call=http_call,
+        timeout=timeout,
+    )
+    return CheckResult(
+        status="healthy",
+        plan_type=post.plan_type if post.plan_type is not None else probe.plan_type,
+        quota_5h_used_pct=(
+            post.quota_5h_used_pct if post.quota_5h_used_pct is not None else probe.quota_5h_used_pct
+        ),
+        quota_weekly_used_pct=(
+            post.quota_weekly_used_pct
+            if post.quota_weekly_used_pct is not None
+            else probe.quota_weekly_used_pct
+        ),
+        quota_5h_reset_at=post.quota_5h_reset_at or probe.quota_5h_reset_at,
+        quota_weekly_reset_at=post.quota_weekly_reset_at or probe.quota_weekly_reset_at,
+        token_hours_left=probe.token_hours_left,
+        jail_probe_status="warmed" if probe.jail_probe_status == "ok" else probe.jail_probe_status,
+        probe_via="http",
+        probe_attempts=probe.probe_attempts,
+        probe_latency_ms=probe.probe_latency_ms,
+        probe_latencies_ms=probe.probe_latencies_ms,
     )

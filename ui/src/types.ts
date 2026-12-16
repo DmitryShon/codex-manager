@@ -39,6 +39,9 @@ export interface AccountItem {
   subscription_expires_at: string | null;
   quota_5h_used_pct: number | null;
   quota_weekly_used_pct: number | null;
+  quota_5h_reset_at: string | null;
+  quota_weekly_reset_at: string | null;
+  quota_checked_at: string | null;
   token_expires_at: string | null;
   first_login_at: string | null;
   email_change_after: string | null;

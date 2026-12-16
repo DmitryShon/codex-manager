@@ -3,7 +3,7 @@ import json
 import time
 from pathlib import Path
 
-from codex_mgr.checker import check_account_http, parse_sse_events
+from codex_mgr.checker import check_account_http, parse_sse_events, warmup_account_http
 from codex_mgr.oauth import load_codex_auth_file, save_codex_auth_files
 
 
@@ -330,3 +330,87 @@ def test_checker_multi_probe_fail_fast_and_reasoning_none():
     assert res.retry_after_sec == 320
     assert res.probe_latencies_ms is not None and len(res.probe_latencies_ms) == 2
     assert "reasoning" not in captured_bodies[0]
+
+
+def test_checker_parses_reset_at_and_reset_after_seconds():
+    tokens = {"access_token": _jwt_in(100), "account_id": "acct_reset"}
+    future_epoch = int(time.time()) + 7200
+
+    def fake_usage(method, url, headers, json_body, proxy_url, timeout):
+        return (
+            200,
+            {},
+            {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "primary_window": {"used_percent": 15, "reset_at": future_epoch},
+                    "secondary_window": {"used_percent": 40, "reset_after_seconds": 86400},
+                },
+            },
+        )
+
+    res = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=False, http_call=fake_usage)
+    assert res.status == "healthy"
+    assert res.quota_5h_used_pct == 15.0
+    assert res.quota_weekly_used_pct == 40.0
+    assert res.quota_5h_reset_at is not None
+    assert res.quota_weekly_reset_at is not None
+
+
+def test_warmup_account_http_starts_5h_window_and_skips_active():
+    tokens = {"access_token": _jwt_in(100), "account_id": "acct_warm"}
+    sse_ok = 'data: {"type":"response.output_text.done","text":"ok"}\n'
+    future_epoch = int(time.time()) + 18000
+
+    # Case 1: 5h is 0% -> sends 1 probe request and re-reads wham/usage to capture reset_at
+    calls = []
+
+    def fake_idle_then_warmed(method, url, headers, json_body, proxy_url, timeout):
+        assert proxy_url == "http://1.2.3.4:8080"
+        calls.append((method, url))
+        if "wham/usage" in url:
+            if len(calls) == 1:
+                return 200, {}, {"plan_type": "plus", "rate_limit": {"primary_window": {"used_percent": 0}}}
+            return (
+                200,
+                {},
+                {
+                    "plan_type": "plus",
+                    "rate_limit": {
+                        "primary_window": {"used_percent": 1, "reset_at": future_epoch},
+                        "secondary_window": {"used_percent": 5, "reset_after_seconds": 500000},
+                    },
+                },
+            )
+        return 200, {"content-type": "text/event-stream"}, {"raw_text": sse_ok, "is_sse": True}
+
+    res = warmup_account_http(tokens, "http://1.2.3.4:8080", only_idle=True, http_call=fake_idle_then_warmed)
+    assert res.status == "healthy"
+    assert res.jail_probe_status == "warmed"
+    assert res.quota_5h_used_pct == 1.0
+    assert res.quota_5h_reset_at is not None
+    assert len(calls) == 4  # pre usage + probe's usage + probe POST + post usage
+
+    # Case 2: 5h already > 0% with only_idle=True -> skips POST codex/responses
+    active_calls = []
+
+    def fake_already_active(method, url, headers, json_body, proxy_url, timeout):
+        active_calls.append(url)
+        return (
+            200,
+            {},
+            {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "primary_window": {"used_percent": 12, "reset_at": future_epoch},
+                },
+            },
+        )
+
+    res_skip = warmup_account_http(tokens, "http://1.2.3.4:8080", only_idle=True, http_call=fake_already_active)
+    assert res_skip.status == "healthy"
+    assert res_skip.jail_probe_status == "already_active"
+    assert res_skip.quota_5h_used_pct == 12.0
+    assert res_skip.quota_5h_reset_at is not None
+    assert len(active_calls) == 1
+    assert "wham/usage" in active_calls[0]

@@ -24,11 +24,14 @@ import {
   Snowflake,
   Sparkles,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import {
   copyToClipboard,
   countryToFlag,
+  formatDateTimeShort,
   formatLatencyMs,
+  formatRelativeAge,
   formatRemainingSeconds,
   secondsUntilIso,
 } from '../api';
@@ -45,6 +48,10 @@ interface Props {
   launchingAlias: string | null;
   refreshingBalance: boolean;
   onRefreshBalance: () => void;
+  bulkQuotaRunning: boolean;
+  bulkWarmupRunning: boolean;
+  onCheckAllQuotas: () => void;
+  onWarmupAllAccounts: () => void;
   onSwitch: (acc: AccountItem) => void;
   onLaunchCodex: (acc: AccountItem) => void;
   onRunAction: (alias: string, action: string, payload?: Record<string, unknown>) => void;
@@ -134,6 +141,10 @@ export function AccountsView({
   launchingAlias,
   refreshingBalance,
   onRefreshBalance,
+  bulkQuotaRunning,
+  bulkWarmupRunning,
+  onCheckAllQuotas,
+  onWarmupAllAccounts,
   onSwitch,
   onLaunchCodex,
   onRunAction,
@@ -256,6 +267,20 @@ export function AccountsView({
       prev && prev.account.alias === acc.alias ? null : { account: acc, top, left, openUp }
     );
   };
+
+  const latestQuotaCheckedAt = useMemo(() => {
+    let latestTs = 0;
+    let latestIso: string | null = null;
+    for (const a of accounts) {
+      if (!a.quota_checked_at) continue;
+      const ts = Date.parse(a.quota_checked_at);
+      if (!Number.isNaN(ts) && ts > latestTs) {
+        latestTs = ts;
+        latestIso = a.quota_checked_at;
+      }
+    }
+    return latestIso;
+  }, [accounts]);
 
   const filterPills: Array<{ id: AccountFilter; label: string; count: number }> = [
     { id: 'all', label: 'Все', count: filterCounts.all },
@@ -402,8 +427,41 @@ export function AccountsView({
             );
           })}
         </div>
-        <div className="text-[11.5px] text-[#626b7a] font-mono-num">
-          Показано: {filteredAccounts.length}
+        <div className="flex items-center gap-2 flex-wrap">
+          {latestQuotaCheckedAt && (
+            <span
+              className="text-[11px] text-[#7c8594] font-mono-num"
+              title={`Последнее обновление лимитов: ${formatDateTimeShort(latestQuotaCheckedAt)}`}
+            >
+              Обн.: {formatRelativeAge(latestQuotaCheckedAt, nowMs)}
+            </span>
+          )}
+
+          <button
+            type="button"
+            disabled={bulkQuotaRunning || accounts.length === 0}
+            onClick={onCheckAllQuotas}
+            title="Обновить лимиты (5h / Weekly и время ресета) для всех готовых аккаунтов через их прокси"
+            className="h-7 px-2.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[11.5px] font-medium text-[#dce0e8] flex items-center gap-1.5 transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 text-[#8aa8c9] ${bulkQuotaRunning ? 'animate-spin' : ''}`} />
+            <span>{bulkQuotaRunning ? 'Обновляю...' : 'Обновить лимиты'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={bulkWarmupRunning || readyCount === 0}
+            onClick={onWarmupAllAccounts}
+            title="Отправить короткий запрос с каждого готового аккаунта через его прокси, чтобы запустить отсчёт 5-часового окна лимитов (аккаунты с уже начатым окном пропускаются)"
+            className="h-7 px-2.5 rounded-lg bg-[#e5a03b]/14 hover:bg-[#e5a03b]/24 border border-[#e5a03b]/35 text-[11.5px] font-medium text-[#f4c06c] flex items-center gap-1.5 transition-colors disabled:opacity-50"
+          >
+            <Zap className={`w-3 h-3 ${bulkWarmupRunning ? 'animate-pulse' : ''}`} />
+            <span>{bulkWarmupRunning ? 'Запуск 5h...' : 'Старт 5h'}</span>
+          </button>
+
+          <span className="text-[11.5px] text-[#626b7a] font-mono-num pl-1">
+            Показано: {filteredAccounts.length}
+          </span>
         </div>
       </div>
 
@@ -440,10 +498,12 @@ export function AccountsView({
             const cdRemaining = acc.cooldown_until
               ? secondsUntilIso(acc.cooldown_until, nowMs)
               : 0;
-            const emailRemaining =
-              acc.email_change_waiting && acc.email_change_after
-                ? secondsUntilIso(acc.email_change_after, nowMs)
-                : 0;
+            const q5hResetSec = acc.quota_5h_reset_at
+              ? secondsUntilIso(acc.quota_5h_reset_at, nowMs)
+              : 0;
+            const qWeeklyResetSec = acc.quota_weekly_reset_at
+              ? secondsUntilIso(acc.quota_weekly_reset_at, nowMs)
+              : 0;
             const isDeactivated = acc.status === 'deactivated';
             const isSwitching = switchingAlias === acc.alias;
             const pInfo = acc.proxy_info;
@@ -457,7 +517,7 @@ export function AccountsView({
                     : 'bg-[#111318] border-white/[0.07] hover:border-white/[0.13]'
                 }`}
               >
-                <div className="grid grid-cols-1 xl:grid-cols-[minmax(270px,1.5fr)_minmax(170px,0.9fr)_minmax(158px,0.8fr)_auto] gap-2.5 items-center">
+                <div className="grid grid-cols-1 xl:grid-cols-[minmax(250px,1.35fr)_minmax(215px,1.05fr)_minmax(155px,0.8fr)_auto] gap-2.5 items-center">
                   {/* Column 1: Identity */}
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
@@ -513,22 +573,15 @@ export function AccountsView({
                         </span>
                       )}
 
-                      {acc.email_change_ready ? (
+                      {acc.email_change_ready && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#34d399] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap">
                           Email ✓
                         </span>
-                      ) : emailRemaining > 0 ? (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] text-[#98a0ae] border border-white/[0.08] font-mono-num text-[10.5px] shrink-0 whitespace-nowrap"
-                          title="Доступность смены email (окно 24ч)"
-                        >
-                          24ч: {formatRemainingSeconds(emailRemaining)}
-                        </span>
-                      ) : null}
+                      )}
                     </div>
                   </div>
 
-                  {/* Column 2: Quotas & Probe latency */}
+                  {/* Column 2: Quotas, Reset Timers & Probe latency */}
                   <div className="space-y-1.5">
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
@@ -551,6 +604,24 @@ export function AccountsView({
                               width: `${Math.max(0, Math.min(100, acc.quota_5h_used_pct ?? 0))}%`,
                             }}
                           />
+                        </div>
+                        <div
+                          className="mt-0.5 text-[9.5px] font-mono-num text-[#7c8594] truncate"
+                          title={
+                            acc.quota_5h_reset_at
+                              ? `Ресет 5h: ${formatDateTimeShort(acc.quota_5h_reset_at)}`
+                              : undefined
+                          }
+                        >
+                          {q5hResetSec > 0 ? (
+                            <span>↻ {formatRemainingSeconds(q5hResetSec)}</span>
+                          ) : acc.quota_5h_reset_at ? (
+                            <span className="text-[#34d399]/80">↻ обновлён</span>
+                          ) : acc.quota_5h_used_pct === 0 ? (
+                            <span className="text-[#626b7a]">не начато</span>
+                          ) : (
+                            <span className="text-[#525a68]">—</span>
+                          )}
                         </div>
                       </div>
 
@@ -575,10 +646,26 @@ export function AccountsView({
                             }}
                           />
                         </div>
+                        <div
+                          className="mt-0.5 text-[9.5px] font-mono-num text-[#7c8594] truncate"
+                          title={
+                            acc.quota_weekly_reset_at
+                              ? `Ресет Weekly: ${formatDateTimeShort(acc.quota_weekly_reset_at)}`
+                              : undefined
+                          }
+                        >
+                          {qWeeklyResetSec > 0 ? (
+                            <span>↻ {formatRemainingSeconds(qWeeklyResetSec)}</span>
+                          ) : acc.quota_weekly_reset_at ? (
+                            <span className="text-[#34d399]/80">↻ обновлён</span>
+                          ) : (
+                            <span className="text-[#525a68]">—</span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden text-[10.5px]">
+                    <div className="flex items-center justify-between gap-1.5 flex-nowrap overflow-hidden text-[10.5px]">
                       {acc.last_probe_latency_ms != null || acc.last_jail_status ? (
                         <span
                           className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono-num min-w-0 max-w-full ${latencyTone(
@@ -602,6 +689,15 @@ export function AccountsView({
                         </span>
                       ) : (
                         <span className="text-[#7c8594]">Проба не запускалась</span>
+                      )}
+
+                      {acc.quota_checked_at && (
+                        <span
+                          className="text-[9.5px] font-mono-num text-[#626b7a] shrink-0 whitespace-nowrap"
+                          title={`Лимиты обновлены: ${formatDateTimeShort(acc.quota_checked_at)}`}
+                        >
+                          {formatRelativeAge(acc.quota_checked_at, nowMs)}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -770,6 +866,15 @@ export function AccountsView({
               }
               onClick={() => {
                 onLaunchCodex(menuAnchor.account);
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={Zap}
+              label="Старт 5h окна (прогрев)"
+              tone="amber"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'warmup', { only_idle: false });
                 setMenuAnchor(null);
               }}
             />

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
-  Bot,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -12,7 +11,6 @@ import {
   RefreshCw,
   Shield,
   Smartphone,
-  Sparkles,
   Upload,
 } from 'lucide-react';
 import { api, countryToFlag, formatBytes, formatDateTimeShort } from '../api';
@@ -70,10 +68,8 @@ export function SettingsView({
   const [importing, setImporting] = useState<boolean>(false);
   const [lastImport, setLastImport] = useState<BackupImportResult | null>(null);
 
-  // CLI & Skills setup state
+  // Setup / updates state
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
-  const [installingSkill, setInstallingSkill] = useState<boolean>(false);
-  const [updatingSkillFromGit, setUpdatingSkillFromGit] = useState<boolean>(false);
   const [applyingUpdate, setApplyingUpdate] = useState<boolean>(false);
   const [checkingAliasMode, setCheckingAliasMode] = useState<boolean>(false);
 
@@ -161,45 +157,6 @@ export function SettingsView({
       );
     } finally {
       setImporting(false);
-    }
-  };
-
-  const handleInstallSkill = async () => {
-    setInstallingSkill(true);
-    try {
-      const res = await api.installSkill({ install_cli: true });
-      setSetupStatus(res.status);
-      const targets = Object.keys(res.installed_skills).join(', ');
-      onNotify(
-        'success',
-        'CLI и скилл установлены',
-        `Агенты: ${targets}${res.warnings?.length ? ` · ${res.warnings[0]}` : ''}`
-      );
-    } catch (err) {
-      onNotify(
-        'error',
-        'Не удалось установить CLI и скилл',
-        err instanceof Error ? err.message : undefined
-      );
-    } finally {
-      setInstallingSkill(false);
-    }
-  };
-
-  const handleUpdateSkillFromGitHub = async () => {
-    setUpdatingSkillFromGit(true);
-    try {
-      const res = await api.updateSkillFromGitHub();
-      setSetupStatus(res.status);
-      onNotify('success', 'Скилл обновлён с GitHub', res.message);
-    } catch (err) {
-      onNotify(
-        'error',
-        'Не удалось обновить скилл с GitHub',
-        err instanceof Error ? err.message : undefined
-      );
-    } finally {
-      setUpdatingSkillFromGit(false);
     }
   };
 
@@ -294,7 +251,7 @@ export function SettingsView({
                 ) : null}
               </div>
               <p className="text-[11.5px] text-[#7c8594]">
-                Обновление CodexManager.app и скилла агентов в 1 клик с сохранением базы, проксей, токенов и .env
+                Обновление CodexManager.app в 1 клик с сохранением базы, проксей, токенов и .env
               </p>
             </div>
           </div>
@@ -308,17 +265,6 @@ export function SettingsView({
             >
               <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
               <span>Проверить</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={updatingSkillFromGit || updateRunning}
-              onClick={() => void handleUpdateSkillFromGitHub()}
-              className="h-8 px-3 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[12px] text-[#d6dce6] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
-              title="Скачать свежий SKILL.md с GitHub без перезапуска приложения"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#8aa8c9]" />
-              <span>{updatingSkillFromGit ? 'Обновление...' : 'Обновить скилл'}</span>
             </button>
 
             {updateInfo?.can_self_update && updateInfo.dmg_url && (
@@ -512,63 +458,6 @@ export function SettingsView({
                   </div>
                 )}
               </div>
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* Section 0.5: CLI & AI Agent Skills */}
-      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
-              <Bot className="w-3.5 h-3.5 text-[#8aa8c9]" />
-            </div>
-            <div>
-              <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">
-                CLI и скилл для AI-агентов (Antigravity / Codex)
-              </h3>
-              <p className="text-[11.5px] text-[#7c8594]">
-                Подключает глобальную команду <code className="text-[#c7ceda]">codex-mgr</code> и универсальный <code className="text-[#c7ceda]">SKILL.md</code> — агент сможет управлять аккаунтами из любого проекта
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={installingSkill}
-            onClick={() => void handleInstallSkill()}
-            className="h-8 px-3.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.12] text-[12px] font-medium text-[#e6e8ec] disabled:opacity-40 transition-colors"
-          >
-            {installingSkill ? 'Установка...' : 'Установить / обновить CLI и скилл'}
-          </button>
-        </div>
-
-        <div className="px-5 py-3.5 flex items-center justify-between gap-3 flex-wrap text-[12px]">
-          <div className="flex items-center gap-2 flex-wrap">
-            <StatusBadge
-              label="CLI (~/.local/bin/codex-mgr)"
-              ok={Boolean(setupStatus?.cli_installed)}
-            />
-            <StatusBadge
-              label="Antigravity"
-              ok={Boolean(setupStatus?.skills?.antigravity?.installed)}
-            />
-            <StatusBadge
-              label="Codex CLI"
-              ok={Boolean(setupStatus?.skills?.codex?.installed)}
-            />
-            {setupStatus?.skills?.claude?.installed && (
-              <StatusBadge label="Claude Code" ok />
-            )}
-            {setupStatus?.skills?.cursor?.installed && (
-              <StatusBadge label="Cursor" ok />
-            )}
-          </div>
-
-          {setupStatus && !setupStatus.cli_in_path && setupStatus.cli_installed && (
-            <div className="text-[11px] text-[#f4d18c]">
-              Добавьте <code className="px-1 py-0.5 rounded bg-[#0b0c0f]">export PATH="$HOME/.local/bin:$PATH"</code> в <code className="px-1 py-0.5 rounded bg-[#0b0c0f]">~/.zshrc</code>
             </div>
           )}
         </div>
@@ -920,21 +809,6 @@ export function SettingsView({
         </button>
       </section>
     </div>
-  );
-}
-
-function StatusBadge({ label, ok }: { label: string; ok: boolean }) {
-  return (
-    <span
-      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium border ${
-        ok
-          ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25'
-          : 'bg-white/[0.04] text-[#8a93a2] border-white/[0.08]'
-      }`}
-    >
-      <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-[#22c58b]' : 'bg-[#6b7280]'}`} />
-      <span>{label}</span>
-    </span>
   );
 }
 

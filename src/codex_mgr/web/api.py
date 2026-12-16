@@ -9,6 +9,7 @@ import queue
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -30,8 +31,10 @@ from codex_mgr.installer import get_setup_status, install_cli_and_skills
 from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, update_skill_from_github
 from codex_mgr.checker import (
     THROTTLE_LATENCY_MS,
+    CheckResult,
     check_account_http,
     is_capacity_overload_error,
+    warmup_account_http,
 )
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
 from codex_mgr.db import VaultDB, _parse_iso, utc_now_iso
@@ -200,6 +203,9 @@ def _sanitize_account_rich(
         "subscription_expires_at": acc.get("subscription_expires_at"),
         "quota_5h_used_pct": acc.get("quota_5h_used_pct"),
         "quota_weekly_used_pct": acc.get("quota_weekly_used_pct"),
+        "quota_5h_reset_at": acc.get("quota_5h_reset_at"),
+        "quota_weekly_reset_at": acc.get("quota_weekly_reset_at"),
+        "quota_checked_at": acc.get("quota_checked_at"),
         "token_expires_at": acc.get("token_expires_at"),
         "first_login_at": acc.get("first_login_at"),
         "email_change_after": acc.get("email_change_after"),
@@ -443,6 +449,20 @@ class AccountActionRequest(BaseModel):
     model: str = "gpt-6.2-sol"
     url: str | None = None
     port: int = 1455
+    only_idle: bool = False
+
+
+class BulkQuotaCheckRequest(BaseModel):
+    include_cooldown: bool = False
+    concurrency: int = Field(default=5, ge=1, le=10)
+
+
+class BulkWarmupRequest(BaseModel):
+    only_idle: bool = True
+    include_cooldown: bool = False
+    concurrency: int = Field(default=5, ge=1, le=10)
+    model: str = "gpt-6.2-sol"
+    reasoning: Literal["none", "low", "medium", "high"] = "low"
 
 
 class SetProxyRequest(BaseModel):
@@ -513,6 +533,8 @@ class AppRuntime:
     update_cache: dict[str, Any] = field(default_factory=dict)
     update_cached_monotonic: float = 0.0
     launch_codex_fn: Callable[..., dict[str, Any]] | None = None
+    check_account_fn: Callable[..., CheckResult] | None = None
+    warmup_account_fn: Callable[..., CheckResult] | None = None
     scheduler_task: asyncio.Task[Any] | None = None
 
 
@@ -610,8 +632,34 @@ def _get_update_info(rt: AppRuntime, *, force: bool = False) -> dict[str, Any]:
     return dict(info)
 
 
+def _quota_updates_from_result(res: CheckResult) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    q5h_reset = getattr(res, "quota_5h_reset_at", None)
+    qweekly_reset = getattr(res, "quota_weekly_reset_at", None)
+    if res.plan_type is not None:
+        updates["plan_type"] = res.plan_type
+    if res.quota_5h_used_pct is not None:
+        updates["quota_5h_used_pct"] = res.quota_5h_used_pct
+        updates["quota_5h_reset_at"] = q5h_reset
+    elif q5h_reset is not None:
+        updates["quota_5h_reset_at"] = q5h_reset
+    if res.quota_weekly_used_pct is not None:
+        updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
+        updates["quota_weekly_reset_at"] = qweekly_reset
+    elif qweekly_reset is not None:
+        updates["quota_weekly_reset_at"] = qweekly_reset
+    if (
+        res.plan_type is not None
+        or res.quota_5h_used_pct is not None
+        or res.quota_weekly_used_pct is not None
+    ):
+        updates["quota_checked_at"] = utc_now_iso()
+    return updates
+
+
 def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
     checked = 0
+    checker_fn = rt.check_account_fn or check_account_http
     for acc in rt.db.list_accounts():
         if acc.get("status") != "codex_ready":
             continue
@@ -626,7 +674,7 @@ def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
         if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
             continue
         try:
-            res = check_account_http(
+            res = checker_fn(
                 dict(auth_doc["tokens"]),
                 proxy_row["raw_url"],
                 probe_jail=False,
@@ -634,13 +682,7 @@ def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
                 codex_cli_bin=rt.settings.codex_cli_bin,
                 proxy_timezone=proxy_row.get("timezone"),
             )
-            updates: dict[str, Any] = {}
-            if res.plan_type is not None:
-                updates["plan_type"] = res.plan_type
-            if res.quota_5h_used_pct is not None:
-                updates["quota_5h_used_pct"] = res.quota_5h_used_pct
-            if res.quota_weekly_used_pct is not None:
-                updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
+            updates = _quota_updates_from_result(res)
             if res.status == "session_expired":
                 updates["status"] = "session_expired"
             if updates:
@@ -803,7 +845,8 @@ def _execute_account_check_job(
         refreshed = True
 
     ctx.set_progress(30, f"Запрос к OpenAI ({'probe-jail' if probe_jail else 'wham/usage'})...")
-    res = check_account_http(
+    checker_fn = rt.check_account_fn or check_account_http
+    res = checker_fn(
         tokens,
         proxy_row["raw_url"],
         probe_jail=probe_jail,
@@ -816,16 +859,10 @@ def _execute_account_check_job(
         proxy_timezone=proxy_row.get("timezone"),
     )
 
-    updates: dict[str, Any] = {}
+    updates = _quota_updates_from_result(res)
     if res.tokens_refreshed_by_cli and res.refreshed_token_expires_at:
         updates["token_expires_at"] = res.refreshed_token_expires_at
         refreshed = True
-    if res.plan_type is not None:
-        updates["plan_type"] = res.plan_type
-    if res.quota_5h_used_pct is not None:
-        updates["quota_5h_used_pct"] = res.quota_5h_used_pct
-    if res.quota_weekly_used_pct is not None:
-        updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
 
     effective_status = res.status
     effective_retry_after = res.retry_after_sec
@@ -1000,6 +1037,326 @@ def _execute_account_check_job(
     )
     rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "probe-jail" if probe_jail else "check"})
     return payload
+
+
+def _execute_account_warmup_job(
+    rt: AppRuntime,
+    alias: str,
+    req: AccountActionRequest,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    acc = rt.db.get_account(alias)
+    if not acc:
+        return {"ok": False, "status": "error", "message": f"Аккаунт '{alias}' не найден"}
+    if not req.force:
+        in_cd, until = rt.db.is_in_cooldown(acc)
+        if in_cd or acc.get("status") in ("cooldown", "jailed_403"):
+            return {
+                "ok": False,
+                "status": "error",
+                "message": f"Аккаунт '{alias}' в cooldown/jail (до {until or 'снятия'})",
+            }
+    if not acc.get("proxy_id"):
+        return {"ok": False, "status": "error", "message": f"У '{alias}' нет прокси (fail-closed)"}
+    proxy_row = rt.db.get_proxy(acc["proxy_id"])
+    if not proxy_row or proxy_row.get("verdict") in ("dead", "burned"):
+        return {"ok": False, "status": "error", "message": f"Прокси для '{alias}' недоступна"}
+
+    acc_path = account_dir(rt.settings, alias)
+    auth_doc = load_codex_auth_file(acc_path)
+    if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+        return {"ok": False, "status": "error", "message": f"Нет codex_auth.json для '{alias}'"}
+
+    ctx.set_progress(30, f"Запуск 5h окна для {alias} через его прокси...")
+    warmup_fn = rt.warmup_account_fn or warmup_account_http
+    res = warmup_fn(
+        dict(auth_doc["tokens"]),
+        proxy_row["raw_url"],
+        only_idle=bool(req.only_idle),
+        model=req.model,
+        reasoning=req.reasoning if req.reasoning else "low",
+    )
+
+    updates = _quota_updates_from_result(res)
+    if res.status == "healthy":
+        updates["status"] = "codex_ready"
+        updates["cooldown_until"] = None
+    elif res.status == "session_expired":
+        updates["status"] = "session_expired"
+    elif res.status == "jailed_403":
+        updates["status"] = "jailed_403"
+        cd_seconds = res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 24 * 3600
+        updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
+
+    if updates:
+        rt.db.update_account(alias, **updates)
+
+    rt.db.log_event(acc["id"], "warmup", res.status, res.to_dict())
+    rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "warmup"})
+
+    label = (
+        "окно 5h уже активно"
+        if res.jail_probe_status == "already_active"
+        else ("окно 5h запущено" if res.status == "healthy" else res.status)
+    )
+    return strip_secrets(
+        {
+            **res.to_dict(),
+            "ok": res.status == "healthy",
+            "status": "ok" if res.status == "healthy" else "error",
+            "account": alias,
+            "message": f"{alias}: {label} (5h={res.quota_5h_used_pct}%, weekly={res.quota_weekly_used_pct}%)",
+        }
+    )
+
+
+def _select_accounts_for_bulk(
+    rt: AppRuntime,
+    *,
+    include_cooldown: bool,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], dict[str, int]]:
+    targets: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+    skipped = {"cooldown": 0, "deactivated": 0, "no_proxy": 0, "no_auth": 0}
+    for acc in rt.db.list_accounts():
+        if acc.get("status") == "deactivated":
+            skipped["deactivated"] += 1
+            continue
+        in_cd, _ = rt.db.is_in_cooldown(acc)
+        if not include_cooldown and (in_cd or acc.get("status") in ("cooldown", "jailed_403")):
+            skipped["cooldown"] += 1
+            continue
+        if not acc.get("proxy_id"):
+            skipped["no_proxy"] += 1
+            continue
+        proxy_row = rt.db.get_proxy(acc["proxy_id"])
+        if not proxy_row or proxy_row.get("verdict") in ("dead", "burned"):
+            skipped["no_proxy"] += 1
+            continue
+        acc_path = rt.settings.accounts_dir / acc["alias"]
+        auth_doc = load_codex_auth_file(acc_path)
+        if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+            skipped["no_auth"] += 1
+            continue
+        targets.append((acc, proxy_row, dict(auth_doc["tokens"])))
+    return targets, skipped
+
+
+def _execute_bulk_quota_check_job(
+    rt: AppRuntime,
+    req: BulkQuotaCheckRequest,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    targets, skipped = _select_accounts_for_bulk(rt, include_cooldown=req.include_cooldown)
+    if not targets:
+        return {
+            "ok": True,
+            "status": "ok",
+            "checked": 0,
+            "errors": 0,
+            "skipped": skipped,
+            "message": f"Нет доступных аккаунтов для проверки квот (в cooldown: {skipped['cooldown']})",
+        }
+
+    total = len(targets)
+    ctx.log(f"Обновление лимитов для {total} аккаунтов (каждый через свою прокси)...")
+    checker_fn = rt.check_account_fn or check_account_http
+
+    def _run_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> tuple[dict[str, Any], CheckResult | None, str | None]:
+        acc, proxy_row, tokens = item
+        acc_path = rt.settings.accounts_dir / acc["alias"]
+        try:
+            res = checker_fn(
+                tokens,
+                proxy_row["raw_url"],
+                probe_jail=False,
+                account_dir=acc_path,
+                codex_cli_bin=rt.settings.codex_cli_bin,
+                proxy_timezone=proxy_row.get("timezone"),
+            )
+            return acc, res, None
+        except Exception as exc:
+            return acc, None, f"{type(exc).__name__}: {exc}"
+
+    ok_count = 0
+    expired_count = 0
+    err_count = 0
+    done = 0
+    results_summary: list[dict[str, Any]] = []
+
+    workers = max(1, min(int(req.concurrency), total))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-quota") as pool:
+        futs = [pool.submit(_run_one, item) for item in targets]
+        for fut in as_completed(futs):
+            acc, res, exc_msg = fut.result()
+            alias = acc["alias"]
+            done += 1
+            if res is None:
+                err_count += 1
+                ctx.log(f"{alias}: ошибка — {exc_msg}")
+                results_summary.append({"alias": alias, "status": "error", "error": exc_msg})
+            else:
+                updates = _quota_updates_from_result(res)
+                if res.status == "session_expired":
+                    updates["status"] = "session_expired"
+                    expired_count += 1
+                elif res.status == "healthy":
+                    ok_count += 1
+                else:
+                    err_count += 1
+                if updates:
+                    rt.db.update_account(alias, **updates)
+                rt.db.log_event(acc["id"], "check", res.status, res.to_dict())
+                ctx.log(
+                    f"{alias}: {res.status}, 5h={res.quota_5h_used_pct}%, weekly={res.quota_weekly_used_pct}%"
+                )
+                results_summary.append(
+                    {
+                        "alias": alias,
+                        "status": res.status,
+                        "quota_5h_used_pct": res.quota_5h_used_pct,
+                        "quota_weekly_used_pct": res.quota_weekly_used_pct,
+                        "quota_5h_reset_at": res.quota_5h_reset_at,
+                        "quota_weekly_reset_at": res.quota_weekly_reset_at,
+                    }
+                )
+            pct = int((done / total) * 90) + 5
+            ctx.set_progress(pct, f"Обновлено {done}/{total} ({alias})...")
+
+    rt.jobs.broadcast("overview_changed", {"action": "check-all-quotas", "checked": ok_count})
+    skip_note = f", пропущено в cooldown: {skipped['cooldown']}" if skipped["cooldown"] else ""
+    err_note = f", ошибок: {err_count}" if err_count else ""
+    exp_note = f", истекли токены: {expired_count}" if expired_count else ""
+    return {
+        "ok": True,
+        "status": "ok",
+        "total": total,
+        "checked": ok_count,
+        "expired": expired_count,
+        "errors": err_count,
+        "skipped": skipped,
+        "results": results_summary,
+        "message": f"Лимиты обновлены: {ok_count}/{total}{exp_note}{err_note}{skip_note}",
+    }
+
+
+def _execute_bulk_warmup_job(
+    rt: AppRuntime,
+    req: BulkWarmupRequest,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    targets, skipped = _select_accounts_for_bulk(rt, include_cooldown=req.include_cooldown)
+    if not targets:
+        return {
+            "ok": True,
+            "status": "ok",
+            "warmed": 0,
+            "already_active": 0,
+            "errors": 0,
+            "skipped": skipped,
+            "message": f"Нет готовых аккаунтов для старта 5h окна (в cooldown: {skipped['cooldown']})",
+        }
+
+    total = len(targets)
+    ctx.log(
+        f"Старт 5h окна для {total} аккаунтов (only_idle={req.only_idle}, каждый через свою прокси)..."
+    )
+    warmup_fn = rt.warmup_account_fn or warmup_account_http
+
+    def _run_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> tuple[dict[str, Any], CheckResult | None, str | None]:
+        acc, proxy_row, tokens = item
+        try:
+            res = warmup_fn(
+                tokens,
+                proxy_row["raw_url"],
+                only_idle=req.only_idle,
+                model=req.model,
+                reasoning=req.reasoning,
+            )
+            return acc, res, None
+        except Exception as exc:
+            return acc, None, f"{type(exc).__name__}: {exc}"
+
+    warmed_count = 0
+    already_active_count = 0
+    jailed_count = 0
+    expired_count = 0
+    err_count = 0
+    done = 0
+    results_summary: list[dict[str, Any]] = []
+
+    workers = max(1, min(int(req.concurrency), total))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-warmup") as pool:
+        futs = [pool.submit(_run_one, item) for item in targets]
+        for fut in as_completed(futs):
+            acc, res, exc_msg = fut.result()
+            alias = acc["alias"]
+            done += 1
+            if res is None:
+                err_count += 1
+                ctx.log(f"{alias}: ошибка прогрева — {exc_msg}")
+                results_summary.append({"alias": alias, "status": "error", "error": exc_msg})
+            else:
+                updates = _quota_updates_from_result(res)
+                if res.status == "healthy":
+                    if res.jail_probe_status == "already_active":
+                        already_active_count += 1
+                        ctx.log(f"{alias}: окно 5h уже активно ({res.quota_5h_used_pct}%) — пропущен")
+                    else:
+                        warmed_count += 1
+                        ctx.log(f"{alias}: окно 5h запущено ({res.quota_5h_used_pct}%, {res.probe_latency_ms}ms)")
+                elif res.status == "jailed_403":
+                    jailed_count += 1
+                    updates["status"] = "jailed_403"
+                    cd_sec = res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 24 * 3600
+                    updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_sec)).isoformat()
+                    ctx.log(f"{alias}: jailed_403 ({res.raw_error}) — переведён в cooldown")
+                elif res.status == "session_expired":
+                    expired_count += 1
+                    updates["status"] = "session_expired"
+                    ctx.log(f"{alias}: токен истёк (session_expired)")
+                else:
+                    err_count += 1
+                    ctx.log(f"{alias}: {res.status} ({res.raw_error})")
+                if updates:
+                    rt.db.update_account(alias, **updates)
+                rt.db.log_event(acc["id"], "warmup", res.status, res.to_dict())
+                results_summary.append(
+                    {
+                        "alias": alias,
+                        "status": res.status,
+                        "jail_probe_status": res.jail_probe_status,
+                        "quota_5h_used_pct": res.quota_5h_used_pct,
+                        "quota_5h_reset_at": res.quota_5h_reset_at,
+                    }
+                )
+            pct = int((done / total) * 90) + 5
+            ctx.set_progress(pct, f"Обработано {done}/{total} ({alias})...")
+
+    rt.jobs.broadcast("overview_changed", {"action": "warmup-all", "warmed": warmed_count})
+    parts = [f"Запущено 5h: {warmed_count}"]
+    if already_active_count:
+        parts.append(f"уже активны: {already_active_count}")
+    if jailed_count:
+        parts.append(f"jail: {jailed_count}")
+    if expired_count:
+        parts.append(f"истекли: {expired_count}")
+    if err_count:
+        parts.append(f"ошибок: {err_count}")
+    if skipped["cooldown"]:
+        parts.append(f"пропущено cooldown: {skipped['cooldown']}")
+    return {
+        "ok": True,
+        "status": "ok",
+        "total": total,
+        "warmed": warmed_count,
+        "already_active": already_active_count,
+        "jailed": jailed_count,
+        "expired": expired_count,
+        "errors": err_count,
+        "skipped": skipped,
+        "results": results_summary,
+        "message": ", ".join(parts),
+    }
 
 
 def _maybe_reopen_visible(settings: Settings, session: Any, res: FlowResult) -> FlowResult:
@@ -1202,6 +1559,8 @@ def create_app(
     aliasmode_health_fn: Callable[[], bool] | None = None,
     update_check_fn: Callable[[], dict[str, Any]] | None = None,
     launch_codex_fn: Callable[..., dict[str, Any]] | None = None,
+    check_account_fn: Callable[..., CheckResult] | None = None,
+    warmup_account_fn: Callable[..., CheckResult] | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
     cfg_settings = settings or load_settings()
@@ -1229,6 +1588,8 @@ def create_app(
         aliasmode_health_fn=aliasmode_health_fn,
         update_check_fn=update_check_fn,
         launch_codex_fn=launch_codex_fn,
+        check_account_fn=check_account_fn,
+        warmup_account_fn=warmup_account_fn,
     )
 
     @asynccontextmanager
@@ -1460,6 +1821,36 @@ def create_app(
             "errors": errors,
         }
 
+    @app.post("/api/accounts/check-all-quotas")
+    def api_check_all_quotas(req: BulkQuotaCheckRequest | None = None) -> dict[str, Any]:
+        body = req or BulkQuotaCheckRequest()
+        try:
+            job = rt.jobs.submit(
+                "check-all-quotas",
+                "all",
+                lambda ctx: _execute_bulk_quota_check_job(rt, body, ctx),
+                initial_message="Обновление лимитов для всех аккаунтов...",
+                exclusive_target=True,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "job": job}
+
+    @app.post("/api/accounts/warmup-all")
+    def api_warmup_all(req: BulkWarmupRequest | None = None) -> dict[str, Any]:
+        body = req or BulkWarmupRequest()
+        try:
+            job = rt.jobs.submit(
+                "warmup-all",
+                "all",
+                lambda ctx: _execute_bulk_warmup_job(rt, body, ctx),
+                initial_message="Запуск 5h окна для всех готовых аккаунтов...",
+                exclusive_target=True,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "job": job}
+
     @app.post("/api/accounts/{alias}/switch")
     def api_switch_account(alias: str, req: SwitchAccountRequest) -> dict[str, Any]:
         if rt.db.get_account(alias) is None:
@@ -1585,6 +1976,19 @@ def create_app(
                     lambda ctx: _execute_account_check_job(rt, alias, body, probe_jail=probe, ctx=ctx),
                     initial_message=f"Проверка {'capacity jail' if probe else 'квот'} для {alias}...",
                     exclusive_target=bool(body.refresh),
+                )
+            except JobConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            return {"ok": True, "job": job}
+
+        if act == "warmup":
+            try:
+                job = rt.jobs.submit(
+                    "warmup",
+                    alias,
+                    lambda ctx: _execute_account_warmup_job(rt, alias, body, ctx),
+                    initial_message=f"Запуск 5h окна для {alias}...",
+                    exclusive_target=False,
                 )
             except JobConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
