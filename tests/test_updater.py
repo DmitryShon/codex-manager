@@ -10,6 +10,7 @@ import respx
 from codex_mgr.config import load_settings
 from codex_mgr.updater import (
     UpdateError,
+    _build_relaunch_shell_cmd,
     _install_app_bundle_atomic,
     check_for_updates,
     is_newer_version,
@@ -115,3 +116,12 @@ def test_atomic_app_bundle_swap_replaces_existing_and_validates(tmp_path: Path):
     with pytest.raises(UpdateError):
         _install_app_bundle_atomic(broken_app, target_app)
     assert (target_app / "Contents" / "MacOS" / "CodexManager").read_text(encoding="utf-8") == "new-bin-v2.3.0"
+
+
+def test_relaunch_shell_cmd_stops_gui_and_backend_before_open():
+    cmd = _build_relaunch_shell_cmd(Path("/Applications/CodexManager.app"), server_pid=4242, delay_sec=1.2)
+    assert "kill -TERM 4242" in cmd
+    assert "kill -KILL 4242" in cmd
+    assert "pkill -TERM -x CodexManager" in cmd
+    assert "pkill -KILL -x CodexManager" in cmd
+    assert "open -n -a /Applications/CodexManager.app" in cmd

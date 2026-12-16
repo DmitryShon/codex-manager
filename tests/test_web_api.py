@@ -845,6 +845,16 @@ def test_web_api_bulk_check_quotas_and_warmup_use_account_proxies_and_skip_jaile
         raise AssertionError(f"Job {job_id} did not finish in time")
 
     with TestClient(app) as client:
+        # Seed a real prior jail-probe event so we can verify read-only quota check does NOT overwrite it with "skipped"
+        acc01_row = app.state.runtime.db.get_account("acc01")
+        assert acc01_row is not None
+        app.state.runtime.db.log_event(
+            acc01_row["id"],
+            "check",
+            "healthy",
+            {"probe_latency_ms": 1400, "probe_latencies_ms": [1400], "jail_probe_status": "ok"},
+        )
+
         # 1. Bulk check quotas (acc01 is codex_ready, acc02 is jailed_403 -> acc02 must be skipped)
         r_check = client.post("/api/accounts/check-all-quotas", json={"include_cooldown": False})
         assert r_check.status_code == 200, r_check.text
@@ -862,6 +872,9 @@ def test_web_api_bulk_check_quotas_and_warmup_use_account_proxies_and_skip_jaile
         assert acc01["quota_5h_reset_at"] == "2026-12-16T18:00:00+00:00"
         assert acc01["quota_weekly_reset_at"] == "2026-12-22T10:00:00+00:00"
         assert acc01["quota_checked_at"] is not None
+        # Real prior probe metrics must survive read-only quota check (no "— · skipped")
+        assert acc01["last_probe_latency_ms"] == 1400
+        assert acc01["last_jail_status"] == "ok"
 
         # 2. Bulk warmup (starts 5h window via acc01's proxy, skips jailed acc02)
         r_warm = client.post("/api/accounts/warmup-all", json={"only_idle": True})

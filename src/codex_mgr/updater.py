@@ -307,17 +307,39 @@ def _install_app_bundle_atomic(src_app: Path, target_app: Path) -> None:
         )
 
 
+def _build_relaunch_shell_cmd(
+    target_app: Path,
+    *,
+    server_pid: int,
+    delay_sec: float = 1.2,
+) -> str:
+    quoted_app = shlex.quote(str(target_app))
+    # 1. Give HTTP/SSE response time to reach the UI before tearing down.
+    # 2. Gracefully quit CodexManager.app, wait until its PIDs exit, then SIGKILL stragglers.
+    # 3. Stop the old backend server_pid (and wait for exit) so the relaunched app never
+    #    attaches to a stale backend instance still listening on 127.0.0.1:8787.
+    # 4. Launch the newly installed app bundle fresh (`open -n -a`).
+    return (
+        f"sleep {delay_sec:.1f}; "
+        f"osascript -e 'tell application \"CodexManager\" to quit' >/dev/null 2>&1 || true; "
+        f"pkill -TERM -x CodexManager >/dev/null 2>&1 || true; "
+        f"kill -TERM {int(server_pid)} >/dev/null 2>&1 || true; "
+        f"i=0; while [ $i -lt 30 ]; do "
+        f"  pgrep -x CodexManager >/dev/null 2>&1 || kill -0 {int(server_pid)} >/dev/null 2>&1 || break; "
+        f"  sleep 0.2; i=$((i+1)); "
+        f"done; "
+        f"pkill -KILL -x CodexManager >/dev/null 2>&1 || true; "
+        f"kill -KILL {int(server_pid)} >/dev/null 2>&1 || true; "
+        f"sleep 0.4; "
+        f"open -n -a {quoted_app}"
+    )
+
+
 def schedule_app_relaunch(target_app: Path = Path("/Applications/CodexManager.app"), delay_sec: float = 1.2) -> None:
-    """Spawn a detached helper that closes the running CodexManager GUI and launches the updated .app."""
+    """Spawn a detached helper that cleanly closes the running GUI + backend and launches the updated .app."""
     if sys.platform != "darwin":
         return
-    quoted_app = shlex.quote(str(target_app))
-    cmd = (
-        f"sleep {delay_sec:.1f}; "
-        f"pkill -x CodexManager >/dev/null 2>&1 || true; "
-        f"sleep 0.8; "
-        f"open -a {quoted_app}"
-    )
+    cmd = _build_relaunch_shell_cmd(target_app, server_pid=os.getpid(), delay_sec=delay_sec)
     subprocess.Popen(
         ["/bin/sh", "-c", cmd],
         stdin=subprocess.DEVNULL,

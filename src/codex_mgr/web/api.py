@@ -147,11 +147,16 @@ def _remaining_seconds(iso_ts: str | None) -> int | None:
     return diff if diff > 0 else 0
 
 
+_NON_PROBE_JAIL_STATUSES: frozenset[str] = frozenset(
+    {"skipped", "skipped_quota_exhausted", "already_active"}
+)
+
+
 def _latest_check_metrics_by_account(db: VaultDB) -> dict[int, dict[str, Any]]:
     metrics: dict[int, dict[str, Any]] = {}
-    events = db.list_events(limit=300)
+    events = db.list_events(limit=500)
     for ev in events:
-        if ev.get("event_type") != "check":
+        if ev.get("event_type") not in ("check", "warmup"):
             continue
         acc_id = ev.get("account_id")
         if acc_id is None or acc_id in metrics:
@@ -163,14 +168,21 @@ def _latest_check_metrics_by_account(db: VaultDB) -> dict[int, dict[str, Any]]:
             details = json.loads(raw)
         except Exception:
             continue
-        if isinstance(details, dict):
-            metrics[int(acc_id)] = {
-                "last_probe_latency_ms": details.get("probe_latency_ms"),
-                "last_probe_latencies_ms": details.get("probe_latencies_ms") or [],
-                "last_jail_status": details.get("jail_probe_status"),
-                "last_diagnosis": details.get("diagnosis"),
-                "last_checked_at": ev.get("created_at"),
-            }
+        if not isinstance(details, dict):
+            continue
+        jail_st = details.get("jail_probe_status")
+        latency = details.get("probe_latency_ms")
+        # Read-only quota checks (wham/usage) record jail_probe_status="skipped" with no latency;
+        # skip them so they never overwrite the latest real model/jail probe result.
+        if latency is None and (jail_st is None or jail_st in _NON_PROBE_JAIL_STATUSES):
+            continue
+        metrics[int(acc_id)] = {
+            "last_probe_latency_ms": latency,
+            "last_probe_latencies_ms": details.get("probe_latencies_ms") or [],
+            "last_jail_status": jail_st,
+            "last_diagnosis": details.get("diagnosis"),
+            "last_checked_at": ev.get("created_at"),
+        }
     return metrics
 
 

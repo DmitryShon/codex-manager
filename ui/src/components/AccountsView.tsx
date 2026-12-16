@@ -666,7 +666,11 @@ export function AccountsView({
                     </div>
 
                     <div className="flex items-center justify-between gap-1.5 flex-nowrap overflow-hidden text-[10.5px]">
-                      {acc.last_probe_latency_ms != null || acc.last_jail_status ? (
+                      {acc.last_probe_latency_ms != null ||
+                      (acc.last_jail_status &&
+                        acc.last_jail_status !== 'skipped' &&
+                        acc.last_jail_status !== 'skipped_quota_exhausted' &&
+                        acc.last_jail_status !== 'already_active') ? (
                         <span
                           className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono-num min-w-0 max-w-full ${latencyTone(
                             acc.last_probe_latency_ms,
@@ -683,9 +687,12 @@ export function AccountsView({
                         >
                           <Activity className="w-2.5 h-2.5 shrink-0" />
                           <span className="shrink-0">{formatLatencyMs(acc.last_probe_latency_ms)}</span>
-                          {acc.last_jail_status && acc.last_jail_status !== 'ok' && (
-                            <span className="opacity-90 truncate">· {acc.last_jail_status}</span>
-                          )}
+                          {acc.last_jail_status &&
+                            acc.last_jail_status !== 'ok' &&
+                            acc.last_jail_status !== 'warmed' &&
+                            acc.last_jail_status !== 'skipped' && (
+                              <span className="opacity-90 truncate">· {acc.last_jail_status}</span>
+                            )}
                         </span>
                       ) : (
                         <span className="text-[#7c8594]">Проба не запускалась</span>
