@@ -8,6 +8,7 @@
 - План реализации: [docs/superpowers/plans/2026-12-15-codex-account-manager-plan.md](docs/superpowers/plans/2026-12-15-codex-account-manager-plan.md)
 - Протокол использования CLI/MCP агентами: [skill/SKILL.md](skill/SKILL.md).
 - Портативный экспорт/импорт и сборка DMG: [docs/superpowers/specs/2026-12-16-portable-export-dmg-and-public-release-design.md](docs/superpowers/specs/2026-12-16-portable-export-dmg-and-public-release-design.md).
+- **Релизный процесс, GitHub, сборка DMG и автообновление:** [docs/RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md) *(обязательно сверяться перед релизом/пушем: бамп `__version__` + `pyproject.toml` → `uv lock` → `npm run build` → `./macos/build_app.sh` → `uv run pytest -v` → `./scripts/check_leaks.sh` → `git push origin main` → `gh release create vX.Y.Z dist/CodexManager.dmg`)*.
 
 ## Неприкосновенные инварианты (антифрод)
 1. **Изоляция `1:1:1`:** 1 аккаунт ↔ 1 статичный HTTP-прокси ↔ 1 Chromium-профиль AliasMode ↔ 1 постоянный `data/accounts/<alias>/codex_home/` (сохраняет `installation_id`).
@@ -26,4 +27,15 @@
 - Пароли, `totp_secret`, API-ключи, токены, файлы бэкапов (`*backup*.json`, `*export*.json`) и `data/` **никогда** не логировать, не печатать в stdout и не коммитить (хранить в `.env` / `data/` с `chmod 600`; перед коммитом прогонять `./scripts/check_leaks.sh`).
 - Не трогать файлы вне директории текущего проекта (включая `~/.codex/` — кроме явного `acc switch` / `skill install`) без явного запроса пользователя.
 - Штатные действия выполнять через `codex-mgr ... --json` (не пошаговыми `browser_snapshot` через MCP); к MCP подключаться только при `status="needs_agent"`.
-- Юнит-тесты (`uv run pytest -v`) обязаны работать на моках — 0 реальных трат Hero-SMS и 0 запросов к живым аккаунтам.
+- Юнит-тесты (`uv run pytest -v`) обязаны работать на моках — 0 реальных трат Hero-SMS и 0 запросов к живым аккаунтам (`tests/conftest.py` изолирует `HOME_POINTER_FILE`, не удалять!).
+
+## Релиз на GitHub и выкатка `CodexManager.dmg`
+- **Репозиторий:** `DmitryShon/codex-manager` (`git@github.com:DmitryShon/codex-manager.git`, SSH через `~/.ssh/config`, релизы через `gh`).
+- **Порядок релиза `vX.Y.Z`** (подробнее в [docs/RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md)):
+  1. Поднять версию в `src/codex_mgr/__init__.py` и `pyproject.toml`, затем **обязательно** `uv lock` (иначе упадёт `uv sync --frozen` в standalone `.dmg`).
+  2. Если менялся фронтенд: `cd ui && npm run build && cd ..`.
+  3. Собрать автономный `.app` и `.dmg`: `./macos/build_app.sh` (не писать личные пути в `Info.plist`, не удалять `NSOpenPanel`/`WKDownloadDelegate` в `macos/CodexManager.swift`).
+  4. Прогнать `uv run pytest -v`, обновить скилл (`uv run codex-mgr skill install --json`) и проверить утечки (`./scripts/check_leaks.sh`).
+  5. `git add -A && git commit -m "..." && git push origin main`.
+  6. Выложить DMG в GitHub Release: `gh release create vX.Y.Z dist/CodexManager.dmg --title "CodexManager vX.Y.Z (macOS)" --notes "..."` (или `--clobber` через `gh release upload` для перезаливки).
+  7. На втором Mac обновление подхватится в 1 клик через **Настройки → Обновления (GitHub)** (`codex-mgr update app|skill`).
