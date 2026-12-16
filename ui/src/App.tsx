@@ -452,6 +452,21 @@ export function App() {
     }
   };
 
+  const handleProbeJailAllAccounts = async () => {
+    try {
+      const res = await api.probeJailAllAccounts({ include_cooldown: false });
+      const job = res.job;
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 50));
+      notify('info', 'Проверка всех аккаунтов на Jail запущена', job.message);
+    } catch (err) {
+      notify(
+        'error',
+        'Не удалось запустить проверку на Jail',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
   const handleToggleAutoCheck = async () => {
     const currentEnabled = Boolean(overview?.settings?.auto_check_enabled);
     const currentInterval = overview?.settings?.auto_check_interval_min ?? 3;
@@ -550,6 +565,14 @@ export function App() {
     () =>
       jobs.some(
         (j) => j.kind === 'warmup-all' && (j.status === 'queued' || j.status === 'running')
+      ),
+    [jobs]
+  );
+
+  const bulkJailRunning = useMemo(
+    () =>
+      jobs.some(
+        (j) => j.kind === 'probe-jail-all' && (j.status === 'queued' || j.status === 'running')
       ),
     [jobs]
   );
@@ -683,8 +706,10 @@ export function App() {
                   onRefreshBalance={() => void handleRefreshBalance()}
                   bulkQuotaRunning={bulkQuotaRunning}
                   bulkWarmupRunning={bulkWarmupRunning}
+                  bulkJailRunning={bulkJailRunning}
                   onCheckAllQuotas={() => void handleCheckAllQuotas()}
                   onWarmupAllAccounts={() => void handleWarmupAllAccounts()}
+                  onProbeJailAllAccounts={() => void handleProbeJailAllAccounts()}
                   onToggleAutoCheck={() => void handleToggleAutoCheck()}
                   onSwitch={(acc) => void handleSwitch(acc, false)}
                   onLaunchCodex={(acc) => void handleLaunchCodex(acc, false)}

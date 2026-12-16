@@ -15,6 +15,8 @@ def test_settings_store_defaults_update_and_permissions(tmp_path):
         isolate_installation_id=True,
         auto_check_enabled=True,
         auto_check_interval_min=3,
+        auto_jail_check_enabled=True,
+        auto_jail_check_interval_hours=6,
         active_alias=None,
     )
 
@@ -48,5 +50,7 @@ def test_settings_store_validation(tmp_path):
         store.update(auto_check_interval_min=0)
     with pytest.raises(ValueError):
         store.update(auto_check_interval_min=2000)
+    with pytest.raises(ValueError):
+        store.update(auto_jail_check_interval_hours=0)
     with pytest.raises(ValueError):
         store.update(unknown_key=123)

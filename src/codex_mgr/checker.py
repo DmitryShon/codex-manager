@@ -38,7 +38,9 @@ def is_capacity_overload_error(raw_error: str | None) -> bool:
         for marker in (
             "server_is_overloaded",
             "currently overloaded",
+            "model_overloaded",
             "at capacity",
+            "capacity_exceeded",
             "service_unavailable_error",
         )
     )
@@ -877,8 +879,18 @@ def check_account_http(
             time.sleep(effective_delay)
         probe_body: dict[str, Any] = {
             "model": model,
-            "instructions": "Reply concisely with one short word.",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": f"ping {attempt}"}]}],
+            "instructions": "You are a concise coding assistant. Reply with code only.",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"Write a 1-line python lambda that returns x + {attempt}.",
+                        }
+                    ],
+                }
+            ],
             "store": False,
             "stream": True,
         }

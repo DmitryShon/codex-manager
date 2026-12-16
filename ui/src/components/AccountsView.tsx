@@ -50,8 +50,10 @@ interface Props {
   onRefreshBalance: () => void;
   bulkQuotaRunning: boolean;
   bulkWarmupRunning: boolean;
+  bulkJailRunning: boolean;
   onCheckAllQuotas: () => void;
   onWarmupAllAccounts: () => void;
+  onProbeJailAllAccounts: () => void;
   onToggleAutoCheck: () => void;
   onSwitch: (acc: AccountItem) => void;
   onLaunchCodex: (acc: AccountItem) => void;
@@ -65,47 +67,55 @@ interface Props {
 
 const STATUS_META: Record<
   string,
-  { label: string; badge: string; dot: string }
+  { label: string; badge: string; dot: string; hint: string }
 > = {
   codex_ready: {
-    label: 'codex_ready',
+    label: 'Готов',
     badge: 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25',
     dot: 'bg-[#22c58b]',
+    hint: 'Аккаунт авторизован в Codex и готов к работе',
   },
   logged_in: {
-    label: 'logged_in',
+    label: 'Без OAuth',
     badge: 'bg-[#6e8eb2]/15 text-[#9bc0e6] border-[#6e8eb2]/30',
     dot: 'bg-[#7fa3cb]',
+    hint: 'Вход в браузере выполнен — остался шаг Codex OAuth',
   },
   email_change_ready: {
-    label: 'email_ready',
+    label: 'Email готов',
     badge: 'bg-[#22c58b]/12 text-[#5eead4] border-[#22c58b]/25',
     dot: 'bg-[#2dd4bf]',
+    hint: 'Доступна смена email',
   },
   cooldown: {
-    label: 'cooldown',
+    label: 'Пауза',
     badge: 'bg-[#e5a03b]/14 text-[#f0b454] border-[#e5a03b]/30',
     dot: 'bg-[#e5a03b]',
+    hint: 'Ручная отлёга / пауза: аккаунт временно исключён из автопроверок и ротации до конца таймера',
   },
   jailed_403: {
-    label: 'jailed_403',
+    label: 'Jail',
     badge: 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30',
     dot: 'bg-[#e55b5b]',
+    hint: 'Поймал capacity jail от OpenAI (model at capacity / 403). Автоотлёга 24ч — не дёргать до конца таймера',
   },
   session_expired: {
-    label: 'expired',
+    label: 'Токен истёк',
     badge: 'bg-[#e5a03b]/12 text-[#e8b468] border-[#e5a03b]/25',
     dot: 'bg-[#e5a03b]',
+    hint: 'OAuth-сессия истекла — обновите через меню ⋯ → Codex OAuth',
   },
   new: {
-    label: 'new',
+    label: 'Новый',
     badge: 'bg-white/[0.06] text-[#aeb6c4] border-white/[0.1]',
     dot: 'bg-[#8a93a2]',
+    hint: 'Только добавлен — нужен Login и Codex OAuth',
   },
   deactivated: {
-    label: 'deactivated',
+    label: 'Удалён',
     badge: 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30',
     dot: 'bg-[#e55b5b]',
+    hint: 'Аккаунт деактивирован OpenAI',
   },
 };
 
@@ -194,8 +204,10 @@ export function AccountsView({
   onRefreshBalance,
   bulkQuotaRunning,
   bulkWarmupRunning,
+  bulkJailRunning,
   onCheckAllQuotas,
   onWarmupAllAccounts,
+  onProbeJailAllAccounts,
   onToggleAutoCheck,
   onSwitch,
   onLaunchCodex,
@@ -539,6 +551,17 @@ export function AccountsView({
             <span>{bulkWarmupRunning ? 'Запуск 5h...' : 'Старт 5h'}</span>
           </button>
 
+          <button
+            type="button"
+            disabled={bulkJailRunning || readyCount === 0}
+            onClick={onProbeJailAllAccounts}
+            title="Проверить все готовые аккаунты на capacity jail (3 пробы + резервная прокси; аккаунты в отлёге и с 100% 5h лимитом пропускаются)"
+            className="h-7 px-2.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[11.5px] font-medium text-[#dce0e8] flex items-center gap-1.5 transition-colors disabled:opacity-50"
+          >
+            <ShieldCheck className={`w-3 h-3 text-[#8aa8c9] ${bulkJailRunning ? 'animate-pulse' : ''}`} />
+            <span>{bulkJailRunning ? 'Проверяю Jail...' : 'Проверить Jail'}</span>
+          </button>
+
           <span className="text-[11.5px] text-[#626b7a] font-mono-num pl-1">
             Показано: {filteredAccounts.length}
           </span>
@@ -574,6 +597,7 @@ export function AccountsView({
               label: acc.status,
               badge: 'bg-white/[0.06] text-[#aeb6c4] border-white/[0.1]',
               dot: 'bg-[#8a93a2]',
+              hint: acc.status,
             };
             const cdRemaining = acc.cooldown_until
               ? secondsUntilIso(acc.cooldown_until, nowMs)
@@ -610,7 +634,8 @@ export function AccountsView({
                         </span>
                       )}
                       <span
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border shrink-0 ${st.badge}`}
+                        title={st.hint}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border shrink-0 cursor-help ${st.badge}`}
                       >
                         <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
                         {st.label}
@@ -646,12 +671,22 @@ export function AccountsView({
                         </span>
                       )}
 
-                      {cdRemaining > 0 && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5a03b]/12 text-[#f0b454] border border-[#e5a03b]/25 font-mono-num text-[10.5px] shrink-0 whitespace-nowrap">
+                      {cdRemaining > 0 ? (
+                        <span
+                          title={`Отлёга до ${formatDateTimeShort(acc.cooldown_until)} — не дёргать до окончания таймера`}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5a03b]/12 text-[#f0b454] border border-[#e5a03b]/25 font-mono-num text-[10.5px] shrink-0 whitespace-nowrap cursor-help"
+                        >
                           <Clock className="w-2.5 h-2.5" />
                           {formatRemainingSeconds(cdRemaining)}
                         </span>
-                      )}
+                      ) : (acc.status === 'cooldown' || acc.status === 'jailed_403') ? (
+                        <span
+                          title="Таймер отлёги истёк — можно проверить на Jail и вернуть аккаунт в работу"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#5eead4] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap cursor-help"
+                        >
+                          Отлёга вышла
+                        </span>
+                      ) : null}
 
                       {acc.email_change_ready && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#34d399] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap">
@@ -878,8 +913,22 @@ export function AccountsView({
 
                     <button
                       type="button"
-                      onClick={() => onRunAction(acc.alias, 'probe-jail')}
-                      title="Проверить на capacity jail (probe-jail)"
+                      onClick={() => {
+                        if (cdRemaining > 0) {
+                          const ok = window.confirm(
+                            `Аккаунт ${acc.alias} сейчас в отлёге ещё ${formatRemainingSeconds(cdRemaining)}. Проверить на Jail принудительно?`
+                          );
+                          if (!ok) return;
+                          onRunAction(acc.alias, 'probe-jail', { force: true });
+                        } else {
+                          onRunAction(acc.alias, 'probe-jail');
+                        }
+                      }}
+                      title={
+                        cdRemaining > 0
+                          ? `Аккаунт в отлёге ещё ${formatRemainingSeconds(cdRemaining)} (клик — принудительная проверка)`
+                          : 'Проверить на capacity jail (3 пробы + резервная прокси)'
+                      }
                       className="h-7 px-2 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.08] text-[11.5px] text-[#c7cdd8] flex items-center gap-1 transition-colors shrink-0"
                     >
                       <ShieldCheck className="w-3 h-3 text-[#8aa8c9]" />

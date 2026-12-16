@@ -8,6 +8,7 @@ from typing import Any
 
 DEFAULT_ROUTER_PORT = 18088
 DEFAULT_AUTO_CHECK_INTERVAL_MIN = 3
+DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS = 6
 
 
 @dataclass
@@ -17,6 +18,8 @@ class AppSettings:
     isolate_installation_id: bool = True
     auto_check_enabled: bool = True
     auto_check_interval_min: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN
+    auto_jail_check_enabled: bool = True
+    auto_jail_check_interval_hours: int = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
     active_alias: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -30,6 +33,8 @@ ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(
         "isolate_installation_id",
         "auto_check_enabled",
         "auto_check_interval_min",
+        "auto_jail_check_enabled",
+        "auto_jail_check_interval_hours",
         "active_alias",
     }
 )
@@ -69,6 +74,18 @@ def _validate_interval(value: Any, default: int = DEFAULT_AUTO_CHECK_INTERVAL_MI
     return mins
 
 
+def _validate_jail_interval_hours(
+    value: Any, default: int = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
+) -> int:
+    try:
+        hours = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid auto_jail_check_interval_hours: {value!r}") from None
+    if not (1 <= hours <= 168):
+        raise ValueError(f"auto_jail_check_interval_hours must be between 1 and 168, got {hours}")
+    return hours
+
+
 class SettingsStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -93,6 +110,13 @@ class SettingsStore:
         except ValueError:
             interval = DEFAULT_AUTO_CHECK_INTERVAL_MIN
 
+        try:
+            jail_interval_hours = _validate_jail_interval_hours(
+                raw.get("auto_jail_check_interval_hours", DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS)
+            )
+        except ValueError:
+            jail_interval_hours = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
+
         active_alias = raw.get("active_alias")
         if active_alias is not None:
             active_alias = str(active_alias).strip() or None
@@ -103,6 +127,8 @@ class SettingsStore:
             isolate_installation_id=_coerce_bool(raw.get("isolate_installation_id"), True),
             auto_check_enabled=_coerce_bool(raw.get("auto_check_enabled"), True),
             auto_check_interval_min=interval,
+            auto_jail_check_enabled=_coerce_bool(raw.get("auto_jail_check_enabled"), True),
+            auto_jail_check_interval_hours=jail_interval_hours,
             active_alias=active_alias,
         )
 
@@ -127,7 +153,14 @@ class SettingsStore:
                 data[key] = _validate_port(value)
             elif key == "auto_check_interval_min":
                 data[key] = _validate_interval(value)
-            elif key in ("headless_default", "isolate_installation_id", "auto_check_enabled"):
+            elif key == "auto_jail_check_interval_hours":
+                data[key] = _validate_jail_interval_hours(value)
+            elif key in (
+                "headless_default",
+                "isolate_installation_id",
+                "auto_check_enabled",
+                "auto_jail_check_enabled",
+            ):
                 data[key] = _coerce_bool(value, bool(data[key]))
             elif key == "active_alias":
                 data[key] = (str(value).strip() or None) if value is not None else None

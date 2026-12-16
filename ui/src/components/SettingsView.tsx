@@ -750,6 +750,67 @@ export function SettingsView({
               </button>
             </div>
           </div>
+
+          <div className="px-5 py-3.5 space-y-3">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-0.5">
+                <div className="text-[12.5px] font-medium text-[#e6e8ec]">
+                  Периодическая проверка на Capacity Jail
+                </div>
+                <p className="text-[11.5px] text-[#7c8594] leading-relaxed">
+                  Раз в несколько часов проверяет готовые аккаунты (пропуская отлёгу/jail и 100% лимиты) и автоматически переводит зашейленные аккаунты в отлёгу 24ч.
+                </p>
+              </div>
+              <SwitchControl
+                checked={Boolean(settings?.auto_jail_check_enabled ?? true)}
+                disabled={savingKey === 'auto_jail_check_enabled'}
+                onChange={(val) =>
+                  void patchSetting(
+                    'auto_jail_check_enabled',
+                    { auto_jail_check_enabled: val },
+                    val ? 'Периодическая проверка Jail включена' : 'Периодическая проверка Jail выключена'
+                  )
+                }
+              />
+            </div>
+
+            <div
+              className={`flex items-center gap-2 flex-wrap transition-opacity ${
+                settings?.auto_jail_check_enabled ? '' : 'opacity-45 pointer-events-none'
+              }`}
+            >
+              <span className="text-[12px] text-[#98a0ae]">Интервал:</span>
+              <div className="inline-flex items-center gap-1">
+                {[4, 6, 12, 24].map((hrs) => {
+                  const active = (settings?.auto_jail_check_interval_hours ?? 6) === hrs;
+                  return (
+                    <button
+                      key={hrs}
+                      type="button"
+                      disabled={
+                        !settings?.auto_jail_check_enabled ||
+                        savingKey === 'auto_jail_check_interval_hours'
+                      }
+                      onClick={() =>
+                        void patchSetting(
+                          'auto_jail_check_interval_hours',
+                          { auto_jail_check_interval_hours: hrs },
+                          `Автопроверка Jail: раз в ${hrs} ч`
+                        )
+                      }
+                      className={`h-8 px-2.5 rounded-lg border font-mono-num text-[11.5px] transition-colors ${
+                        active
+                          ? 'bg-[#22c58b]/16 border-[#22c58b]/40 text-[#34d399]'
+                          : 'bg-[#0b0c0f] hover:bg-[#171a21] border-white/[0.09] text-[#98a0ae] hover:text-[#e6e8ec]'
+                      }`}
+                    >
+                      раз в {hrs}ч
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

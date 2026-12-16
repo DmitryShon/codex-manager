@@ -108,6 +108,8 @@ export interface AppSettings {
   isolate_installation_id: boolean;
   auto_check_enabled: boolean;
   auto_check_interval_min: number;
+  auto_jail_check_enabled: boolean;
+  auto_jail_check_interval_hours: number;
   active_alias: string | null;
 }
 

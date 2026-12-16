@@ -895,5 +895,76 @@ def test_web_api_bulk_check_quotas_and_warmup_use_account_proxies_and_skip_jaile
         assert acc01_after["quota_5h_reset_at"] == "2026-12-16T19:30:00+00:00"
 
 
+def test_web_api_throttled_primary_triggers_jail_and_bulk_probe_jail_all(tmp_path: Path):
+    settings = _make_settings(tmp_path / "bulk_jail")
+    db = _seed_db(settings)
+    # Add a free reserve proxy so reserve check verifies account_capacity_jail
+    db.upsert_proxy(
+        raw_url="http://reserve:PASS@10.0.0.9:8009",
+        host="10.0.0.9",
+        port=8009,
+        username="reserve",
+        password="PASS",
+        exit_ip="198.51.100.9",
+        country="NL",
+        timezone_name="Europe/Amsterdam",
+        is_hosting=False,
+        openai_latency_ms=250,
+        verdict="good",
+        verdict_reason="ok",
+    )
+
+    probed_proxies: list[str] = []
+
+    def _fake_throttled_check(tokens, proxy_url, **kwargs):
+        probed_proxies.append(proxy_url)
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=12.0,
+            quota_weekly_used_pct=25.0,
+            jail_probe_status="throttled_suspect",
+            probe_attempts=3,
+            probe_latency_ms=8900,
+            probe_latencies_ms=[9100, 8800, 8900],
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_dir",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 0.0,
+        aliasmode_health_fn=lambda: False,
+        check_account_fn=_fake_throttled_check,
+    )
+
+    def _wait_job(client: TestClient, job_id: str) -> dict:
+        for _ in range(50):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            job = jr.json()["job"]
+            if job["status"] not in ("queued", "running"):
+                return job
+            time.sleep(0.05)
+        raise AssertionError(f"Job {job_id} did not finish in time")
+
+    with TestClient(app) as client:
+        r = client.post("/api/accounts/probe-jail-all", json={"include_cooldown": False})
+        assert r.status_code == 200, r.text
+        job = _wait_job(client, r.json()["job"]["id"])
+        assert job["status"] == "ok"
+        assert job["result"]["jailed"] == 1
+        assert job["result"]["skipped"]["cooldown"] == 1
+        # Primary + reserve proxy were both checked
+        assert len(probed_proxies) == 2
+
+        acc01 = VaultDB(settings.db_path).get_account("acc01")
+        assert acc01 is not None
+        assert acc01["status"] == "jailed_403"
+        assert acc01["cooldown_until"] is not None
+
+
+
 
 

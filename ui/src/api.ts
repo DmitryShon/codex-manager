@@ -191,6 +191,19 @@ export const api = {
     });
   },
 
+  probeJailAllAccounts(payload: {
+    include_cooldown?: boolean;
+    concurrency?: number;
+  } = {}): Promise<{ ok: boolean; job: JobRecord }> {
+    return request('/api/accounts/probe-jail-all', {
+      method: 'POST',
+      body: JSON.stringify({
+        include_cooldown: Boolean(payload.include_cooldown),
+        concurrency: payload.concurrency ?? 3,
+      }),
+    });
+  },
+
   deleteAccount(
     alias: string,
     opts: { blacklist?: boolean; reason?: string; keep_files?: boolean } = {}

@@ -477,6 +477,16 @@ class BulkWarmupRequest(BaseModel):
     reasoning: Literal["none", "low", "medium", "high"] = "low"
 
 
+class BulkJailProbeRequest(BaseModel):
+    include_cooldown: bool = False
+    concurrency: int = Field(default=3, ge=1, le=5)
+    probe_count: int = Field(default=3, ge=1, le=5)
+    verify_reserve: int = Field(default=1, ge=0, le=3)
+    auto_swap_proxy: bool = True
+    model: str = "gpt-6.2-sol"
+    reasoning: Literal["none", "low", "medium", "high"] = "medium"
+
+
 class SetProxyRequest(BaseModel):
     proxy_id: int | None = None
     proxy: str | None = None
@@ -505,6 +515,8 @@ class SettingsPatchRequest(BaseModel):
     isolate_installation_id: bool | None = None
     auto_check_enabled: bool | None = None
     auto_check_interval_min: int | None = None
+    auto_jail_check_enabled: bool | None = None
+    auto_jail_check_interval_hours: int | None = None
 
 
 class BackupImportRequest(BaseModel):
@@ -710,6 +722,24 @@ def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
     return checked
 
 
+def _latest_real_jail_probe_dt(db: VaultDB) -> datetime | None:
+    for ev in db.list_events(limit=200):
+        if ev.get("event_type") != "check":
+            continue
+        raw = ev.get("details_json")
+        if not raw:
+            continue
+        try:
+            details = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(details, dict):
+            continue
+        if details.get("probe_attempts", 0) and details.get("jail_probe_status") not in _NON_PROBE_JAIL_STATUSES:
+            return _parse_iso(ev.get("created_at"))
+    return None
+
+
 async def _auto_check_loop(rt: AppRuntime) -> None:
     # Run an initial read-only quota refresh shortly after startup so limits are fresh right away.
     try:
@@ -718,6 +748,7 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
         return
 
     last_run_monotonic = 0.0
+    last_jail_run_monotonic = 0.0
     while True:
         cfg = rt.settings_store.load()
         interval_sec = max(60, int(cfg.auto_check_interval_min) * 60)
@@ -728,6 +759,37 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
                 await asyncio.to_thread(_run_read_only_auto_check_once, rt)
             except Exception:
                 pass
+
+        # Periodic jail probe every N hours (persisted via latest DB probe event so restarts don't spam)
+        if cfg.auto_jail_check_enabled:
+            jail_interval_sec = max(3600, int(cfg.auto_jail_check_interval_hours) * 3600)
+            should_run_jail = False
+            if last_jail_run_monotonic == 0.0:
+                latest_dt = _latest_real_jail_probe_dt(rt.db)
+                if latest_dt is None or (datetime.now(timezone.utc) - latest_dt).total_seconds() >= jail_interval_sec:
+                    should_run_jail = True
+                else:
+                    # Wait remaining time from the persisted last probe
+                    elapsed = max(0.0, (datetime.now(timezone.utc) - latest_dt).total_seconds())
+                    last_jail_run_monotonic = now_m - elapsed
+            elif (now_m - last_jail_run_monotonic) >= jail_interval_sec:
+                should_run_jail = True
+
+            if should_run_jail:
+                last_jail_run_monotonic = now_m
+                try:
+                    rt.jobs.submit(
+                        "probe-jail-all",
+                        "all",
+                        lambda ctx: _execute_bulk_jail_probe_job(rt, BulkJailProbeRequest(), ctx),
+                        initial_message="Плановая проверка аккаунтов на capacity jail...",
+                        exclusive_target=True,
+                    )
+                except JobConflictError:
+                    pass
+                except Exception:
+                    pass
+
         # Poll config every 5s so interval/toggle changes in Settings take effect immediately.
         try:
             await asyncio.sleep(5.0)
@@ -897,7 +959,9 @@ def _execute_account_check_job(
     swap_aliasmode_updated: bool | None = None
     swap_warning: str | None = None
 
-    if probe_jail and req.verify_reserve > 0 and res.status in ("jailed_403", "error"):
+    if probe_jail and req.verify_reserve > 0 and (
+        res.status in ("jailed_403", "error") or res.jail_probe_status == "throttled_suspect"
+    ):
         ctx.set_progress(65, "Проверка на резервном прокси (отделяем proxy_issue от джейла)...")
         latest_doc = load_codex_auth_file(acc_path)
         if latest_doc and isinstance(latest_doc.get("tokens"), dict):
@@ -912,7 +976,7 @@ def _execute_account_check_job(
             diagnosis = "no_free_reserve_proxies"
         else:
             for rp in candidates:
-                r_res = check_account_http(
+                r_res = checker_fn(
                     tokens,
                     rp["raw_url"],
                     probe_jail=True,
@@ -1004,7 +1068,12 @@ def _execute_account_check_job(
                             verdict=new_prow.get("verdict"),
                         )
             elif any(c["status"] == "jailed_403" for c in reserve_checks) or (
-                throttled_reserve_hits and (res.status == "jailed_403" or is_capacity_overload_error(res.raw_error))
+                throttled_reserve_hits
+                and (
+                    res.status == "jailed_403"
+                    or res.jail_probe_status == "throttled_suspect"
+                    or is_capacity_overload_error(res.raw_error)
+                )
             ):
                 diagnosis = "account_capacity_jail"
                 effective_status = "jailed_403"
@@ -1014,8 +1083,18 @@ def _execute_account_check_job(
             else:
                 diagnosis = "inconclusive_reserve_errors"
 
-    if effective_status == "healthy" and res.jail_probe_status == "throttled_suspect" and diagnosis is None:
-        if (proxy_row.get("openai_latency_ms") or 0) < 1500:
+    # If all probes were heavily throttled (>=4.5s) on a fast proxy and no reserve disproved it,
+    # treat it as capacity jail instead of leaving a broken account as codex_ready.
+    if (
+        effective_status == "healthy"
+        and res.jail_probe_status == "throttled_suspect"
+        and diagnosis in (None, "no_free_reserve_proxies")
+    ):
+        proxy_lat = proxy_row.get("openai_latency_ms")
+        if proxy_lat is not None and proxy_lat < 1500:
+            diagnosis = "account_capacity_jail"
+            effective_status = "jailed_403"
+        else:
             diagnosis = "suspected_capacity_throttle"
 
     if effective_status == "healthy":
@@ -1376,6 +1455,134 @@ def _execute_bulk_warmup_job(
         "total": total,
         "warmed": warmed_count,
         "already_active": already_active_count,
+        "jailed": jailed_count,
+        "expired": expired_count,
+        "errors": err_count,
+        "skipped": skipped,
+        "results": results_summary,
+        "message": ", ".join(parts),
+    }
+
+
+def _execute_bulk_jail_probe_job(
+    rt: AppRuntime,
+    req: BulkJailProbeRequest,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    raw_targets, skipped = _select_accounts_for_bulk(rt, include_cooldown=req.include_cooldown)
+    targets = []
+    skipped_exhausted = 0
+    for acc, proxy_row, tokens in raw_targets:
+        q5h = acc.get("quota_5h_used_pct")
+        if q5h is not None and float(q5h) >= 98.0:
+            skipped_exhausted += 1
+            continue
+        targets.append((acc, proxy_row, tokens))
+    skipped["quota_exhausted"] = skipped_exhausted
+
+    if not targets:
+        return {
+            "ok": True,
+            "status": "ok",
+            "total": 0,
+            "healthy": 0,
+            "jailed": 0,
+            "errors": 0,
+            "skipped": skipped,
+            "message": f"Нет доступных аккаунтов для проверки Jail (cooldown: {skipped['cooldown']}, лимит 100%: {skipped_exhausted})",
+        }
+
+    total = len(targets)
+    ctx.log(f"Проверка на capacity jail для {total} аккаунтов (каждый через свою прокси)...")
+    action_req = AccountActionRequest(
+        force=req.include_cooldown,
+        probe_count=req.probe_count,
+        reasoning=req.reasoning,
+        verify_reserve=req.verify_reserve,
+        auto_swap_proxy=req.auto_swap_proxy,
+        model=req.model,
+    )
+
+    class _SubJobCtx:
+        def __init__(self, parent: JobContext, prefix: str) -> None:
+            self._parent = parent
+            self._prefix = prefix
+
+        def log(self, text: str) -> None:
+            self._parent.log(f"[{self._prefix}] {text}")
+
+        def set_progress(self, _pct: int, _message: str | None = None) -> None:
+            pass
+
+    def _probe_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+        acc, _, _ = item
+        alias = acc["alias"]
+        try:
+            res = _execute_account_check_job(
+                rt,
+                alias,
+                action_req,
+                probe_jail=True,
+                ctx=_SubJobCtx(ctx, alias),  # type: ignore[arg-type]
+            )
+            return alias, res
+        except Exception as exc:
+            return alias, {"ok": False, "effective_status": "error", "message": f"{type(exc).__name__}: {exc}"}
+
+    healthy_count = 0
+    jailed_count = 0
+    expired_count = 0
+    err_count = 0
+    done = 0
+    results_summary: list[dict[str, Any]] = []
+
+    workers = max(1, min(int(req.concurrency), total))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-jail") as pool:
+        futs = [pool.submit(_probe_one, item) for item in targets]
+        for fut in as_completed(futs):
+            alias, res = fut.result()
+            done += 1
+            eff = str(res.get("effective_status") or ("healthy" if res.get("ok") else "error"))
+            if eff == "healthy":
+                healthy_count += 1
+                ctx.log(f"{alias}: OK ({res.get('probe_latency_ms')}ms)")
+            elif eff == "jailed_403":
+                jailed_count += 1
+                ctx.log(f"{alias}: JAIL ({res.get('diagnosis') or res.get('jail_probe_status')}) — переведён в отлёгу 24ч")
+            elif eff == "session_expired":
+                expired_count += 1
+                ctx.log(f"{alias}: токен истёк")
+            else:
+                err_count += 1
+                ctx.log(f"{alias}: {eff} ({res.get('raw_error') or res.get('message')})")
+            results_summary.append(
+                {
+                    "alias": alias,
+                    "effective_status": eff,
+                    "diagnosis": res.get("diagnosis"),
+                    "probe_latency_ms": res.get("probe_latency_ms"),
+                }
+            )
+            pct = int((done / total) * 90) + 5
+            ctx.set_progress(pct, f"Проверено {done}/{total} ({alias} → {eff})...")
+
+    rt.jobs.broadcast("overview_changed", {"action": "probe-jail-all", "jailed": jailed_count})
+    parts = [f"Живых: {healthy_count}/{total}"]
+    if jailed_count:
+        parts.append(f"в Jail: {jailed_count}")
+    if expired_count:
+        parts.append(f"истекли: {expired_count}")
+    if err_count:
+        parts.append(f"ошибок: {err_count}")
+    if skipped["cooldown"]:
+        parts.append(f"пропущено отлёга: {skipped['cooldown']}")
+    if skipped_exhausted:
+        parts.append(f"лимит 100%: {skipped_exhausted}")
+    return {
+        "ok": True,
+        "status": "ok",
+        "total": total,
+        "healthy": healthy_count,
         "jailed": jailed_count,
         "expired": expired_count,
         "errors": err_count,
@@ -1871,6 +2078,21 @@ def create_app(
                 "all",
                 lambda ctx: _execute_bulk_warmup_job(rt, body, ctx),
                 initial_message="Запуск 5h окна для всех готовых аккаунтов...",
+                exclusive_target=True,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "job": job}
+
+    @app.post("/api/accounts/probe-jail-all")
+    def api_probe_jail_all(req: BulkJailProbeRequest | None = None) -> dict[str, Any]:
+        body = req or BulkJailProbeRequest()
+        try:
+            job = rt.jobs.submit(
+                "probe-jail-all",
+                "all",
+                lambda ctx: _execute_bulk_jail_probe_job(rt, body, ctx),
+                initial_message="Проверка всех готовых аккаунтов на capacity jail...",
                 exclusive_target=True,
             )
         except JobConflictError as exc:
