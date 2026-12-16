@@ -50,6 +50,16 @@ struct SwitchResponse: Decodable {
 // MARK: - Backend Process Controller
 
 final class BackendController {
+    /// Dedicated URLSession that bypasses system PAC/HTTP proxies for 127.0.0.1 calls.
+    /// Prevents deadlock when macOS PAC points to http://127.0.0.1:8787/proxy.pac during startup.
+    static let directSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
     let apiPort: Int
     let routerPortOverride: Int?
     let dataDirOverride: String?
@@ -157,6 +167,10 @@ final class BackendController {
         }
         env["PATH"] = merged.joined(separator: ":")
         env["CODEX_MGR_HOME"] = dataRoot.path
+        // Strip inherited launchctl/shell proxy vars so the local API server itself never loops through its own router
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            env.removeValue(forKey: key)
+        }
         let skillCandidate = runtimeDir.appendingPathComponent("skill/SKILL.md")
         if FileManager.default.fileExists(atPath: skillCandidate.path) {
             env["CODEX_MGR_SKILL_SOURCE"] = skillCandidate.path
@@ -301,7 +315,7 @@ final class BackendController {
         req.timeoutInterval = timeout
         let sem = DispatchSemaphore(value: 0)
         var healthy = false
-        let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+        let task = BackendController.directSession.dataTask(with: req) { data, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200, data != nil {
                 healthy = true
             }
@@ -427,6 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var refreshTimer: Timer?
     private var latestOverview: OverviewResponse?
     private var activeDownloads: [ObjectIdentifier: URL] = [:]
+    private var dashboardRetries = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -511,8 +526,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     private func loadDashboard() {
+        dashboardRetries = 0
         let req = URLRequest(url: backend.baseURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         webView.load(req)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        dashboardRetries = 0
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return
+        }
+        if dashboardRetries < 5 {
+            dashboardRetries += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self = self else { return }
+                let req = URLRequest(url: self.backend.baseURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                self.webView.load(req)
+            }
+        }
     }
 
     private func escapeHTML(_ text: String) -> String {
@@ -775,7 +810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let url = backend.baseURL.appendingPathComponent("api/overview")
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.0
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        BackendController.directSession.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self = self else { return }
             guard let http = resp as? HTTPURLResponse,
                   http.statusCode == 200,
@@ -924,7 +959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["force": force, "restart_codex": false])
         req.timeoutInterval = 10.0
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+        BackendController.directSession.dataTask(with: req) { [weak self] data, _, _ in
             guard let self = self,
                   let data = data,
                   let res = try? JSONDecoder().decode(SwitchResponse.self, from: data) else {
