@@ -1,25 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Bot,
   CheckCircle2,
   Download,
+  ExternalLink,
   Globe,
   HardDriveDownload,
   Network,
   RefreshCw,
   Shield,
   Smartphone,
+  Sparkles,
   Upload,
 } from 'lucide-react';
-import { api, countryToFlag, formatBytes } from '../api';
+import { api, countryToFlag, formatBytes, formatDateTimeShort } from '../api';
 import type {
   AliasModeInfo,
   AppSettings,
   BackupImportResult,
   HeroSmsInfo,
+  JobRecord,
   RouterStatus,
   SetupStatusResponse,
+  UpdateCheckResponse,
 } from '../types';
 
 interface Props {
@@ -27,6 +32,11 @@ interface Props {
   router: RouterStatus | null;
   herosms: HeroSmsInfo | null;
   aliasmode: AliasModeInfo | null;
+  updateInfo: UpdateCheckResponse | null;
+  activeUpdateJob: JobRecord | null;
+  checkingUpdates: boolean;
+  onCheckUpdates: (force: boolean) => void;
+  onUpdateJobStarted: (job: JobRecord) => void;
   refreshingBalance: boolean;
   onRefreshBalance: () => void;
   onSettingsUpdated: () => void;
@@ -38,6 +48,11 @@ export function SettingsView({
   router,
   herosms,
   aliasmode,
+  updateInfo,
+  activeUpdateJob,
+  checkingUpdates,
+  onCheckUpdates,
+  onUpdateJobStarted,
   refreshingBalance,
   onRefreshBalance,
   onSettingsUpdated,
@@ -58,6 +73,8 @@ export function SettingsView({
   // CLI & Skills setup state
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
   const [installingSkill, setInstallingSkill] = useState<boolean>(false);
+  const [updatingSkillFromGit, setUpdatingSkillFromGit] = useState<boolean>(false);
+  const [applyingUpdate, setApplyingUpdate] = useState<boolean>(false);
   const [checkingAliasMode, setCheckingAliasMode] = useState<boolean>(false);
 
   useEffect(() => {
@@ -169,6 +186,50 @@ export function SettingsView({
     }
   };
 
+  const handleUpdateSkillFromGitHub = async () => {
+    setUpdatingSkillFromGit(true);
+    try {
+      const res = await api.updateSkillFromGitHub();
+      setSetupStatus(res.status);
+      onNotify('success', 'Скилл обновлён с GitHub', res.message);
+    } catch (err) {
+      onNotify(
+        'error',
+        'Не удалось обновить скилл с GitHub',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setUpdatingSkillFromGit(false);
+    }
+  };
+
+  const handleApplyAppUpdate = async () => {
+    if (!updateInfo?.dmg_url) {
+      onNotify('warning', 'Нет ссылки на CodexManager.dmg в релизе');
+      return;
+    }
+    const ver = updateInfo.latest_version ?? 'latest';
+    const confirmed = window.confirm(
+      `Установить CodexManager v${ver} в /Applications и перезапустить приложение? Все аккаунты, прокси, токены и .env сохранятся.`
+    );
+    if (!confirmed) return;
+
+    setApplyingUpdate(true);
+    try {
+      const res = await api.applyUpdate({ dmg_url: updateInfo.dmg_url, relaunch: true });
+      onUpdateJobStarted(res.job);
+      onNotify('info', `Обновление до v${ver} запущено`, 'Приложение автоматически перезапустится после установки');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Не удалось запустить обновление',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
+
   const patchSetting = async (
     key: string,
     payload: Partial<AppSettings>,
@@ -197,9 +258,147 @@ export function SettingsView({
   const stats = router?.stats ?? {};
   const isLive = Boolean(router && router.running && !router.fail_closed && router.active_alias);
   const effectiveAliasMode = setupStatus?.aliasmode ?? aliasmode;
+  const updateRunning = Boolean(
+    applyingUpdate || (activeUpdateJob && (activeUpdateJob.status === 'queued' || activeUpdateJob.status === 'running'))
+  );
 
   return (
     <div className="space-y-4">
+      {/* Section -1: Updates (GitHub Releases) */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+              <ArrowUpCircle
+                className={`w-3.5 h-3.5 ${
+                  updateInfo?.update_available ? 'text-[#34d399]' : 'text-[#8aa8c9]'
+                }`}
+              />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">
+                  Обновления (GitHub)
+                </h3>
+                <span className="px-1.5 py-0.5 rounded text-[10.5px] font-mono-num bg-white/[0.05] text-[#c7ceda] border border-white/[0.08]">
+                  v{updateInfo?.current_version ?? '2.2.0'}
+                </span>
+                {updateInfo?.update_available && updateInfo.latest_version ? (
+                  <span className="px-1.5 py-0.5 rounded text-[10.5px] font-medium bg-[#22c58b]/15 text-[#34d399] border border-[#22c58b]/30">
+                    Доступна v{updateInfo.latest_version}
+                  </span>
+                ) : updateInfo?.ok ? (
+                  <span className="px-1.5 py-0.5 rounded text-[10.5px] font-medium bg-white/[0.04] text-[#8a93a2] border border-white/[0.08]">
+                    Актуальная версия
+                  </span>
+                ) : null}
+              </div>
+              <p className="text-[11.5px] text-[#7c8594]">
+                Обновление CodexManager.app и скилла агентов в 1 клик с сохранением базы, проксей, токенов и .env
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              disabled={checkingUpdates || updateRunning}
+              onClick={() => onCheckUpdates(true)}
+              className="h-8 px-3 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[12px] text-[#d6dce6] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+              <span>Проверить</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={updatingSkillFromGit || updateRunning}
+              onClick={() => void handleUpdateSkillFromGitHub()}
+              className="h-8 px-3 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[12px] text-[#d6dce6] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+              title="Скачать свежий SKILL.md с GitHub без перезапуска приложения"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#8aa8c9]" />
+              <span>{updatingSkillFromGit ? 'Обновление...' : 'Обновить скилл'}</span>
+            </button>
+
+            {updateInfo?.can_self_update && updateInfo.dmg_url && (
+              <button
+                type="button"
+                disabled={updateRunning}
+                onClick={() => void handleApplyAppUpdate()}
+                className={`h-8 px-3.5 rounded-lg text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-45 transition-colors border ${
+                  updateInfo.update_available
+                    ? 'bg-[#22c58b]/18 hover:bg-[#22c58b]/28 border-[#22c58b]/40 text-[#34d399]'
+                    : 'bg-[#171a21] hover:bg-[#1f242e] border-white/[0.1] text-[#c7ceda]'
+                }`}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>
+                  {updateRunning
+                    ? 'Установка...'
+                    : updateInfo.update_available
+                      ? `Установить v${updateInfo.latest_version}`
+                      : `Переустановить v${updateInfo.latest_version}`}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {(activeUpdateJob || updateInfo?.update_available || updateInfo?.error) && (
+          <div className="px-5 py-3.5 space-y-2.5 text-[12px]">
+            {activeUpdateJob && (
+              <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.08] px-3.5 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#dce0e8] font-medium">{activeUpdateJob.message}</span>
+                  <span className="font-mono-num text-[11px] text-[#8a93a2]">
+                    {activeUpdateJob.progress != null ? `${activeUpdateJob.progress}%` : activeUpdateJob.status}
+                  </span>
+                </div>
+                {activeUpdateJob.progress != null && (
+                  <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                    <div
+                      className="h-full bg-[#22c58b] transition-all duration-300"
+                      style={{ width: `${Math.max(4, Math.min(100, activeUpdateJob.progress))}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {updateInfo?.error && (
+              <div className="text-[11.5px] text-[#f0b454]">{updateInfo.error}</div>
+            )}
+
+            {updateInfo?.update_available && (
+              <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.07] px-3.5 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#8a93a2]">
+                  <span>
+                    Релиз <strong className="text-[#e6e8ec]">{updateInfo.tag_name || `v${updateInfo.latest_version}`}</strong>
+                    {updateInfo.published_at ? ` · ${formatDateTimeShort(updateInfo.published_at)}` : ''}
+                    {updateInfo.dmg_size ? ` · ${formatBytes(updateInfo.dmg_size)}` : ''}
+                  </span>
+                  <a
+                    href={updateInfo.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[#8aa8c9] hover:text-[#b5d0ee]"
+                  >
+                    <span>GitHub</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                {updateInfo.release_notes && (
+                  <pre className="whitespace-pre-wrap font-sans text-[11.5px] text-[#c7ceda] leading-relaxed max-h-32 overflow-y-auto">
+                    {updateInfo.release_notes}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Section 0: Backup & Migration (JSON) */}
       <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
         <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">

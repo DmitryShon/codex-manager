@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_NAME="CodexManager"
+APP_VERSION="$("${ROOT_DIR}/.venv/bin/python" -c 'import sys; sys.path.insert(0, "src"); import codex_mgr; print(codex_mgr.__version__)')"
+APP_BUILD_NUM="$(echo "${APP_VERSION}" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 DMG_PATH="${DIST_DIR}/${APP_NAME}.dmg"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/codexmgr-build.XXXXXX")"
@@ -82,9 +84,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>210</string>
+  <string>${APP_BUILD_NUM}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

@@ -9,12 +9,13 @@ import {
   Users,
 } from 'lucide-react';
 import { copyToClipboard, countryToFlag } from '../api';
-import type { NavSection, OverviewResponse } from '../types';
+import type { NavSection, OverviewResponse, UpdateCheckResponse } from '../types';
 
 interface Props {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
   overview: OverviewResponse | null;
+  updateInfo: UpdateCheckResponse | null;
   sseConnected: boolean;
   onOpenAddModal: () => void;
   onNotify: (tone: 'success' | 'info' | 'warning' | 'error', title: string, description?: string) => void;
@@ -24,6 +25,7 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   overview,
+  updateInfo,
   sseConnected,
   onOpenAddModal,
   onNotify,
@@ -71,6 +73,8 @@ export function Sidebar({
       id: 'settings',
       label: 'Настройки',
       icon: Settings,
+      badge: updateInfo?.update_available && updateInfo.latest_version ? `v${updateInfo.latest_version}` : undefined,
+      badgeTone: updateInfo?.update_available ? 'live' : 'neutral',
     },
   ];
 
@@ -99,7 +103,11 @@ export function Sidebar({
                   sseConnected ? 'bg-[#22c58b]' : 'bg-[#e5a03b]'
                 }`}
               />
-              <span>{sseConnected ? 'Локальный API' : 'Переподключение...'}</span>
+              <span>
+                {sseConnected
+                  ? `API · v${overview?.app_version || updateInfo?.current_version || '2.2.0'}`
+                  : 'Переподключение...'}
+              </span>
             </div>
           </div>
         </div>

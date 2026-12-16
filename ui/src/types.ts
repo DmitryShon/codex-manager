@@ -153,8 +153,29 @@ export interface BackupImportResult {
   warnings: string[];
 }
 
+export interface UpdateCheckResponse {
+  ok: boolean;
+  repo: string;
+  current_version: string;
+  latest_version: string | null;
+  tag_name?: string;
+  update_available: boolean;
+  release_url: string;
+  published_at: string | null;
+  release_notes: string;
+  dmg_url: string | null;
+  dmg_name: string | null;
+  dmg_size: number | null;
+  app_installed: boolean;
+  is_dev_checkout: boolean;
+  can_self_update: boolean;
+  checked_at: string;
+  error: string | null;
+}
+
 export interface OverviewResponse {
   ok: boolean;
+  app_version?: string;
   active_alias: string | null;
   accounts: AccountItem[];
   router: RouterStatus;

@@ -35,6 +35,7 @@ import type {
   StreamEvent,
   ToastItem,
   ToastTone,
+  UpdateCheckResponse,
 } from './types';
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -64,6 +65,8 @@ export function App() {
   const [accountFilter, setAccountFilter] = useState<AccountFilter>('all');
 
   const [switchingAlias, setSwitchingAlias] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [twoFAlias, setTwoFAlias] = useState<string | null>(null);
   const [proxyModalMode, setProxyModalMode] = useState<
@@ -151,6 +154,48 @@ export function App() {
   useEffect(() => {
     void refreshAll(false);
   }, [refreshAll]);
+
+  const handleCheckUpdates = useCallback(
+    async (force: boolean) => {
+      setCheckingUpdates(true);
+      try {
+        const res = await api.checkUpdates(force);
+        setUpdateInfo(res);
+        if (force) {
+          if (!res.ok) {
+            notify('warning', 'Не удалось проверить обновления', res.error || undefined);
+          } else if (res.update_available && res.latest_version) {
+            notify(
+              'info',
+              `Доступна новая версия v${res.latest_version}`,
+              'Нажмите «Установить» в разделе Обновления'
+            );
+          } else {
+            notify('success', `Установлена актуальная версия v${res.current_version}`);
+          }
+        }
+      } catch (err) {
+        if (force) {
+          notify(
+            'error',
+            'Ошибка проверки обновлений',
+            err instanceof Error ? err.message : undefined
+          );
+        }
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [notify]
+  );
+
+  // Silent background update check after initial load
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void handleCheckUpdates(false);
+    }, 1500);
+    return () => window.clearTimeout(t);
+  }, [handleCheckUpdates]);
 
   // Reload events when alias filter changes
   useEffect(() => {
@@ -399,6 +444,11 @@ export function App() {
     [jobs]
   );
 
+  const activeUpdateJob = useMemo(
+    () => jobs.find((j) => j.kind === 'app_update') ?? null,
+    [jobs]
+  );
+
   const showSearch = section === 'accounts' || section === 'proxies';
 
   return (
@@ -414,6 +464,7 @@ export function App() {
             ? { ...overview, active_jobs: activeJobsCount }
             : null
         }
+        updateInfo={updateInfo}
         sseConnected={sseConnected}
         onOpenAddModal={() => setAddModalOpen(true)}
         onNotify={notify}
@@ -582,6 +633,13 @@ export function App() {
                   router={overview?.router ?? null}
                   herosms={overview?.herosms ?? null}
                   aliasmode={overview?.aliasmode ?? null}
+                  updateInfo={updateInfo}
+                  activeUpdateJob={activeUpdateJob}
+                  checkingUpdates={checkingUpdates}
+                  onCheckUpdates={(force) => void handleCheckUpdates(force)}
+                  onUpdateJobStarted={(job) =>
+                    setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 50))
+                  }
                   refreshingBalance={refreshingBalance}
                   onRefreshBalance={() => void handleRefreshBalance()}
                   onSettingsUpdated={() => void refreshAll(true)}

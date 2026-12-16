@@ -75,6 +75,7 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 | «Сделай экспорт / бэкап всех акков и настроек» | `codex-mgr backup export -o ~/Desktop/codex-mgr-backup.json --json` (`--no-env` чтобы не включать `.env`) |
 | «Импортируй бэкап с другого Mac» | `codex-mgr backup import ~/Desktop/codex-mgr-backup.json --mode merge --json` (`--mode replace` для полной замены; профили AliasMode сбрасываются по умолчанию) |
 | «Поставь / обнови скилл и глобальный CLI» | `codex-mgr skill install --json` (`codex-mgr skill status --json` для проверки) |
+| «Проверь или установи обновление с GitHub» | `codex-mgr update check --json` / `codex-mgr update skill --json` / `codex-mgr update app --json` |
 | «Запусти UI и встроенный прокси-роутер» | `codex-mgr serve [--port 8787] [--router-port 18088]` или `codex-mgr up` |
 | «Настрой туннель / системный прокси на этом Mac» | См. раздел ниже «Настройка прокси-туннеля на новом Mac» (PAC `http://127.0.0.1:8787/proxy.pac` + алиасы `codex`/`cx` в `~/.zshrc`) |
 

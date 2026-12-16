@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
+  FileJson,
   KeyRound,
   Layers,
   ShieldAlert,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -19,10 +21,18 @@ interface Props {
 }
 
 export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) {
-  const [tab, setTab] = useState<'single' | 'batch'>('single');
+  const [tab, setTab] = useState<'single' | 'batch' | 'backup'>('single');
   const [mode, setMode] = useState<'normal' | 'new_account'>('normal');
   const [autoProxy, setAutoProxy] = useState(true);
   const [noCreateProfile, setNoCreateProfile] = useState(false);
+
+  // Backup import tab
+  const backupFileRef = useRef<HTMLInputElement | null>(null);
+  const [backupFileName, setBackupFileName] = useState<string | null>(null);
+  const [backupPayload, setBackupPayload] = useState<Record<string, unknown> | null>(null);
+  const [backupMode, setBackupMode] = useState<'merge' | 'replace'>('merge');
+  const [backupResetProfiles, setBackupResetProfiles] = useState(true);
+  const [backupIncludeEnv, setBackupIncludeEnv] = useState(true);
 
   // Single tab
   const [alias, setAlias] = useState('');
@@ -64,7 +74,61 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
     setAccountsText('');
     setTotpText('');
     setPreview(null);
+    setBackupFileName(null);
+    setBackupPayload(null);
     setError(null);
+  };
+
+  const handleLoadBackupFile = async (file: File | undefined | null) => {
+    if (!file) return;
+    setError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !('schema_version' in parsed)) {
+        throw new Error('Файл не похож на JSON-бэкап CodexManager (нет schema_version)');
+      }
+      setBackupFileName(file.name);
+      setBackupPayload(parsed as Record<string, unknown>);
+    } catch (err) {
+      setBackupFileName(null);
+      setBackupPayload(null);
+      setError(err instanceof Error ? err.message : 'Не удалось прочитать JSON-файл');
+    }
+  };
+
+  const handleSubmitBackup = async () => {
+    if (!backupPayload) {
+      setError('Сначала выберите файл codex-mgr-backup.json');
+      return;
+    }
+    if (backupMode === 'replace') {
+      const ok = window.confirm('Режим Replace полностью заменит текущую базу и сессии данными из файла. Продолжить?');
+      if (!ok) return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await api.importBackup({
+        payload: backupPayload,
+        mode: backupMode,
+        reset_aliasmode_profiles: backupResetProfiles,
+        include_env: backupIncludeEnv,
+        include_sessions: true,
+      });
+      onNotify(
+        'success',
+        `Бэкап импортирован (${res.mode})`,
+        `Прокси: ${res.proxies_imported}, новых акков: ${res.accounts_created}, обновлено: ${res.accounts_updated}, файлов сессий: ${res.files_restored}`
+      );
+      resetForm();
+      onSuccess();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка импорта бэкапа');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handlePreview = async () => {
@@ -206,7 +270,22 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
                 }`}
               >
                 <Layers className="w-3.5 h-3.5" />
-                <span>Пачкой (+ otpauth://)</span>
+                <span>Пачкой</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('backup');
+                  setError(null);
+                }}
+                className={`px-2.5 py-1 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition-colors ${
+                  tab === 'backup'
+                    ? 'bg-[#1d2c27] text-[#34d399] shadow-sm'
+                    : 'text-[#8a93a2] hover:text-[#d0d5df]'
+                }`}
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>Импорт JSON</span>
               </button>
             </div>
           </div>
@@ -223,6 +302,96 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {tab === 'backup' ? (
+            <div className="space-y-4">
+              {error && (
+                <div className="rounded-lg bg-[#e55b5b]/12 border border-[#e55b5b]/35 px-3 py-2 text-[12px] text-[#f59c9c] flex items-start gap-2">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-[#f07575]" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <input
+                ref={backupFileRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  void handleLoadBackupFile(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+              <div
+                onClick={() => backupFileRef.current?.click()}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleLoadBackupFile(e.dataTransfer.files?.[0]);
+                }}
+                className="rounded-xl border border-dashed border-white/[0.18] hover:border-[#22c58b]/60 bg-[#0b0c0f] p-7 text-center cursor-pointer transition-colors"
+              >
+                <div className="mx-auto w-10 h-10 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center mb-3">
+                  <Upload className="w-5 h-5 text-[#34d399]" />
+                </div>
+                <div className="text-[13.5px] font-medium text-[#edf0f4]">
+                  {backupFileName ? `Выбран файл: ${backupFileName}` : 'Нажмите или перетащите codex-mgr-backup.json'}
+                </div>
+                <div className="mt-1 text-[11.5px] text-[#7c8594]">
+                  {backupPayload && typeof backupPayload.counts === 'object' && backupPayload.counts
+                    ? (() => {
+                        const c = backupPayload.counts as Record<string, number>;
+                        return `В файле: аккаунтов ${c.accounts ?? 0}, прокси ${c.proxies ?? 0}, файлов сессий ${c.files ?? 0}`;
+                      })()
+                    : 'Восстановит аккаунты, прокси, токены (codex_auth + codex_home), ЧС и настройки'}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 flex-wrap text-[12px]">
+                <div className="inline-flex rounded-lg bg-[#0b0c0f] border border-white/[0.08] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setBackupMode('merge')}
+                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium ${
+                      backupMode === 'merge' ? 'bg-[#1c212c] text-[#edf0f4]' : 'text-[#7c8594]'
+                    }`}
+                  >
+                    Merge (добавить / обновить)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBackupMode('replace')}
+                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium ${
+                      backupMode === 'replace' ? 'bg-[#e55b5b]/20 text-[#f07575]' : 'text-[#7c8594]'
+                    }`}
+                  >
+                    Replace (заменить всё)
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-4 flex-wrap text-[#c7cdd8]">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={backupResetProfiles}
+                      onChange={(e) => setBackupResetProfiles(e.target.checked)}
+                      className="accent-[#22c58b]"
+                    />
+                    <span>Сбросить ID профилей AliasMode</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={backupIncludeEnv}
+                      onChange={(e) => setBackupIncludeEnv(e.target.checked)}
+                      className="accent-[#22c58b]"
+                    />
+                    <span>Восстановить .env</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          ) : (
+          <>
           {/* Mode selector */}
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -494,6 +663,8 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
               <span>Не создавать профиль AliasMode (только в БД)</span>
             </label>
           </div>
+          </>
+          )}
         </div>
 
         {/* Footer */}
@@ -508,17 +679,27 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
           </button>
           <button
             type="button"
-            disabled={submitting}
-            onClick={tab === 'single' ? handleSubmitSingle : handleSubmitBatch}
+            disabled={submitting || (tab === 'backup' && !backupPayload)}
+            onClick={
+              tab === 'backup'
+                ? handleSubmitBackup
+                : tab === 'single'
+                  ? handleSubmitSingle
+                  : handleSubmitBatch
+            }
             className="h-8 px-4 rounded-lg bg-[#1d2c27] hover:bg-[#233830] border border-[#22c58b]/40 text-[12.5px] font-medium text-[#d8f7ea] disabled:opacity-45 transition-colors"
           >
             {submitting
-              ? 'Добавление...'
-              : tab === 'single'
-                ? 'Добавить аккаунт'
-                : preview
-                  ? `Добавить готовые (${preview.ready_count})`
-                  : 'Добавить пачкой'}
+              ? tab === 'backup'
+                ? 'Импорт...'
+                : 'Добавление...'
+              : tab === 'backup'
+                ? 'Импортировать JSON'
+                : tab === 'single'
+                  ? 'Добавить аккаунт'
+                  : preview
+                    ? `Добавить готовые (${preview.ready_count})`
+                    : 'Добавить пачкой'}
           </button>
         </div>
       </div>

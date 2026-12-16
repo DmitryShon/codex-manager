@@ -23,9 +23,11 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from codex_mgr import __version__
 from codex_mgr.backup import BackupError, export_backup, import_backup
 from codex_mgr.browser.aliasmode import AliasModeDriver, AliasModeError, AliasModeUnavailableError
 from codex_mgr.installer import get_setup_status, install_cli_and_skills
+from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, update_skill_from_github
 from codex_mgr.checker import (
     THROTTLE_LATENCY_MS,
     check_account_http,
@@ -79,6 +81,7 @@ SECRET_KEYS: frozenset[str] = frozenset(
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 HEROSMS_CACHE_TTL_SEC = 300.0
 ALIASMODE_CACHE_TTL_SEC = 15.0
+UPDATE_CACHE_TTL_SEC = 1800.0
 
 
 def country_code_to_flag(code: str | None) -> str:
@@ -480,6 +483,11 @@ class InstallSkillRequest(BaseModel):
     install_cli: bool = True
 
 
+class ApplyUpdateRequest(BaseModel):
+    dmg_url: str | None = None
+    relaunch: bool = True
+
+
 @dataclass
 class AppRuntime:
     settings: Settings
@@ -496,6 +504,9 @@ class AppRuntime:
     aliasmode_health_fn: Callable[[], bool] | None = None
     aliasmode_cache: dict[str, Any] = field(default_factory=dict)
     aliasmode_cached_monotonic: float = 0.0
+    update_check_fn: Callable[[], dict[str, Any]] | None = None
+    update_cache: dict[str, Any] = field(default_factory=dict)
+    update_cached_monotonic: float = 0.0
     scheduler_task: asyncio.Task[Any] | None = None
 
 
@@ -577,6 +588,19 @@ def _get_aliasmode_info(rt: AppRuntime, *, refresh: bool = False) -> dict[str, A
     }
     rt.aliasmode_cache = info
     rt.aliasmode_cached_monotonic = now_m
+    return dict(info)
+
+
+def _get_update_info(rt: AppRuntime, *, force: bool = False) -> dict[str, Any]:
+    now_m = time.monotonic()
+    if not force and rt.update_cache and (now_m - rt.update_cached_monotonic) < UPDATE_CACHE_TTL_SEC:
+        return dict(rt.update_cache)
+    if rt.update_check_fn is not None:
+        info = dict(rt.update_check_fn())
+    else:
+        info = check_for_updates(rt.settings)
+    rt.update_cache = info
+    rt.update_cached_monotonic = now_m
     return dict(info)
 
 
@@ -1170,6 +1194,7 @@ def create_app(
     enable_scheduler: bool = True,
     herosms_balance_fn: Callable[[], float] | None = None,
     aliasmode_health_fn: Callable[[], bool] | None = None,
+    update_check_fn: Callable[[], dict[str, Any]] | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
     cfg_settings = settings or load_settings()
@@ -1195,6 +1220,7 @@ def create_app(
         enable_scheduler=enable_scheduler,
         herosms_balance_fn=herosms_balance_fn,
         aliasmode_health_fn=aliasmode_health_fn,
+        update_check_fn=update_check_fn,
     )
 
     @asynccontextmanager
@@ -1244,7 +1270,7 @@ def create_app(
         return {
             "ok": True,
             "service": "codex-manager",
-            "version": "2.0.0",
+            "version": __version__,
             "data_dir": str(rt.settings.data_dir.resolve()),
         }
 
@@ -1310,6 +1336,7 @@ def create_app(
         )
         return {
             "ok": True,
+            "app_version": __version__,
             "active_alias": active_alias,
             "accounts": accounts,
             "router": router_status,
@@ -1969,6 +1996,43 @@ def create_app(
             **res,
             "status": get_setup_status(rt.settings),
         }
+
+    # ---- Updates (GitHub Releases) ----
+
+    @app.get("/api/updates/check")
+    def api_updates_check(force: bool = False) -> dict[str, Any]:
+        return _get_update_info(rt, force=force)
+
+    @app.post("/api/updates/skill")
+    def api_updates_skill() -> dict[str, Any]:
+        try:
+            res = update_skill_from_github(rt.settings)
+        except UpdateError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+        return {
+            **res,
+            "status": get_setup_status(rt.settings),
+        }
+
+    @app.post("/api/updates/apply")
+    def api_updates_apply(req: ApplyUpdateRequest | None = None) -> dict[str, Any]:
+        body = req or ApplyUpdateRequest()
+        try:
+            job = rt.jobs.submit(
+                "app_update",
+                "CodexManager",
+                lambda ctx: apply_dmg_update(
+                    rt.settings,
+                    dmg_url=body.dmg_url,
+                    relaunch=body.relaunch,
+                    progress_cb=ctx.set_progress,
+                ),
+                initial_message="Запуск обновления CodexManager...",
+                exclusive_target=True,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "job": job}
 
     # ---- SSE Stream ----
 

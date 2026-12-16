@@ -714,3 +714,43 @@ def test_web_api_backup_export_import_and_aliasmode_unavailable(tmp_path: Path):
         assert aliases["acc01"]["aliasmode_profile_id"] is None
         assert aliases["acc01"]["has_codex_auth"] is True
 
+
+def test_web_api_updates_check_endpoint(tmp_path: Path):
+    settings = _make_settings(tmp_path / "upd")
+    _seed_db(settings)
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 0.0,
+        aliasmode_health_fn=lambda: False,
+        update_check_fn=lambda: {
+            "ok": True,
+            "repo": "DmitryShon/codex-manager",
+            "current_version": "2.2.0",
+            "latest_version": "2.3.0",
+            "tag_name": "v2.3.0",
+            "update_available": True,
+            "release_url": "https://github.com/DmitryShon/codex-manager/releases/tag/v2.3.0",
+            "published_at": "2026-12-20T00:00:00Z",
+            "release_notes": "New features",
+            "dmg_url": "https://github.com/DmitryShon/codex-manager/releases/download/v2.3.0/CodexManager.dmg",
+            "dmg_name": "CodexManager.dmg",
+            "dmg_size": 1200000,
+            "app_installed": True,
+            "is_dev_checkout": False,
+            "can_self_update": True,
+            "checked_at": "2026-12-20T00:00:00Z",
+            "error": None,
+        },
+    )
+    with TestClient(app) as client:
+        r = client.get("/api/updates/check?force=true")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["ok"] is True
+        assert data["update_available"] is True
+        assert data["latest_version"] == "2.3.0"
+
+

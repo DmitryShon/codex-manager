@@ -20,6 +20,7 @@ from codex_mgr.backup import (
 )
 from codex_mgr.browser.aliasmode import AliasModeDriver, AliasModeError, AliasModeUnavailableError
 from codex_mgr.installer import get_setup_status, install_cli_and_skills
+from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, update_skill_from_github
 from codex_mgr.checker import (
     THROTTLE_LATENCY_MS,
     check_account_http,
@@ -62,10 +63,12 @@ proxy_app = typer.Typer(help="Управление пулом HTTP-прокси 
 acc_app = typer.Typer(help="Управление аккаунтами OpenAI/Codex, 2FA, OAuth и квотами.")
 backup_app = typer.Typer(help="Полный экспорт и импорт аккаунтов, проксей, токенов и настроек в один JSON.")
 skill_app = typer.Typer(help="Установка глобального CLI и универсального скилла для AI-агентов (Antigravity, Codex).")
+update_app = typer.Typer(help="Проверка и установка обновлений CodexManager и SKILL.md с GitHub Releases.")
 app.add_typer(proxy_app, name="proxy")
 app.add_typer(acc_app, name="acc")
 app.add_typer(backup_app, name="backup")
 app.add_typer(skill_app, name="skill")
+app.add_typer(update_app, name="update")
 
 console = Console()
 
@@ -2535,3 +2538,68 @@ def skill_install_cmd(
             console.print(f"  Skill ({name}): {path}")
         for w in res.get("warnings") or []:
             console.print(f"[yellow]Примечание:[/yellow] {w}")
+
+
+# ---------------------------------------------------------------------------
+# Updates (GitHub Releases)
+# ---------------------------------------------------------------------------
+
+
+@update_app.command("check")
+def update_check_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    settings = load_settings()
+    info = check_for_updates(settings)
+    if as_json:
+        _emit_json(info)
+        return
+    if not info.get("ok"):
+        console.print(f"[red]{info.get('error')}[/red]")
+        raise typer.Exit(code=1)
+    if info["update_available"]:
+        console.print(
+            f"[green]Доступно обновление:[/green] v{info['current_version']} → [bold]v{info['latest_version']}[/bold]\n"
+            f"Релиз: {info['release_url']}"
+        )
+    else:
+        console.print(f"[green]Установлена актуальная версия:[/green] v{info['current_version']}")
+
+
+@update_app.command("skill")
+def update_skill_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    settings = load_settings()
+    try:
+        res = update_skill_from_github(settings)
+    except UpdateError as exc:
+        if as_json:
+            _emit_json({"ok": False, "status": "error", "message": str(exc)})
+        else:
+            console.print(f"[red]Ошибка обновления скилла:[/red] {exc}")
+        raise typer.Exit(code=1)
+    if as_json:
+        _emit_json(res)
+    else:
+        console.print(f"[green]{res['message']}[/green]")
+
+
+@update_app.command("app")
+def update_app_cmd(
+    no_relaunch: bool = typer.Option(False, "--no-relaunch", help="Не перезапускать CodexManager.app автоматически"),
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    settings = load_settings()
+    try:
+        res = apply_dmg_update(settings, relaunch=not no_relaunch)
+    except UpdateError as exc:
+        if as_json:
+            _emit_json({"ok": False, "status": "error", "message": str(exc)})
+        else:
+            console.print(f"[red]Ошибка обновления приложения:[/red] {exc}")
+        raise typer.Exit(code=1)
+    if as_json:
+        _emit_json(res)
+    else:
+        console.print(f"[green]{res['message']}[/green]")

@@ -13,6 +13,7 @@ import type {
   SetupStatusResponse,
   SwitchResult,
   TwoFAResponse,
+  UpdateCheckResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -271,6 +272,40 @@ export const api = {
     return request('/api/setup/install-skill', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  checkUpdates(force = false): Promise<UpdateCheckResponse> {
+    const qs = force ? '?force=true' : '';
+    return request(`/api/updates/check${qs}`);
+  },
+
+  applyUpdate(payload: {
+    dmg_url?: string | null;
+    relaunch?: boolean;
+  } = {}): Promise<{ ok: boolean; job: JobRecord }> {
+    return request('/api/updates/apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        dmg_url: payload.dmg_url ?? null,
+        relaunch: payload.relaunch !== false,
+      }),
+    });
+  },
+
+  updateSkillFromGitHub(): Promise<{
+    ok: boolean;
+    repo: string;
+    branch: string;
+    source_url: string;
+    updated_skills: Record<string, string>;
+    skipped_dev_symlinks: string[];
+    message: string;
+    status: SetupStatusResponse;
+  }> {
+    return request('/api/updates/skill', {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
 };
