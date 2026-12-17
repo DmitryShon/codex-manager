@@ -101,8 +101,12 @@ def test_backup_roundtrip_exports_everything_and_resets_aliasmode_profiles(tmp_p
     (acc_path / "codex_home" / "auth.json").write_text('{"tokens":{"access_token":"tok1"}}', encoding="utf-8")
     (acc_path / "codex_home" / "installation_id").write_text("inst-uuid-1234", encoding="utf-8")
     (acc_path / "web_session.json").write_text('{"cookies":[]}', encoding="utf-8")
-    # Debug PNG must NOT be exported
+    # Debug PNG and bulky codex-cli cache/plugins/sqlite files must NOT be exported
     (acc_path / "login_debug.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    (acc_path / "codex_home" / "plugins" / "heavy").mkdir(parents=True, exist_ok=True)
+    (acc_path / "codex_home" / "plugins" / "heavy" / "bundle.js").write_bytes(b"x" * 100000)
+    (acc_path / "codex_home" / "models_cache.json").write_text('{"models":[]}', encoding="utf-8")
+    (acc_path / "codex_home" / "logs_2.sqlite").write_bytes(b"SQLite format 3\x00" + b"0" * 4096)
 
     payload = export_backup(src_settings, src_db, include_env=True, include_sessions=True)
     assert payload["schema_version"] == BACKUP_SCHEMA_VERSION
@@ -117,6 +121,9 @@ def test_backup_roundtrip_exports_everything_and_resets_aliasmode_profiles(tmp_p
     assert "codex_home/installation_id" in acc_files
     assert "web_session.json" in acc_files
     assert "login_debug.png" not in acc_files
+    assert "codex_home/models_cache.json" not in acc_files
+    assert "codex_home/logs_2.sqlite" not in acc_files
+    assert not any(k.startswith("codex_home/plugins/") for k in acc_files)
 
     backup_file = write_backup_file(payload, tmp_path / "export.json")
     assert (os.stat(backup_file).st_mode & 0o777) == 0o600

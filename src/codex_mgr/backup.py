@@ -32,6 +32,12 @@ TOP_LEVEL_ACCOUNT_FILES: tuple[str, ...] = (
     "passkey.json",
 )
 
+CODEX_HOME_EXPORTABLE_FILES: tuple[str, ...] = (
+    "auth.json",
+    "installation_id",
+    "config.toml",
+)
+
 IGNORED_FILE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".log", ".tmp"})
 IGNORED_FILENAMES: frozenset[str] = frozenset({".DS_Store"})
 
@@ -108,10 +114,9 @@ def _collect_account_files(settings: Settings, alias: str) -> dict[str, dict[str
 
     codex_home = acc_root / "codex_home"
     if codex_home.is_dir() and not codex_home.is_symlink():
-        for item in sorted(codex_home.rglob("*")):
+        for filename in CODEX_HOME_EXPORTABLE_FILES:
+            item = codex_home / filename
             if item.is_symlink() or not item.is_file():
-                continue
-            if item.name in IGNORED_FILENAMES or item.suffix.lower() in IGNORED_FILE_SUFFIXES:
                 continue
             rel = item.relative_to(acc_root).as_posix()
             collected[rel] = _encode_file(item)
@@ -586,6 +591,11 @@ def import_backup(
                 acc_root = account_dir(settings, alias).resolve()
                 for rel_str, entry in files_in.items():
                     rel = _validate_relative_account_path(rel_str)
+                    # Skip legacy bulky codex-cli cache/plugins/sqlite files from older backups
+                    if rel.parts[0] == "codex_home" and (
+                        len(rel.parts) != 2 or rel.parts[1] not in CODEX_HOME_EXPORTABLE_FILES
+                    ):
+                        continue
                     dest = (acc_root / rel).resolve()
                     try:
                         dest.relative_to(acc_root)

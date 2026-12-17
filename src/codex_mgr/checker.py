@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import select
+import shutil
 import subprocess
 import tempfile
 import time
@@ -601,6 +602,25 @@ def _classify_http_probe_response(
     return _classify_error_fields(p_code, p_msg, p_status, http_retry_after)
 
 
+CODEX_HOME_PRESERVE_FILES: frozenset[str] = frozenset({"auth.json", "installation_id", "config.toml"})
+
+
+def _cleanup_codex_home_ephemeral_cache(codex_home: Path) -> None:
+    """Remove bulky codex-cli runtime artifacts (plugins ~33MB, cache, sqlite logs) while keeping identity/auth files."""
+    if not codex_home.is_dir():
+        return
+    for entry in list(codex_home.iterdir()):
+        if entry.name in CODEX_HOME_PRESERVE_FILES:
+            continue
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+            elif entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+        except Exception:
+            continue
+
+
 def _read_auth_tokens(auth_path: Path) -> dict[str, Any] | None:
     if not auth_path.exists():
         return None
@@ -795,6 +815,7 @@ def probe_jail_via_cli(
                     refreshed_exp_iso = new_exp.isoformat()
             elif codex_home_auth.exists():
                 os.chmod(codex_home_auth, 0o600)
+            _cleanup_codex_home_ephemeral_cache(codex_home)
 
     saw_turn_started = False
     for line in lines:
