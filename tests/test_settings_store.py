@@ -54,3 +54,33 @@ def test_settings_store_validation(tmp_path):
         store.update(auto_jail_check_interval_hours=0)
     with pytest.raises(ValueError):
         store.update(unknown_key=123)
+
+
+def test_settings_store_migrates_legacy_autocheck_default_once(tmp_path):
+    import json
+
+    path = tmp_path / "app_settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "router_port": 18080,
+                "headless_default": False,
+                "isolate_installation_id": True,
+                "auto_check_enabled": False,
+                "auto_check_interval_min": 30,
+                "active_alias": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = SettingsStore(path)
+    migrated = store.load()
+    assert migrated.auto_check_enabled is True
+    assert migrated.auto_check_interval_min == 3
+    assert migrated.router_port == 18080
+
+    # User explicitly disabling auto-check afterwards must stick
+    store.update(auto_check_enabled=False, auto_check_interval_min=30)
+    reloaded = store.load()
+    assert reloaded.auto_check_enabled is False
+    assert reloaded.auto_check_interval_min == 30

@@ -539,18 +539,18 @@ export function AccountsView({
               onClick={onToggleAutoCheck}
               title={
                 overview.settings.auto_check_enabled
-                  ? `Фоновое автообновление лимитов каждые ${overview.settings.auto_check_interval_min} мин (клик — выключить; интервал в Настройках)`
+                  ? `Фоновое автообновление лимитов: все каждые ${overview.settings.auto_check_interval_min} мин, активный каждые 15–45с + сразу после ресета (клик — выключить)`
                   : 'Автообновление лимитов выключено (клик — включить каждые 3 мин)'
               }
               className={`h-7 px-2 rounded-lg border text-[11px] font-mono-num inline-flex items-center gap-1.5 transition-colors ${
                 overview.settings.auto_check_enabled
                   ? 'bg-[#22c58b]/10 hover:bg-[#22c58b]/16 border-[#22c58b]/30 text-[#34d399]'
-                  : 'bg-[#171a21] hover:bg-[#1f242e] border-white/[0.08] text-[#7c8594]'
+                  : 'bg-[#e5a03b]/14 hover:bg-[#e5a03b]/22 border-[#e5a03b]/35 text-[#f0b454]'
               }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  overview.settings.auto_check_enabled ? 'bg-[#22c58b]' : 'bg-[#626b7a]'
+                  overview.settings.auto_check_enabled ? 'bg-[#22c58b] animate-pulse' : 'bg-[#e5a03b]'
                 }`}
               />
               <span>
@@ -688,6 +688,21 @@ export function AccountsView({
             const qWeeklyResetSec = acc.quota_weekly_reset_at
               ? secondsUntilIso(acc.quota_weekly_reset_at, nowMs)
               : 0;
+            const checkedTs = acc.quota_checked_at ? Date.parse(acc.quota_checked_at) : 0;
+            const q5hResetTs = acc.quota_5h_reset_at ? Date.parse(acc.quota_5h_reset_at) : 0;
+            const qWeeklyResetTs = acc.quota_weekly_reset_at
+              ? Date.parse(acc.quota_weekly_reset_at)
+              : 0;
+            const q5hStaleAfterReset =
+              Boolean(acc.quota_5h_reset_at) &&
+              q5hResetSec <= 0 &&
+              (acc.quota_5h_used_pct ?? 0) > 0 &&
+              (!checkedTs || (q5hResetTs > 0 && checkedTs < q5hResetTs));
+            const qWeeklyStaleAfterReset =
+              Boolean(acc.quota_weekly_reset_at) &&
+              qWeeklyResetSec <= 0 &&
+              (acc.quota_weekly_used_pct ?? 0) > 0 &&
+              (!checkedTs || (qWeeklyResetTs > 0 && checkedTs < qWeeklyResetTs));
             const isDeactivated = acc.status === 'deactivated';
             const isCooldownExpired =
               !acc.in_cooldown &&
@@ -790,78 +805,108 @@ export function AccountsView({
                   {/* Column 2: Quotas, Reset Timers & Probe latency */}
                   <div className="space-y-1.5">
                     <div className="grid grid-cols-2 gap-2.5">
-                      <div>
+                      <div
+                        title={
+                          acc.quota_5h_used_pct != null
+                            ? `5h окно: использовано ${Math.round(acc.quota_5h_used_pct)}%, осталось ${Math.max(0, 100 - Math.round(acc.quota_5h_used_pct))}%${
+                                acc.quota_5h_reset_at
+                                  ? ` · Ресет: ${formatDateTimeShort(acc.quota_5h_reset_at)}`
+                                  : ''
+                              }`
+                            : undefined
+                        }
+                      >
                         <div className="flex items-center justify-between text-[10.5px]">
                           <span className="text-[#7c8594]">5h</span>
-                          <span className="font-mono-num text-[#cfd5df]">
-                            {acc.quota_5h_used_pct != null
-                              ? `${Math.round(acc.quota_5h_used_pct)}%`
-                              : '—'}
+                          <span
+                            className={`font-mono-num ${
+                              q5hStaleAfterReset ? 'text-[#7c8594]' : 'text-[#cfd5df]'
+                            }`}
+                          >
+                            {q5hStaleAfterReset
+                              ? '0%*'
+                              : acc.quota_5h_used_pct != null
+                                ? `${Math.round(acc.quota_5h_used_pct)}%`
+                                : '—'}
                           </span>
                         </div>
                         <div className="mt-1 h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
                           <div
                             className={`h-full rounded-full transition-all ${
-                              acc.quota_5h_used_pct != null
-                                ? quotaBarColor(acc.quota_5h_used_pct)
-                                : 'bg-transparent'
+                              q5hStaleAfterReset
+                                ? 'bg-white/[0.15]'
+                                : acc.quota_5h_used_pct != null
+                                  ? quotaBarColor(acc.quota_5h_used_pct)
+                                  : 'bg-transparent'
                             }`}
                             style={{
-                              width: `${Math.max(0, Math.min(100, acc.quota_5h_used_pct ?? 0))}%`,
+                              width: q5hStaleAfterReset
+                                ? '0%'
+                                : `${Math.max(0, Math.min(100, acc.quota_5h_used_pct ?? 0))}%`,
                             }}
                           />
                         </div>
-                        <div
-                          className="mt-0.5 text-[9.5px] font-mono-num text-[#7c8594] truncate"
-                          title={
-                            acc.quota_5h_reset_at
-                              ? `Ресет 5h: ${formatDateTimeShort(acc.quota_5h_reset_at)}`
-                              : undefined
-                          }
-                        >
+                        <div className="mt-0.5 text-[9.5px] font-mono-num text-[#7c8594] truncate">
                           {q5hResetSec > 0 ? (
                             <span>↻ {formatRemainingSeconds(q5hResetSec)}</span>
-                          ) : acc.quota_5h_reset_at ? (
-                            <span className="text-[#34d399]/80">↻ обновлён</span>
+                          ) : q5hStaleAfterReset ? (
+                            <span className="text-[#93c5fd]/80">↻ ждёт чек</span>
                           ) : acc.quota_5h_used_pct === 0 ? (
                             <span className="text-[#626b7a]">не начато</span>
+                          ) : acc.quota_5h_reset_at ? (
+                            <span className="text-[#34d399]/80">↻ обновлён</span>
                           ) : (
                             <span className="text-[#525a68]">—</span>
                           )}
                         </div>
                       </div>
 
-                      <div>
+                      <div
+                        title={
+                          acc.quota_weekly_used_pct != null
+                            ? `Weekly окно: использовано ${Math.round(acc.quota_weekly_used_pct)}%, осталось ${Math.max(0, 100 - Math.round(acc.quota_weekly_used_pct))}%${
+                                acc.quota_weekly_reset_at
+                                  ? ` · Ресет: ${formatDateTimeShort(acc.quota_weekly_reset_at)}`
+                                  : ''
+                              }`
+                            : undefined
+                        }
+                      >
                         <div className="flex items-center justify-between text-[10.5px]">
                           <span className="text-[#7c8594]">Weekly</span>
-                          <span className="font-mono-num text-[#cfd5df]">
-                            {acc.quota_weekly_used_pct != null
-                              ? `${Math.round(acc.quota_weekly_used_pct)}%`
-                              : '—'}
+                          <span
+                            className={`font-mono-num ${
+                              qWeeklyStaleAfterReset ? 'text-[#7c8594]' : 'text-[#cfd5df]'
+                            }`}
+                          >
+                            {qWeeklyStaleAfterReset
+                              ? '0%*'
+                              : acc.quota_weekly_used_pct != null
+                                ? `${Math.round(acc.quota_weekly_used_pct)}%`
+                                : '—'}
                           </span>
                         </div>
                         <div className="mt-1 h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
                           <div
                             className={`h-full rounded-full transition-all ${
-                              acc.quota_weekly_used_pct != null
-                                ? quotaBarColor(acc.quota_weekly_used_pct)
-                                : 'bg-transparent'
+                              qWeeklyStaleAfterReset
+                                ? 'bg-white/[0.15]'
+                                : acc.quota_weekly_used_pct != null
+                                  ? quotaBarColor(acc.quota_weekly_used_pct)
+                                  : 'bg-transparent'
                             }`}
                             style={{
-                              width: `${Math.max(0, Math.min(100, acc.quota_weekly_used_pct ?? 0))}%`,
+                              width: qWeeklyStaleAfterReset
+                                ? '0%'
+                                : `${Math.max(0, Math.min(100, acc.quota_weekly_used_pct ?? 0))}%`,
                             }}
                           />
                         </div>
-                        <div
-                          className="mt-0.5 text-[9.5px] font-mono-num text-[#7c8594] truncate"
-                          title={
-                            acc.quota_weekly_reset_at
-                              ? `Ресет Weekly: ${formatDateTimeShort(acc.quota_weekly_reset_at)}`
-                              : undefined
-                          }
-                        >
+                        <div className="mt-0.5 text-[9.5px] font-mono-num text-[#7c8594] truncate">
                           {qWeeklyResetSec > 0 ? (
                             <span>↻ {formatRemainingSeconds(qWeeklyResetSec)}</span>
+                          ) : qWeeklyStaleAfterReset ? (
+                            <span className="text-[#93c5fd]/80">↻ ждёт чек</span>
                           ) : acc.quota_weekly_reset_at ? (
                             <span className="text-[#34d399]/80">↻ обновлён</span>
                           ) : (

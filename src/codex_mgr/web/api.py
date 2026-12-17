@@ -41,6 +41,7 @@ from codex_mgr.checker import (
     is_capacity_overload_error,
     is_openai_peak_window,
     next_peak_window_utc,
+    quota_updates_from_result,
     warmup_account_http,
 )
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
@@ -70,7 +71,7 @@ from codex_mgr.oauth import (
 from codex_mgr.proxy import ParsedProxy, check_proxy, parse_proxy, scan_proxies
 from codex_mgr.router import InMemoryProxyRouter
 from codex_mgr.settings_store import SettingsStore
-from codex_mgr.switcher import detect_active_alias, launch_codex_app, switch_account
+from codex_mgr.switcher import detect_active_alias, launch_codex_app, switch_account, sync_live_auth_for_alias
 from codex_mgr.totp import build_otpauth_uri, extract_secret, generate_code
 from codex_mgr.web.jobs import JobConflictError, JobContext, JobManager
 
@@ -686,32 +687,38 @@ def _get_update_info(rt: AppRuntime, *, force: bool = False) -> dict[str, Any]:
 
 
 def _quota_updates_from_result(res: CheckResult) -> dict[str, Any]:
-    updates: dict[str, Any] = {}
-    q5h_reset = getattr(res, "quota_5h_reset_at", None)
-    qweekly_reset = getattr(res, "quota_weekly_reset_at", None)
-    if res.plan_type is not None:
-        updates["plan_type"] = res.plan_type
-    if res.quota_5h_used_pct is not None:
-        updates["quota_5h_used_pct"] = res.quota_5h_used_pct
-        updates["quota_5h_reset_at"] = q5h_reset
-    elif q5h_reset is not None:
-        updates["quota_5h_reset_at"] = q5h_reset
-    if res.quota_weekly_used_pct is not None:
-        updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
-        updates["quota_weekly_reset_at"] = qweekly_reset
-    elif qweekly_reset is not None:
-        updates["quota_weekly_reset_at"] = qweekly_reset
-    if (
-        res.plan_type is not None
-        or res.quota_5h_used_pct is not None
-        or res.quota_weekly_used_pct is not None
-    ):
-        updates["quota_checked_at"] = utc_now_iso()
-    return updates
+    return quota_updates_from_result(res, now_iso=utc_now_iso())
 
 
-def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
+ACTIVE_QUOTA_REFRESH_IDLE_SEC = 45.0
+ACTIVE_QUOTA_REFRESH_TRAFFIC_SEC = 15.0
+RESET_RECHECK_COOLDOWN_SEC = 60.0
+
+
+def _sync_active_tokens_if_needed(rt: AppRuntime, alias: str | None = None) -> None:
+    target_alias = alias or detect_active_alias(
+        rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir
+    )
+    if not target_alias:
+        return
+    try:
+        sync_live_auth_for_alias(rt.settings, rt.db, target_alias, codex_dir=rt.codex_dir)
+    except Exception:
+        pass
+
+
+def _run_read_only_auto_check_once(
+    rt: AppRuntime,
+    *,
+    only_aliases: set[str] | None = None,
+) -> int:
+    active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+    if active_alias and (only_aliases is None or active_alias in only_aliases):
+        _sync_active_tokens_if_needed(rt, active_alias)
+
     targets, _ = _select_accounts_for_bulk(rt, include_cooldown=False)
+    if only_aliases is not None:
+        targets = [item for item in targets if item[0]["alias"] in only_aliases]
     if not targets:
         return 0
 
@@ -751,6 +758,26 @@ def _run_read_only_auto_check_once(rt: AppRuntime) -> int:
     return checked
 
 
+def _find_reset_expired_aliases(rt: AppRuntime, now_utc: datetime | None = None) -> set[str]:
+    """Return non-cooldown aliases whose 5h/weekly reset timestamp has passed since last quota_checked_at."""
+    now = now_utc or datetime.now(timezone.utc)
+    due: set[str] = set()
+    for acc in rt.db.list_accounts():
+        if acc.get("status") in ("deactivated", "cooldown", "jailed_403"):
+            continue
+        if rt.db.is_in_cooldown(acc)[0]:
+            continue
+        checked_dt = _parse_iso(acc.get("quota_checked_at"))
+        for reset_field in ("quota_5h_reset_at", "quota_weekly_reset_at"):
+            reset_dt = _parse_iso(acc.get(reset_field))
+            if reset_dt is None or reset_dt > now:
+                continue
+            if checked_dt is None or checked_dt < reset_dt:
+                due.add(str(acc["alias"]))
+                break
+    return due
+
+
 def _latest_real_jail_probe_dt(db: VaultDB) -> datetime | None:
     for ev in db.list_events(limit=200):
         if ev.get("event_type") != "check":
@@ -772,23 +799,69 @@ def _latest_real_jail_probe_dt(db: VaultDB) -> datetime | None:
 async def _auto_check_loop(rt: AppRuntime) -> None:
     # Run an initial read-only quota refresh shortly after startup so limits are fresh right away.
     try:
-        await asyncio.sleep(8.0)
+        await asyncio.sleep(3.0)
     except asyncio.CancelledError:
         return
 
     last_run_monotonic = 0.0
+    last_active_run_monotonic = 0.0
+    last_router_requests = 0
+    last_reset_recheck_by_alias: dict[str, float] = {}
     last_jail_run_monotonic = 0.0
     last_probation_run_monotonic = 0.0
     while True:
         cfg = rt.settings_store.load()
         interval_sec = max(60, int(cfg.auto_check_interval_min) * 60)
         now_m = time.monotonic()
+        did_full_refresh = False
         if cfg.auto_check_enabled and (last_run_monotonic == 0.0 or (now_m - last_run_monotonic) >= interval_sec):
             last_run_monotonic = now_m
+            last_active_run_monotonic = now_m
+            did_full_refresh = True
             try:
                 await asyncio.to_thread(_run_read_only_auto_check_once, rt)
             except Exception:
                 pass
+            if rt.router is not None:
+                try:
+                    last_router_requests = int(rt.router.status().get("stats", {}).get("total_requests", 0))
+                except Exception:
+                    pass
+
+        if cfg.auto_check_enabled and not did_full_refresh:
+            # 1) Immediate recheck for any non-cooldown account whose 5h/weekly reset_at has passed
+            due_reset = _find_reset_expired_aliases(rt)
+            ready_reset = {
+                a for a in due_reset if (now_m - last_reset_recheck_by_alias.get(a, 0.0)) >= RESET_RECHECK_COOLDOWN_SEC
+            }
+            if ready_reset:
+                for a in ready_reset:
+                    last_reset_recheck_by_alias[a] = now_m
+                try:
+                    await asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases=ready_reset)
+                except Exception:
+                    pass
+
+            # 2) Faster read-only quota refresh for the currently active account (45s idle / 15s on traffic)
+            active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+            if active_alias and active_alias not in ready_reset:
+                cur_reqs = last_router_requests
+                if rt.router is not None:
+                    try:
+                        cur_reqs = int(rt.router.status().get("stats", {}).get("total_requests", 0))
+                    except Exception:
+                        pass
+                had_traffic = cur_reqs > last_router_requests
+                active_interval = (
+                    ACTIVE_QUOTA_REFRESH_TRAFFIC_SEC if had_traffic else ACTIVE_QUOTA_REFRESH_IDLE_SEC
+                )
+                if (now_m - last_active_run_monotonic) >= active_interval:
+                    last_active_run_monotonic = now_m
+                    last_router_requests = cur_reqs
+                    try:
+                        await asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases={active_alias})
+                    except Exception:
+                        pass
 
         # Auto-verify probation accounts as soon as OpenAI peak window starts (13:00-02:00 UTC)
         if is_openai_peak_window() and (
@@ -1057,12 +1130,9 @@ def _execute_account_check_job(
                     latest_doc = load_codex_auth_file(acc_path)
                     if latest_doc and isinstance(latest_doc.get("tokens"), dict):
                         tokens = dict(latest_doc["tokens"])
-                if r_res.plan_type is not None and "plan_type" not in updates:
-                    updates["plan_type"] = r_res.plan_type
-                if r_res.quota_5h_used_pct is not None and "quota_5h_used_pct" not in updates:
-                    updates["quota_5h_used_pct"] = r_res.quota_5h_used_pct
-                if r_res.quota_weekly_used_pct is not None and "quota_weekly_used_pct" not in updates:
-                    updates["quota_weekly_used_pct"] = r_res.quota_weekly_used_pct
+                for k, v in _quota_updates_from_result(r_res).items():
+                    if k not in updates:
+                        updates[k] = v
 
                 masked_rp = _mask_proxy_row(rp)
                 reserve_checks.append(

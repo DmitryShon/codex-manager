@@ -30,6 +30,7 @@ from codex_mgr.checker import (
     compute_escalated_cooldown_hours,
     is_capacity_overload_error,
     is_openai_peak_window,
+    quota_updates_from_result,
 )
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
 from codex_mgr.db import VaultDB, utc_now_iso
@@ -1317,13 +1318,7 @@ def acc_onboard(
                 codex_cli_bin=settings.codex_cli_bin,
                 proxy_timezone=proxy_row.get("timezone"),
             )
-            chk_updates: dict[str, Any] = {}
-            if chk.plan_type:
-                chk_updates["plan_type"] = chk.plan_type
-            if chk.quota_5h_used_pct is not None:
-                chk_updates["quota_5h_used_pct"] = chk.quota_5h_used_pct
-            if chk.quota_weekly_used_pct is not None:
-                chk_updates["quota_weekly_used_pct"] = chk.quota_weekly_used_pct
+            chk_updates = quota_updates_from_result(chk, now_iso=utc_now_iso())
             if chk.status == "healthy" and chk.jail_probe_status != "throttled_suspect":
                 chk_updates["status"] = "codex_ready"
             elif chk.status in ("jailed_403", "jailed_timeout", "cooldown") or chk.jail_probe_status == "throttled_suspect":
@@ -1865,18 +1860,11 @@ def acc_check(
         codex_cli_bin=settings.codex_cli_bin,
         proxy_timezone=proxy_row.get("timezone"),
     )
-    updates: dict[str, Any] = {}
+    updates = quota_updates_from_result(res, now_iso=utc_now_iso())
     if res.tokens_refreshed_by_cli:
         refreshed = True
         if res.refreshed_token_expires_at:
             updates["token_expires_at"] = res.refreshed_token_expires_at
-
-    if res.plan_type is not None:
-        updates["plan_type"] = res.plan_type
-    if res.quota_5h_used_pct is not None:
-        updates["quota_5h_used_pct"] = res.quota_5h_used_pct
-    if res.quota_weekly_used_pct is not None:
-        updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
 
     reserve_checks: list[dict[str, Any]] = []
     diagnosis: str | None = None
@@ -1935,12 +1923,9 @@ def acc_check(
                         "raw_error": r_res.raw_error,
                     }
                 )
-                if r_res.plan_type is not None and "plan_type" not in updates:
-                    updates["plan_type"] = r_res.plan_type
-                if r_res.quota_5h_used_pct is not None and "quota_5h_used_pct" not in updates:
-                    updates["quota_5h_used_pct"] = r_res.quota_5h_used_pct
-                if r_res.quota_weekly_used_pct is not None and "quota_weekly_used_pct" not in updates:
-                    updates["quota_weekly_used_pct"] = r_res.quota_weekly_used_pct
+                for k, v in quota_updates_from_result(r_res, now_iso=utc_now_iso()).items():
+                    if k not in updates:
+                        updates[k] = v
                 # Stop checking more reserve proxies only if one proves the account is genuinely fast & healthy
                 reserve_throttled = r_res.jail_probe_status == "throttled_suspect" or (
                     r_res.probe_latency_ms is not None and r_res.probe_latency_ms >= THROTTLE_LATENCY_MS

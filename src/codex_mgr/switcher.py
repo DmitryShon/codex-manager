@@ -488,6 +488,31 @@ def _sync_back_previous_account(
     return True
 
 
+def sync_live_auth_for_alias(
+    settings: Settings,
+    db: VaultDB,
+    alias: str,
+    codex_dir: Path | None = None,
+) -> bool:
+    """Sync fresher tokens from ~/.codex/auth.json back to alias if account_id matches."""
+    cdir = Path(codex_dir) if codex_dir is not None else (Path.home() / ".codex")
+    live_auth = _read_json_safe(cdir / "auth.json")
+    if not live_auth or not isinstance(live_auth.get("tokens"), dict):
+        return False
+    live_tokens = live_auth["tokens"]
+    if not live_tokens.get("access_token") and not live_tokens.get("refresh_token"):
+        return False
+    acc_path = account_dir(settings, alias)
+    stored_doc = load_codex_auth_file(acc_path)
+    stored_tokens = stored_doc.get("tokens") if isinstance(stored_doc, dict) and isinstance(stored_doc.get("tokens"), dict) else {}
+    if (
+        stored_tokens.get("access_token") == live_tokens.get("access_token")
+        and stored_tokens.get("refresh_token") == live_tokens.get("refresh_token")
+    ):
+        return False
+    return _sync_back_previous_account(settings, db, alias, cdir)
+
+
 def _ensure_account_installation_id(
     settings: Settings,
     alias: str,

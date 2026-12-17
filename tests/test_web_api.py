@@ -1075,6 +1075,78 @@ def test_web_api_off_peak_probation_blocks_switch_and_peak_promotes_to_ready(tmp
         assert db.get_account("acc02")["status"] == "codex_ready"
 
 
+def test_find_reset_expired_aliases_and_selective_auto_check(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from codex_mgr.web.api import _find_reset_expired_aliases, _run_read_only_auto_check_once
+
+    settings = _make_settings(tmp_path)
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+    p1 = db.upsert_proxy("http://1.1.1.1:8080", "1.1.1.1", 8080, None, None)
+    db.set_proxy_verdict(p1, "good", "ok")
+    p2 = db.upsert_proxy("http://2.2.2.2:8080", "2.2.2.2", 8080, None, None)
+    db.set_proxy_verdict(p2, "good", "ok")
+
+    now = datetime.now(timezone.utc)
+    past_reset = (now - timedelta(minutes=10)).isoformat()
+    older_checked = (now - timedelta(minutes=30)).isoformat()
+    future_reset = (now + timedelta(hours=2)).isoformat()
+
+    db.create_account("acc01", "a1@example.com", "pw", proxy_id=p1)
+    db.update_account(
+        "acc01",
+        status="codex_ready",
+        quota_5h_used_pct=100.0,
+        quota_5h_reset_at=past_reset,
+        quota_checked_at=older_checked,
+    )
+    save_codex_auth_files(settings.accounts_dir / "acc01", {"access_token": "tok1", "refresh_token": "r1"})
+
+    db.create_account("acc02", "a2@example.com", "pw", proxy_id=p2)
+    db.update_account(
+        "acc02",
+        status="codex_ready",
+        quota_5h_used_pct=40.0,
+        quota_5h_reset_at=future_reset,
+        quota_checked_at=older_checked,
+    )
+    save_codex_auth_files(settings.accounts_dir / "acc02", {"access_token": "tok2", "refresh_token": "r2"})
+
+    called_tokens: list[str] = []
+
+    def fake_check(tokens, proxy_url, **kwargs):
+        called_tokens.append(tokens["access_token"])
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=0.0,
+            quota_weekly_used_pct=20.0,
+            quota_5h_reset_at=None,
+            quota_weekly_reset_at=future_reset,
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_home",
+        enable_router=False,
+        enable_scheduler=False,
+        check_account_fn=fake_check,
+    )
+    rt = app.state.runtime
+
+    due = _find_reset_expired_aliases(rt, now_utc=now)
+    assert due == {"acc01"}
+
+    count = _run_read_only_auto_check_once(rt, only_aliases=due)
+    assert count == 1
+    assert called_tokens == ["tok1"]
+    refreshed = db.get_account("acc01")
+    assert refreshed["quota_5h_used_pct"] == 0.0
+    assert refreshed["quota_5h_reset_at"] is None
+    assert _find_reset_expired_aliases(rt, now_utc=now) == set()
+
+
 
 
 

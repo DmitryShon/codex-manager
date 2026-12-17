@@ -203,14 +203,25 @@ export function App() {
     void loadEvents(eventsAliasFilter).catch(() => {});
   }, [eventsAliasFilter, loadEvents]);
 
-  // Fallback polling every 30s
+  // Fallback polling every 30s + immediate refresh on window focus/wake
   useEffect(() => {
     const id = window.setInterval(() => {
       void loadOverview(false).catch(() => {});
       void loadJobs().catch(() => {});
       if (section === 'proxies') void loadProxies().catch(() => {});
     }, 30000);
-    return () => window.clearInterval(id);
+    const onVisible = () => {
+      if (!document.hidden) {
+        void loadOverview(false).catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
   }, [loadOverview, loadJobs, loadProxies, section]);
 
   // SSE /api/stream with auto-reconnect

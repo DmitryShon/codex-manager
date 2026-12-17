@@ -243,6 +243,36 @@ class CheckResult:
         return asdict(self)
 
 
+def quota_updates_from_result(
+    res: CheckResult,
+    *,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Build normalized DB account quota update fields from a CheckResult."""
+    updates: dict[str, Any] = {}
+    q5h_reset = getattr(res, "quota_5h_reset_at", None)
+    qweekly_reset = getattr(res, "quota_weekly_reset_at", None)
+    if res.plan_type is not None:
+        updates["plan_type"] = res.plan_type
+    if res.quota_5h_used_pct is not None:
+        updates["quota_5h_used_pct"] = res.quota_5h_used_pct
+        updates["quota_5h_reset_at"] = q5h_reset
+    elif q5h_reset is not None:
+        updates["quota_5h_reset_at"] = q5h_reset
+    if res.quota_weekly_used_pct is not None:
+        updates["quota_weekly_used_pct"] = res.quota_weekly_used_pct
+        updates["quota_weekly_reset_at"] = qweekly_reset
+    elif qweekly_reset is not None:
+        updates["quota_weekly_reset_at"] = qweekly_reset
+    if (
+        res.plan_type is not None
+        or res.quota_5h_used_pct is not None
+        or res.quota_weekly_used_pct is not None
+    ):
+        updates["quota_checked_at"] = now_iso or datetime.now(timezone.utc).isoformat()
+    return updates
+
+
 def parse_sse_events(raw_text: str) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     for line in raw_text.splitlines():
@@ -971,14 +1001,44 @@ def check_account_http(
         )
 
     plan_type = u_body.get("plan_type")
-    rate_limit = u_body.get("rate_limit") or {}
-    primary = rate_limit.get("primary_window") or {}
-    secondary = rate_limit.get("secondary_window") or {}
+    rate_limit = u_body.get("rate_limit")
+    rate_limit_dict = rate_limit if isinstance(rate_limit, dict) else {}
+    raw_primary = rate_limit_dict.get("primary_window")
+    raw_secondary = rate_limit_dict.get("secondary_window")
+    primary = raw_primary if isinstance(raw_primary, dict) else {}
+    secondary = raw_secondary if isinstance(raw_secondary, dict) else {}
     q5h = _as_float(primary.get("used_percent"))
     qweekly = _as_float(secondary.get("used_percent"))
     q5h_reset = _parse_window_reset_at(primary)
     qweekly_reset = _parse_window_reset_at(secondary)
+
+    # When OpenAI resets the 5h window and hasn't started a new one yet, primary_window can be null.
+    # Explicitly report 0.0% + no reset timer so stale 100% values in DB get cleared.
+    now_utc = datetime.now(timezone.utc)
+    if (
+        isinstance(rate_limit, dict)
+        and raw_primary is None
+        and rate_limit_dict.get("limit_reached") is not True
+        and rate_limit_dict.get("allowed") is not False
+    ):
+        q5h = 0.0
+        q5h_reset = None
+
+    if q5h == 0.0 and q5h_reset is not None:
+        try:
+            if datetime.fromisoformat(q5h_reset.replace("Z", "+00:00")) <= now_utc:
+                q5h_reset = None
+        except ValueError:
+            pass
+    if qweekly == 0.0 and qweekly_reset is not None:
+        try:
+            if datetime.fromisoformat(qweekly_reset.replace("Z", "+00:00")) <= now_utc:
+                qweekly_reset = None
+        except ValueError:
+            pass
+
     plan_str = str(plan_type) if plan_type is not None else None
+    rate_limit = rate_limit_dict
 
     if not probe_jail:
         return CheckResult(

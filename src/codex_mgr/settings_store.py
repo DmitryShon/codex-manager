@@ -121,16 +121,34 @@ class SettingsStore:
         if active_alias is not None:
             active_alias = str(active_alias).strip() or None
 
-        return AppSettings(
+        auto_check_enabled = _coerce_bool(raw.get("auto_check_enabled"), True)
+        # One-time migration from pre-v2.4.3 default (auto_check_enabled=false, interval=30m,
+        # saved before auto_jail_check_enabled existed) so existing installs get live quota refresh.
+        legacy_autocheck_default = (
+            "auto_jail_check_enabled" not in raw
+            and auto_check_enabled is False
+            and interval == 30
+        )
+        if legacy_autocheck_default:
+            auto_check_enabled = True
+            interval = DEFAULT_AUTO_CHECK_INTERVAL_MIN
+
+        loaded = AppSettings(
             router_port=router_port,
             headless_default=_coerce_bool(raw.get("headless_default"), False),
             isolate_installation_id=_coerce_bool(raw.get("isolate_installation_id"), True),
-            auto_check_enabled=_coerce_bool(raw.get("auto_check_enabled"), True),
+            auto_check_enabled=auto_check_enabled,
             auto_check_interval_min=interval,
             auto_jail_check_enabled=_coerce_bool(raw.get("auto_jail_check_enabled"), True),
             auto_jail_check_interval_hours=jail_interval_hours,
             active_alias=active_alias,
         )
+        if legacy_autocheck_default:
+            try:
+                self.save(loaded)
+            except OSError:
+                pass
+        return loaded
 
     def save(self, settings: AppSettings) -> AppSettings:
         self.path.parent.mkdir(parents=True, exist_ok=True)

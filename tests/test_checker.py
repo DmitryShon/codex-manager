@@ -550,3 +550,38 @@ def test_checker_deep_probe_heavy_payload_queue_wait_and_cli_phase(tmp_path: Pat
     assert res_cli_jail.jail_probe_status == "jailed"
     assert res_cli_jail.cli_probe_status == "jailed"
 
+
+def test_check_account_resets_null_primary_window_and_past_zero_reset():
+    from codex_mgr.checker import quota_updates_from_result
+
+    tokens = {"access_token": _jwt_in(1.0), "account_id": "acc-null-win"}
+
+    def fake_http_null_primary(method, url, headers, body, proxy_url, timeout):
+        assert method == "GET"
+        return (
+            200,
+            {},
+            {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": None,
+                    "secondary_window": {"used_percent": 17, "reset_at": 1893456000},
+                },
+            },
+        )
+
+    res = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=False, http_call=fake_http_null_primary)
+    assert res.status == "healthy"
+    assert res.quota_5h_used_pct == 0.0
+    assert res.quota_5h_reset_at is None
+    assert res.quota_weekly_used_pct == 17.0
+    assert res.quota_weekly_reset_at is not None
+
+    upd = quota_updates_from_result(res, now_iso="2026-12-17T20:00:00+00:00")
+    assert upd["quota_5h_used_pct"] == 0.0
+    assert upd["quota_5h_reset_at"] is None
+    assert upd["quota_weekly_used_pct"] == 17.0
+    assert upd["quota_checked_at"] == "2026-12-17T20:00:00+00:00"
+
