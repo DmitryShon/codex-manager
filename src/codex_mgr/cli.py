@@ -22,9 +22,14 @@ from codex_mgr.browser.aliasmode import AliasModeDriver, AliasModeError, AliasMo
 from codex_mgr.installer import get_setup_status, install_cli_and_skills
 from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, update_skill_from_github
 from codex_mgr.checker import (
+    DEFAULT_PROBE_MODEL,
     THROTTLE_LATENCY_MS,
+    THROTTLE_QUEUE_WAIT_MS,
+    account_needs_peak_verification,
     check_account_http,
+    compute_escalated_cooldown_hours,
     is_capacity_overload_error,
+    is_openai_peak_window,
 )
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
 from codex_mgr.db import VaultDB, utc_now_iso
@@ -1301,12 +1306,16 @@ def acc_onboard(
         if auth_doc and isinstance(auth_doc.get("tokens"), dict):
             tokens = dict(auth_doc["tokens"])
             chk = check_account_http(
-                access_token=str(tokens.get("access_token") or ""),
-                account_id=str(tokens.get("account_id") or "") or None,
-                proxy_url=proxy_row["raw_url"],
+                tokens,
+                proxy_row["raw_url"],
                 probe_jail=True,
+                probe_via="deep",
+                model=DEFAULT_PROBE_MODEL,
                 probe_count=3,
-                reasoning_effort="medium",
+                reasoning="medium",
+                account_dir=acc_path,
+                codex_cli_bin=settings.codex_cli_bin,
+                proxy_timezone=proxy_row.get("timezone"),
             )
             chk_updates: dict[str, Any] = {}
             if chk.plan_type:
@@ -1315,11 +1324,12 @@ def acc_onboard(
                 chk_updates["quota_5h_used_pct"] = chk.quota_5h_used_pct
             if chk.quota_weekly_used_pct is not None:
                 chk_updates["quota_weekly_used_pct"] = chk.quota_weekly_used_pct
-            if chk.status == "healthy":
+            if chk.status == "healthy" and chk.jail_probe_status != "throttled_suspect":
                 chk_updates["status"] = "codex_ready"
-            elif chk.status in ("jailed_403", "jailed_timeout", "cooldown"):
-                chk_updates["status"] = "cooldown"
-                chk_updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+            elif chk.status in ("jailed_403", "jailed_timeout", "cooldown") or chk.jail_probe_status == "throttled_suspect":
+                chk_updates["status"] = "jailed_403"
+                cd_h = compute_escalated_cooldown_hours(db, acc["id"])
+                chk_updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=cd_h)).isoformat()
             if chk_updates:
                 db.update_account(alias, **chk_updates)
             db.log_event(acc["id"], "check", chk.status, {"via": "onboard"})
@@ -1742,9 +1752,9 @@ def acc_change_password(
 @acc_app.command("check")
 def acc_check(
     alias: str = typer.Argument(...),
-    probe_jail: bool = typer.Option(False, "--probe-jail", help="Отправить серию тестовых запросов в codex/responses (fail-fast на первой ошибке)"),
-    via: str = typer.Option("http", "--via", help="Способ проверки --probe-jail: http | cli"),
-    model: str = typer.Option("gpt-6.2-sol", "--model", help="Модель для --probe-jail"),
+    probe_jail: bool = typer.Option(False, "--probe-jail", help="Отправить серию реалистичных запросов в codex/responses (fail-fast на первой ошибке/троттлинге)"),
+    via: str = typer.Option("deep", "--via", help="Способ проверки --probe-jail: deep (HTTP heavy + codex-cli) | http | cli"),
+    model: str = typer.Option(DEFAULT_PROBE_MODEL, "--model", help="Модель для --probe-jail"),
     probe_count: int = typer.Option(
         3,
         "--probe-count",
@@ -1774,8 +1784,8 @@ def acc_check(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     via_norm = via.strip().lower()
-    if via_norm not in ("http", "cli"):
-        msg = f"Неверный --via '{via}'. Допустимые значения: http, cli."
+    if via_norm not in ("http", "cli", "deep"):
+        msg = f"Неверный --via '{via}'. Допустимые значения: deep, http, cli."
         if as_json:
             _emit_json({"ok": False, "status": "error", "message": msg})
         else:
@@ -1990,22 +2000,48 @@ def acc_check(
             else:
                 diagnosis = "inconclusive_reserve_errors"
 
-    if effective_status == "healthy" and res.jail_probe_status == "throttled_suspect" and diagnosis is None:
-        if (proxy_row.get("openai_latency_ms") or 0) < 1500:
+    if effective_status == "healthy" and res.jail_probe_status == "throttled_suspect" and diagnosis in (None, "no_free_reserve_proxies"):
+        proxy_lat = proxy_row.get("openai_latency_ms")
+        qwaits = getattr(res, "probe_queue_waits_ms", None) or []
+        server_queue_throttled = any(q >= THROTTLE_QUEUE_WAIT_MS for q in qwaits)
+        if server_queue_throttled or (proxy_lat is not None and proxy_lat < 1500):
+            diagnosis = "account_capacity_jail"
+            effective_status = "jailed_403"
+        else:
             diagnosis = "suspected_capacity_throttle"
 
+    peak_val = getattr(res, "peak_window", None)
+    peak_now = peak_val if peak_val is not None else is_openai_peak_window()
+    if (
+        probe_jail
+        and effective_status == "healthy"
+        and res.jail_probe_status == "ok"
+        and not peak_now
+        and account_needs_peak_verification(db, acc)
+    ):
+        effective_status = "probation"
+        diagnosis = "off_peak_probation"
+
+    applied_cooldown_hours: int | None = None
     if effective_status == "healthy":
         updates["status"] = "codex_ready"
+        updates["cooldown_until"] = None
+    elif effective_status == "probation":
+        updates["status"] = "probation"
         updates["cooldown_until"] = None
     elif effective_status == "session_expired":
         updates["status"] = "session_expired"
     elif effective_status == "jailed_403":
         updates["status"] = "jailed_403"
-        # Confirmed account_capacity_jail always gets a full 24h quarantine, not a 6-minute retry-after!
+        escalated_hours = compute_escalated_cooldown_hours(db, acc["id"])
         if diagnosis == "account_capacity_jail":
-            cd_seconds = 24 * 3600
+            cd_seconds = escalated_hours * 3600
         else:
-            cd_seconds = effective_retry_after if (effective_retry_after and effective_retry_after > 60) else 24 * 3600
+            cd_seconds = max(
+                escalated_hours * 3600,
+                int(effective_retry_after) if (effective_retry_after and effective_retry_after > 60) else 0,
+            )
+        applied_cooldown_hours = max(1, round(cd_seconds / 3600))
         updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
 
     if updates:
@@ -2013,17 +2049,21 @@ def acc_check(
 
     log_payload = {
         **res.to_dict(),
+        "peak_window": peak_now,
         "diagnosis": diagnosis,
+        "cooldown_hours": applied_cooldown_hours,
         "reserve_checks": reserve_checks,
         "aliasmode_updated": swap_aliasmode_updated,
         "warning": swap_warning,
     }
     db.log_event(acc["id"], "check", effective_status, log_payload)
     payload: dict[str, Any] = {
-        "ok": effective_status == "healthy",
+        "ok": effective_status in ("healthy", "probation"),
         "account": alias,
         "refreshed": refreshed,
         **res.to_dict(),
+        "peak_window": peak_now,
+        "cooldown_hours": applied_cooldown_hours,
         "status": effective_status,
     }
     if diagnosis is not None:

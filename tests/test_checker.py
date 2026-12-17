@@ -426,3 +426,127 @@ def test_is_throttled_latencies_requires_at_least_two_slow_probes():
     assert is_throttled_latencies([9100]) is False
     assert is_throttled_latencies([9100, 1400]) is False
     assert is_throttled_latencies([5200, 6100]) is True
+    # Two slow probes out of three must still be flagged (old min() check missed this!)
+    assert is_throttled_latencies([4100, 6100, 6400]) is True
+    # Pure server-side queue_wait >= 4000ms x2 flags throttling even if total threshold is higher
+    assert is_throttled_latencies([4400, 4600], threshold_ms=6000, queue_waits=[4100, 4300]) is True
+
+
+def test_checker_deep_probe_heavy_payload_queue_wait_and_cli_phase(tmp_path: Path):
+    from datetime import datetime, timezone
+    from codex_mgr.checker import DEFAULT_PROBE_MODEL, is_openai_peak_window, next_peak_window_utc
+
+    # Peak window helper: 13:00-02:00 UTC is peak, 02:00-13:00 UTC is off-peak
+    assert is_openai_peak_window(datetime(2026, 12, 17, 14, 0, tzinfo=timezone.utc)) is True
+    assert is_openai_peak_window(datetime(2026, 12, 17, 1, 30, tzinfo=timezone.utc)) is True
+    assert is_openai_peak_window(datetime(2026, 12, 17, 10, 42, tzinfo=timezone.utc)) is False
+    assert next_peak_window_utc(datetime(2026, 12, 17, 10, 42, tzinfo=timezone.utc)).hour == 13
+
+    acc_dir = tmp_path / "data" / "accounts" / "acc_deep"
+    tokens = {"access_token": _jwt_in(100), "refresh_token": "rt_deep", "account_id": "acct_deep"}
+    save_codex_auth_files(acc_dir, tokens)
+
+    sse_ok = 'data: {"type":"response.created"}\ndata: {"type":"response.output_text.done","text":"42"}\n'
+    captured_bodies = []
+
+    def fake_http_ok(method, url, headers, json_body, proxy_url, timeout):
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus", "rate_limit": {"allowed": True, "limit_reached": False}}
+        captured_bodies.append(json_body)
+        return (
+            200,
+            {"content-type": "text/event-stream"},
+            {"raw_text": sse_ok, "is_sse": True, "_timings": {"queue_wait_ms": 1200, "total_ms": 2300}},
+        )
+
+    cli_calls = 0
+
+    def fake_cli_ok(cmd, env, timeout):
+        nonlocal cli_calls
+        cli_calls += 1
+        assert DEFAULT_PROBE_MODEL in cmd
+        return (
+            [
+                '{"type":"turn.started"}',
+                '{"type":"item.completed","item":{"type":"agent_message","text":"20"}}',
+            ],
+            False,
+        )
+
+    res = check_account_http(
+        tokens,
+        "http://1.2.3.4:8080",
+        probe_jail=True,
+        probe_via="deep",
+        account_dir=acc_dir,
+        http_call=fake_http_ok,
+        cli_runner=fake_cli_ok,
+    )
+    assert res.status == "healthy"
+    assert res.jail_probe_status == "ok"
+    assert res.probe_mode == "deep"
+    assert res.probe_model == DEFAULT_PROBE_MODEL
+    assert res.cli_probe_status == "ok"
+    assert cli_calls == 2
+    assert len(captured_bodies) == 3
+    # Heavy Codex payload includes realistic code context and tools
+    assert captured_bodies[0]["model"] == DEFAULT_PROBE_MODEL
+    assert "tools" in captured_bodies[0] and len(captured_bodies[0]["tools"]) >= 2
+    assert len(captured_bodies[0]["input"][0]["content"][0]["text"]) > 2000
+
+    # Early Circuit Breaker on queue_wait throttling: stops at attempt 2 without running CLI phase!
+    throttled_http_calls = 0
+    cli_called_on_throttle = False
+
+    def fake_http_throttled(method, url, headers, json_body, proxy_url, timeout):
+        nonlocal throttled_http_calls
+        if "wham/usage" in url:
+            return 200, {}, {"plan_type": "plus"}
+        throttled_http_calls += 1
+        return (
+            200,
+            {"content-type": "text/event-stream"},
+            {"raw_text": sse_ok, "is_sse": True, "_timings": {"queue_wait_ms": 5800, "total_ms": 6900}},
+        )
+
+    def fake_cli_should_not_run(cmd, env, timeout):
+        nonlocal cli_called_on_throttle
+        cli_called_on_throttle = True
+        return [], False
+
+    res_th = check_account_http(
+        tokens,
+        "http://1.2.3.4:8080",
+        probe_jail=True,
+        probe_via="deep",
+        account_dir=acc_dir,
+        http_call=fake_http_throttled,
+        cli_runner=fake_cli_should_not_run,
+    )
+    assert res_th.jail_probe_status == "throttled_suspect"
+    assert throttled_http_calls == 2  # Fail-fast after 2 throttled probes
+    assert cli_called_on_throttle is False
+
+    # Deep probe catches CLI-only capacity jail in Phase 2
+    def fake_cli_jailed(cmd, env, timeout):
+        return (
+            [
+                '{"type":"turn.started"}',
+                '{"type":"error","message":"Selected model is at capacity. Please try a different model."}',
+            ],
+            False,
+        )
+
+    res_cli_jail = check_account_http(
+        tokens,
+        "http://1.2.3.4:8080",
+        probe_jail=True,
+        probe_via="deep",
+        account_dir=acc_dir,
+        http_call=fake_http_ok,
+        cli_runner=fake_cli_jailed,
+    )
+    assert res_cli_jail.status == "jailed_403"
+    assert res_cli_jail.jail_probe_status == "jailed"
+    assert res_cli_jail.cli_probe_status == "jailed"
+

@@ -974,24 +974,106 @@ def test_escalated_cooldown_hours_doubles_and_resets_after_clean_healthy(tmp_pat
     assert acc is not None
     acc_id = acc["id"]
 
-    # First jail -> 24h
-    assert _compute_escalated_cooldown_hours(db, acc_id) == 24
-
-    # After 24h cooldown without clean healthy -> 48h
-    db.log_event(acc_id, "logout_all", "ok", {"cooldown_hours": 24})
+    # First jail -> 48h
     assert _compute_escalated_cooldown_hours(db, acc_id) == 48
 
-    # After 48h jail -> 96h
-    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 48})
+    # After 48h cooldown without peak-verified healthy -> 96h
+    db.log_event(acc_id, "logout_all", "ok", {"cooldown_hours": 48})
     assert _compute_escalated_cooldown_hours(db, acc_id) == 96
 
-    # After 96h jail -> 168h (cap)
+    # Off-peak healthy pass must NOT reset escalation streak!
+    db.log_event(acc_id, "check", "healthy", {"jail_probe_status": "ok", "peak_window": False})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 96
+
+    # After 96h jail -> 168h
     db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 96})
     assert _compute_escalated_cooldown_hours(db, acc_id) == 168
 
-    # Clean healthy jail probe resets escalation back to 24h
-    db.log_event(acc_id, "check", "healthy", {"jail_probe_status": "ok"})
-    assert _compute_escalated_cooldown_hours(db, acc_id) == 24
+    # After 168h jail -> 336h (cap)
+    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 168})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 336
+
+    # Peak-verified clean healthy jail probe resets escalation back to 48h
+    db.log_event(acc_id, "check", "healthy", {"jail_probe_status": "ok", "peak_window": True})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 48
+
+
+def test_web_api_off_peak_probation_blocks_switch_and_peak_promotes_to_ready(tmp_path: Path):
+    from codex_mgr.checker import CheckResult
+
+    settings = _make_settings(tmp_path / "probation_flow")
+    db = _seed_db(settings)
+    # Mark acc02 as recovering from jail (expired cooldown)
+    db.update_account("acc02", status="jailed_403", cooldown_until=None)
+
+    phase = {"peak": False}
+
+    def _fake_check(tokens, proxy_url, **kwargs):
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=0.0,
+            quota_weekly_used_pct=0.0,
+            jail_probe_status="ok",
+            probe_via=kwargs.get("probe_via", "deep"),
+            probe_attempts=5,
+            probe_latency_ms=1900,
+            probe_latencies_ms=[2100, 1850, 1900],
+            probe_queue_waits_ms=[1100, 1050, 1080],
+            probe_model="gpt-6.3-astra",
+            probe_mode="deep",
+            cli_probe_status="ok",
+            peak_window=phase["peak"],
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+        aliasmode_health_fn=lambda: True,
+        check_account_fn=_fake_check,
+    )
+    with TestClient(app) as client:
+        # 1. Off-peak probe on recovering account -> status becomes "probation" (NOT codex_ready!)
+        r1 = client.post("/api/accounts/acc02/action/probe-jail", json={"via": "deep"}).json()
+        job_id = r1["job"]["id"]
+        deadline = time.monotonic() + 5.0
+        final1 = None
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/jobs/{job_id}").json()["job"]
+            if j["status"] in ("ok", "error"):
+                final1 = j
+                break
+            time.sleep(0.05)
+        assert final1 is not None and final1["status"] == "ok"
+        assert final1["result"]["effective_status"] == "probation"
+        assert final1["result"]["diagnosis"] == "off_peak_probation"
+        assert db.get_account("acc02")["status"] == "probation"
+
+        # 2. Switch without force must warn and block accidental entry into probation account
+        sw = client.post("/api/accounts/acc02/switch", json={"force": False}).json()
+        assert sw["ok"] is False
+        assert sw["status"] == "needs_confirm"
+        assert sw["warning_reason"] == "probation"
+
+        # 3. Once peak window starts, Deep Probe promotes probation -> codex_ready
+        phase["peak"] = True
+        r2 = client.post("/api/accounts/acc02/action/probe-jail", json={"via": "deep"}).json()
+        job_id2 = r2["job"]["id"]
+        deadline = time.monotonic() + 5.0
+        final2 = None
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/jobs/{job_id2}").json()["job"]
+            if j["status"] in ("ok", "error"):
+                final2 = j
+                break
+            time.sleep(0.05)
+        assert final2 is not None and final2["status"] == "ok"
+        assert final2["result"]["effective_status"] == "healthy"
+        assert db.get_account("acc02")["status"] == "codex_ready"
+
 
 
 

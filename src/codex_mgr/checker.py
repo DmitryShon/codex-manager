@@ -22,13 +22,51 @@ from codex_mgr.oauth import (
 
 WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
-DEFAULT_PROBE_MODEL = "gpt-6.2-sol"
+DEFAULT_PROBE_MODEL = "gpt-6.3-astra"
+DEFAULT_PROBE_USER_AGENT = "codex_cli_rs/0.177.4 (Mac OS 15.0; arm64)"
 DEFAULT_PROBE_COUNT = 3
+DEFAULT_DEEP_CLI_PROBE_COUNT = 2
 DEFAULT_PROBE_DELAY_SEC = 1.5
 DEFAULT_PROBE_REASONING = "medium"
 VALID_REASONING_EFFORTS = ("none", "low", "medium", "high")
 CLI_MIN_JWT_REMAINING_SEC = 300  # Do not launch CLI if token expires in <5m (avoid silent refresh)
-THROTTLE_LATENCY_MS = 4500  # Healthy ping ~1.2-1.5s; capacity-jail throttle holds requests ~5.5-8s
+# Calibrated on real gpt-6.3-astra measurements:
+# Healthy account: queue_wait ~1.0-1.8s, HTTP total ~2.2-3.2s, CLI ~2.5-4.5s.
+# Capacity-jailed account: queue_wait ~5.5-8.5s, HTTP total ~6.5-9.5s, CLI ~9.0-12s or server_is_overloaded.
+THROTTLE_LATENCY_MS = 5000
+THROTTLE_QUEUE_WAIT_MS = 4000
+SEVERE_LATENCY_MS = 6500
+SEVERE_QUEUE_WAIT_MS = 5500
+CLI_THROTTLE_LATENCY_MS = 6500
+PEAK_WINDOW_START_UTC_HOUR = 13  # 13:00 UTC = 16:00 MSK = 08:00 EST
+PEAK_WINDOW_END_UTC_HOUR = 2  # 02:00 UTC = 05:00 MSK = 21:00 EST
+ESCALATION_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (48, 96, 168, 336)
+
+
+def is_openai_peak_window(now_utc: datetime | None = None) -> bool:
+    """Return True during OpenAI US/EU peak load hours (13:00-02:00 UTC / 16:00-05:00 MSK).
+
+    During off-peak hours (02:00-13:00 UTC), capacity-jailed accounts in the low-priority
+    bucket can slip through with fast 1.3-1.6s responses and fail again as soon as peak starts.
+    """
+    dt = now_utc or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.hour >= PEAK_WINDOW_START_UTC_HOUR or dt.hour < PEAK_WINDOW_END_UTC_HOUR
+
+
+def next_peak_window_utc(now_utc: datetime | None = None) -> datetime:
+    """Return the start of the current or next UTC peak window."""
+    dt = now_utc or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    if is_openai_peak_window(dt):
+        return dt
+    return dt.replace(hour=PEAK_WINDOW_START_UTC_HOUR, minute=0, second=0, microsecond=0)
 
 
 def is_capacity_overload_error(raw_error: str | None) -> bool:
@@ -46,11 +84,122 @@ def is_capacity_overload_error(raw_error: str | None) -> bool:
     )
 
 
-def is_throttled_latencies(latencies: list[int] | None, threshold_ms: int = THROTTLE_LATENCY_MS) -> bool:
-    # Require at least 2 consecutive slow probes to avoid false positives from a single cold/slow request.
+def is_throttled_latencies(
+    latencies: list[int] | None,
+    threshold_ms: int = THROTTLE_LATENCY_MS,
+    *,
+    queue_waits: list[int] | None = None,
+    queue_threshold_ms: int = THROTTLE_QUEUE_WAIT_MS,
+) -> bool:
+    """Detect sustained OpenAI capacity-jail throttling.
+
+    Requires at least 2 slow measurements (either total latency >= threshold_ms
+    or server-side SSE queue wait >= queue_threshold_ms) to avoid false positives
+    from a single cold connection or transient network hiccup, without letting
+    one marginally faster probe hide two jailed probes.
+    """
+    if queue_waits and len(queue_waits) >= 2:
+        slow_q = sum(1 for q in queue_waits if q >= queue_threshold_ms)
+        if slow_q >= 2:
+            return True
     if not latencies or len(latencies) < 2:
         return False
-    return min(latencies) >= threshold_ms
+    slow_total = sum(1 for lat in latencies if lat >= threshold_ms)
+    return slow_total >= 2
+
+
+def _build_realistic_probe_body(
+    model: str,
+    reasoning_norm: str,
+    attempt: int,
+    *,
+    heavy: bool = True,
+) -> dict[str, Any]:
+    if not heavy:
+        body: dict[str, Any] = {
+            "model": model,
+            "instructions": "You are a concise coding assistant. Reply with code only.",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"Write a 1-line python lambda that returns x + {attempt}.",
+                        }
+                    ],
+                }
+            ],
+            "store": False,
+            "stream": True,
+        }
+        if reasoning_norm != "none":
+            body["reasoning"] = {"effort": reasoning_norm}
+        return body
+
+    # Realistic Codex-like request: ~4KB unique Python module + tool schemas.
+    # Avoids prompt-cache hits and exercises the same capacity/priority bucket as Codex Desktop.
+    nonce = (int(time.time()) % 997) + attempt * 13
+    code_lines = [
+        f"def transform_{i}(x: int, y: int) -> int:\n    return ((x + {nonce}) * {i + 1} + y) % 997"
+        for i in range(60)
+    ]
+    target_idx = (attempt * 7) % 50 + 5
+    code_blob = "\n".join(code_lines)
+    tools = [
+        {
+            "type": "function",
+            "name": "exec_command",
+            "description": "Runs a shell command in the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string"},
+                    "workdir": {"type": "string"},
+                },
+                "required": ["cmd"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "apply_patch",
+            "description": "Applies a unified patch to files in the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "patch": {"type": "string"},
+                },
+                "required": ["patch"],
+            },
+        },
+    ]
+    body = {
+        "model": model,
+        "instructions": (
+            "You are Codex, a coding agent. Analyze the code below and reply with only "
+            "the computed integer result. Do not call any tools."
+        ),
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            f"Compute transform_{target_idx}(2, 3) from this module and reply with the integer only:\n"
+                            f"```python\n{code_blob}\n```"
+                        ),
+                    }
+                ],
+            }
+        ],
+        "tools": tools,
+        "store": False,
+        "stream": True,
+    }
+    if reasoning_norm != "none":
+        body["reasoning"] = {"effort": reasoning_norm}
+    return body
 
 HttpCallFn = Callable[
     [str, str, dict[str, str], dict[str, Any] | None, str, float],
@@ -78,6 +227,12 @@ class CheckResult:
     probe_attempts: int = 0
     probe_latency_ms: int | None = None
     probe_latencies_ms: list[int] | None = None
+    probe_queue_waits_ms: list[int] | None = None
+    probe_model: str | None = None
+    probe_mode: str = "standard"  # standard | deep | warmup
+    cli_latencies_ms: list[int] | None = None
+    cli_probe_status: str | None = None
+    peak_window: bool | None = None
     retry_after_sec: int | None = None
     raw_error: str | None = None
     tokens_refreshed_by_cli: bool = False
@@ -135,6 +290,7 @@ def _default_http_call(
     with curl_requests.Session(impersonate="chrome") as session:
         session.trust_env = False
         if want_sse:
+            t_start = time.monotonic()
             resp = session.request(
                 method=method.upper(),
                 url=url,
@@ -144,6 +300,7 @@ def _default_http_call(
                 timeout=timeout,
                 stream=True,
             )
+            ttfb_ms = int((time.monotonic() - t_start) * 1000)
             status_code = int(resp.status_code)
             resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
             ctype = resp_headers.get("content-type", "").lower()
@@ -160,7 +317,9 @@ def _default_http_call(
 
             collected: list[str] = []
             sse_timed_out = False
-            deadline = time.monotonic() + timeout
+            created_ms: int | None = None
+            first_delta_ms: int | None = None
+            deadline = t_start + timeout
             try:
                 for raw_line in resp.iter_lines():
                     if isinstance(raw_line, bytes):
@@ -174,8 +333,17 @@ def _default_http_call(
                         if payload and payload != "[DONE]":
                             try:
                                 ev = json.loads(payload)
-                                if isinstance(ev, dict) and _is_terminal_sse_event(ev):
-                                    break
+                                if isinstance(ev, dict):
+                                    ev_type = str(ev.get("type") or "")
+                                    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+                                    if created_ms is None and ev_type in ("response.created", "response.in_progress"):
+                                        created_ms = elapsed_ms
+                                    if first_delta_ms is None and (
+                                        "delta" in ev_type or ev_type == "response.output_text.done"
+                                    ):
+                                        first_delta_ms = elapsed_ms
+                                    if _is_terminal_sse_event(ev):
+                                        break
                             except Exception:
                                 pass
                     if time.monotonic() >= deadline:
@@ -192,9 +360,23 @@ def _default_http_call(
                 except Exception:
                     pass
 
+            total_ms = int((time.monotonic() - t_start) * 1000)
+            queue_wait_ms: int | None = None
+            if created_ms is not None and first_delta_ms is not None:
+                queue_wait_ms = max(0, first_delta_ms - created_ms)
+            elif created_ms is not None:
+                queue_wait_ms = max(0, total_ms - created_ms)
+            timings = {
+                "ttfb_ms": ttfb_ms,
+                "created_ms": created_ms,
+                "first_delta_ms": first_delta_ms,
+                "queue_wait_ms": queue_wait_ms,
+                "total_ms": total_ms,
+            }
+
             joined = "\n".join(collected)
             if not joined.strip() and not sse_timed_out:
-                return status_code, resp_headers, {"raw_text": "", "is_sse": True}
+                return status_code, resp_headers, {"raw_text": "", "is_sse": True, "_timings": timings}
             # Fallback to JSON if server returned plain JSON despite text/event-stream Accept
             if "text/event-stream" not in ctype and not any(
                 ln.strip().startswith("data:") for ln in collected
@@ -212,6 +394,7 @@ def _default_http_call(
                     "raw_text": joined[:32768],
                     "is_sse": True,
                     "sse_timed_out": sse_timed_out,
+                    "_timings": timings,
                 },
             )
 
@@ -673,18 +856,22 @@ def check_account_http(
     account_dir: Path | None = None,
     codex_cli_bin: str = DEFAULT_CODEX_CLI_BIN,
     cli_runner: CliRunnerFn | None = None,
-    probe_timeout: float = 20.0,
+    probe_timeout: float = 25.0,
     proxy_timezone: str | None = None,
+    heavy_probe: bool = True,
+    cli_probe_count: int = DEFAULT_DEEP_CLI_PROBE_COUNT,
 ) -> CheckResult:
     if not proxy_url or not proxy_url.strip():
         raise ValueError("Proxy URL is required for check_account_http (fail-closed)")
-    if probe_via not in ("http", "cli"):
-        raise ValueError(f"Unsupported probe_via={probe_via!r}; expected 'http' or 'cli'")
+    if probe_via not in ("http", "cli", "deep"):
+        raise ValueError(f"Unsupported probe_via={probe_via!r}; expected 'http', 'cli', or 'deep'")
     reasoning_norm = (reasoning or DEFAULT_PROBE_REASONING).strip().lower()
     if reasoning_norm not in VALID_REASONING_EFFORTS:
         raise ValueError(f"Unsupported reasoning={reasoning!r}; expected one of {VALID_REASONING_EFFORTS}")
     if probe_count < 1 or probe_count > 5:
         raise ValueError(f"probe_count must be between 1 and 5, got {probe_count}")
+    if cli_probe_count < 1 or cli_probe_count > 5:
+        raise ValueError(f"cli_probe_count must be between 1 and 5, got {cli_probe_count}")
 
     access_token = str(tokens.get("access_token") or "").strip()
     if not access_token:
@@ -712,7 +899,7 @@ def check_account_http(
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Accept": "application/json",
-        "User-Agent": "codex_cli_rs/0.1.0",
+        "User-Agent": DEFAULT_PROBE_USER_AGENT,
         "originator": "codex_cli_rs",
     }
     if account_id:
@@ -785,6 +972,8 @@ def check_account_http(
             probe_via=probe_via,
         )
 
+    peak_now = is_openai_peak_window()
+
     # If usage endpoint already reports quota exhausted, do not waste a model probe
     if rate_limit.get("limit_reached") is True or rate_limit.get("allowed") is False:
         return CheckResult(
@@ -797,6 +986,8 @@ def check_account_http(
             token_hours_left=token_hours_left,
             jail_probe_status="skipped_quota_exhausted",
             probe_via=probe_via,
+            probe_model=model,
+            peak_window=peak_now,
             raw_error="usage_limit_reached",
         )
 
@@ -843,8 +1034,11 @@ def check_account_http(
             # Fail-fast Circuit Breaker: stop immediately on first non-healthy result (0 retries)
             if status != "healthy":
                 break
+            if is_throttled_latencies(latencies, threshold_ms=CLI_THROTTLE_LATENCY_MS):
+                jail_st = "throttled_suspect"
+                break
 
-        if status == "healthy" and is_throttled_latencies(latencies):
+        if status == "healthy" and is_throttled_latencies(latencies, threshold_ms=CLI_THROTTLE_LATENCY_MS):
             jail_st = "throttled_suspect"
 
         return CheckResult(
@@ -860,6 +1054,11 @@ def check_account_http(
             probe_attempts=len(latencies),
             probe_latency_ms=latencies[-1] if latencies else None,
             probe_latencies_ms=latencies,
+            probe_model=model,
+            probe_mode="standard",
+            cli_latencies_ms=latencies,
+            cli_probe_status=jail_st,
+            peak_window=peak_now,
             retry_after_sec=retry_after,
             raw_error=raw_err,
             tokens_refreshed_by_cli=any_refreshed,
@@ -872,30 +1071,19 @@ def check_account_http(
     probe_headers["OpenAI-Beta"] = "responses=experimental"
 
     latencies_http: list[int] = []
+    queue_waits_http: list[int] = []
     status, jail_st, retry_after, raw_err = "error", "error", None, None
+    probe_mode = "deep" if probe_via == "deep" else ("standard" if heavy_probe else "warmup")
 
     for attempt in range(1, probe_count + 1):
         if attempt > 1 and effective_delay > 0:
             time.sleep(effective_delay)
-        probe_body: dict[str, Any] = {
-            "model": model,
-            "instructions": "You are a concise coding assistant. Reply with code only.",
-            "input": [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": f"Write a 1-line python lambda that returns x + {attempt}.",
-                        }
-                    ],
-                }
-            ],
-            "store": False,
-            "stream": True,
-        }
-        if reasoning_norm != "none":
-            probe_body["reasoning"] = {"effort": reasoning_norm}
+        probe_body = _build_realistic_probe_body(
+            model,
+            reasoning_norm,
+            attempt,
+            heavy=heavy_probe,
+        )
 
         t0 = time.monotonic()
         try:
@@ -918,21 +1106,81 @@ def check_account_http(
                 quota_weekly_reset_at=qweekly_reset,
                 token_hours_left=token_hours_left,
                 jail_probe_status="error",
-                probe_via="http",
+                probe_via=probe_via,
                 probe_attempts=len(latencies_http),
                 probe_latency_ms=latencies_http[-1],
                 probe_latencies_ms=latencies_http,
+                probe_queue_waits_ms=queue_waits_http or None,
+                probe_model=model,
+                probe_mode=probe_mode,
+                peak_window=peak_now,
                 raw_error=f"probe_request_error:{type(exc).__name__}",
             )
 
-        latencies_http.append(int((time.monotonic() - t0) * 1000))
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        latencies_http.append(elapsed_ms)
+        timings = p_body.get("_timings") if isinstance(p_body, dict) else None
+        if isinstance(timings, dict) and isinstance(timings.get("queue_wait_ms"), (int, float)):
+            queue_waits_http.append(int(timings["queue_wait_ms"]))
+
         status, jail_st, retry_after, raw_err = _classify_http_probe_response(p_status, p_headers, p_body)
         # Fail-fast Circuit Breaker: stop immediately on first non-healthy result (0 retries)
         if status != "healthy":
             break
+        # Early Circuit Breaker on confirmed throttle (avoid leaving extra requests on a jailed account)
+        if is_throttled_latencies(latencies_http, queue_waits=queue_waits_http or None):
+            jail_st = "throttled_suspect"
+            break
 
-    if status == "healthy" and is_throttled_latencies(latencies_http):
+    if status == "healthy" and is_throttled_latencies(latencies_http, queue_waits=queue_waits_http or None):
         jail_st = "throttled_suspect"
+
+    # Phase 2 for `probe_via == "deep"`: verify real codex-cli WebSocket transport & permanent CODEX_HOME
+    cli_latencies: list[int] | None = None
+    cli_status_label: str | None = None
+    any_refreshed = False
+    latest_exp_iso: str | None = None
+
+    if probe_via == "deep" and status == "healthy" and jail_st != "throttled_suspect":
+        can_run_cli = account_dir is not None and (cli_runner is not None or Path(codex_cli_bin).exists())
+        if not can_run_cli:
+            cli_status_label = "skipped_cli_missing"
+        else:
+            assert account_dir is not None
+            cli_latencies = []
+            current_tokens = dict(tokens)
+            for c_attempt in range(1, cli_probe_count + 1):
+                if effective_delay > 0:
+                    time.sleep(effective_delay)
+                t0 = time.monotonic()
+                c_status, c_jail, c_retry, c_err, c_refreshed, c_exp = probe_jail_via_cli(
+                    tokens=current_tokens,
+                    proxy_url=proxy_url,
+                    account_dir=account_dir,
+                    model=model,
+                    reasoning=reasoning_norm,
+                    codex_cli_bin=codex_cli_bin,
+                    timeout=max(probe_timeout, 30.0),
+                    cli_runner=cli_runner,
+                    prompt_text=f"Reply with just the integer: {c_attempt * 17 + 3}",
+                    proxy_timezone=proxy_timezone,
+                )
+                cli_latencies.append(int((time.monotonic() - t0) * 1000))
+                if c_refreshed:
+                    any_refreshed = True
+                    if c_exp:
+                        latest_exp_iso = c_exp
+                    reloaded = _read_auth_tokens(Path(account_dir) / "codex_home" / "auth.json")
+                    if reloaded:
+                        current_tokens = reloaded
+                cli_status_label = c_jail
+                if c_status != "healthy":
+                    status, jail_st, retry_after, raw_err = c_status, c_jail, c_retry, c_err
+                    break
+                if is_throttled_latencies(cli_latencies, threshold_ms=CLI_THROTTLE_LATENCY_MS):
+                    jail_st = "throttled_suspect"
+                    cli_status_label = "throttled_suspect"
+                    break
 
     return CheckResult(
         status=status,
@@ -943,12 +1191,20 @@ def check_account_http(
         quota_weekly_reset_at=qweekly_reset,
         token_hours_left=token_hours_left,
         jail_probe_status=jail_st,
-        probe_via="http",
-        probe_attempts=len(latencies_http),
+        probe_via=probe_via,
+        probe_attempts=len(latencies_http) + (len(cli_latencies) if cli_latencies else 0),
         probe_latency_ms=latencies_http[-1] if latencies_http else None,
         probe_latencies_ms=latencies_http,
+        probe_queue_waits_ms=queue_waits_http or None,
+        probe_model=model,
+        probe_mode=probe_mode,
+        cli_latencies_ms=cli_latencies,
+        cli_probe_status=cli_status_label,
+        peak_window=peak_now,
         retry_after_sec=retry_after,
         raw_error=raw_err,
+        tokens_refreshed_by_cli=any_refreshed,
+        refreshed_token_expires_at=latest_exp_iso,
     )
 
 
@@ -970,6 +1226,8 @@ def warmup_account_http(
     2. Otherwise sends a single lightweight `codex/responses` request (0 retries / Circuit Breaker).
     3. Re-reads `wham/usage` after a successful request so `quota_5h_used_pct` and `quota_5h_reset_at`
        immediately reflect the newly started 5h window.
+    4. Flags severe throttling (`>=6.5s` total or `>=5.5s` server queue wait) as `throttled_suspect`
+       so warmup never masks a capacity-jailed account as healthy.
     """
     pre = check_account_http(
         tokens,
@@ -993,6 +1251,8 @@ def warmup_account_http(
             jail_probe_status="already_active",
             probe_via="http",
             probe_attempts=0,
+            probe_model=model,
+            probe_mode="warmup",
         )
 
     probe = check_account_http(
@@ -1007,9 +1267,18 @@ def warmup_account_http(
         probe_count=1,
         probe_delay_sec=0.0,
         probe_timeout=probe_timeout,
+        heavy_probe=False,
     )
     if probe.status != "healthy":
         return probe
+
+    severe_throttle = (
+        (probe.probe_latency_ms is not None and probe.probe_latency_ms >= SEVERE_LATENCY_MS)
+        or (
+            probe.probe_queue_waits_ms
+            and max(probe.probe_queue_waits_ms) >= SEVERE_QUEUE_WAIT_MS
+        )
+    )
 
     post = check_account_http(
         tokens,
@@ -1032,9 +1301,125 @@ def warmup_account_http(
         quota_5h_reset_at=post.quota_5h_reset_at or probe.quota_5h_reset_at,
         quota_weekly_reset_at=post.quota_weekly_reset_at or probe.quota_weekly_reset_at,
         token_hours_left=probe.token_hours_left,
-        jail_probe_status="warmed",
+        jail_probe_status="throttled_suspect" if severe_throttle else "warmed",
         probe_via="http",
         probe_attempts=probe.probe_attempts,
         probe_latency_ms=probe.probe_latency_ms,
         probe_latencies_ms=probe.probe_latencies_ms,
+        probe_queue_waits_ms=probe.probe_queue_waits_ms,
+        probe_model=model,
+        probe_mode="warmup",
+        peak_window=probe.peak_window,
     )
+
+
+def _extract_event_payload(ev: dict[str, Any]) -> dict[str, Any]:
+    raw_details = ev.get("details_json")
+    if isinstance(raw_details, str) and raw_details:
+        try:
+            parsed = json.loads(raw_details)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return {}
+    if isinstance(ev.get("payload"), dict):
+        return dict(ev["payload"])
+    return {}
+
+
+def is_peak_verified_event(ev: dict[str, Any]) -> bool:
+    """Return True if an event represents a clean jail probe confirmed during OpenAI peak hours."""
+    if str(ev.get("event_type") or "") != "check":
+        return False
+    if str(ev.get("status") or "") != "healthy":
+        return False
+    payload = _extract_event_payload(ev)
+    if payload.get("jail_probe_status") != "ok":
+        return False
+    if payload.get("diagnosis") == "off_peak_probation":
+        return False
+    # Explicitly off-peak passes never count as peak-verified
+    if payload.get("peak_window") is False:
+        return False
+    if payload.get("peak_window") is True:
+        return True
+    # Legacy events (before peak_window field existed): only trust if created during peak hours
+    created_raw = str(ev.get("created_at") or "").strip()
+    if created_raw:
+        try:
+            dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            return is_openai_peak_window(dt)
+        except ValueError:
+            pass
+    return False
+
+
+def account_needs_peak_verification(db: Any, acc: dict[str, Any]) -> bool:
+    """Return True if account is recovering from jail/cooldown and must pass a peak-window probe."""
+    status = str(acc.get("status") or "")
+    if status in ("jailed_403", "cooldown", "probation"):
+        return True
+    if acc.get("cooldown_until"):
+        return True
+    events = db.list_events(account_id=acc["id"], limit=40)
+    for ev in events:
+        if is_peak_verified_event(ev):
+            return False
+        etype = str(ev.get("event_type") or "")
+        estatus = str(ev.get("status") or "")
+        if etype == "check" and estatus in ("jailed_403", "probation"):
+            return True
+        if etype in ("cooldown_set", "logout_all"):
+            return True
+    return False
+
+
+def compute_escalated_cooldown_hours(
+    db: Any,
+    account_id: int,
+    base_hours: int = ESCALATION_COOLDOWN_STEPS_HOURS[0],
+) -> int:
+    """Compute next jail cooldown duration with escalation (48h -> 96h -> 168h -> 336h).
+
+    Scans recent events backwards until the last peak-verified clean jail probe.
+    Off-peak passes (or non-peak legacy passes) do NOT reset the jail streak.
+    """
+    events = db.list_events(account_id=account_id, limit=50)
+    max_prev_hours = 0.0
+    jail_streak = 0
+    for ev in events:
+        if is_peak_verified_event(ev):
+            break
+        etype = str(ev.get("event_type") or "")
+        estatus = str(ev.get("status") or "")
+        payload = _extract_event_payload(ev)
+
+        if etype == "check" and estatus == "jailed_403":
+            jail_streak += 1
+            h = payload.get("cooldown_hours")
+            if isinstance(h, (int, float)) and h > max_prev_hours:
+                max_prev_hours = float(h)
+            elif max_prev_hours < base_hours:
+                max_prev_hours = float(base_hours)
+        elif etype in ("cooldown_set", "logout_all"):
+            h = payload.get("cooldown_hours") or payload.get("hours")
+            if isinstance(h, (int, float)) and h > 0:
+                jail_streak += 1
+                if float(h) > max_prev_hours:
+                    max_prev_hours = float(h)
+            elif etype == "logout_all":
+                jail_streak += 1
+                if max_prev_hours < base_hours:
+                    max_prev_hours = float(base_hours)
+
+    if max_prev_hours > 0:
+        for step in ESCALATION_COOLDOWN_STEPS_HOURS:
+            if step > max_prev_hours:
+                return step
+        return ESCALATION_COOLDOWN_STEPS_HOURS[-1]
+    if jail_streak >= 1:
+        for step in ESCALATION_COOLDOWN_STEPS_HOURS:
+            if step > base_hours:
+                return step
+        return ESCALATION_COOLDOWN_STEPS_HOURS[-1]
+    return base_hours

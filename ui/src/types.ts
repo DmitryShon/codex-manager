@@ -27,6 +27,7 @@ export interface AccountItem {
   aliasmode_profile_id: string | null;
   status:
     | 'codex_ready'
+    | 'probation'
     | 'cooldown'
     | 'jailed_403'
     | 'logged_in'
@@ -59,6 +60,11 @@ export interface AccountItem {
   has_web_session: boolean;
   last_probe_latency_ms: number | null;
   last_probe_latencies_ms: number[];
+  last_probe_queue_waits_ms?: number[];
+  last_probe_model?: string | null;
+  last_probe_mode?: string | null;
+  last_cli_probe_status?: string | null;
+  last_peak_window?: boolean | null;
   last_jail_status: string | null;
   last_diagnosis: string | null;
   last_checked_at: string | null;
@@ -188,6 +194,10 @@ export interface OverviewResponse {
   settings: AppSettings;
   herosms: HeroSmsInfo;
   aliasmode?: AliasModeInfo;
+  peak_window?: {
+    is_peak: boolean;
+    next_peak_at: string;
+  };
   active_jobs: number;
   blacklist_count: number;
 }

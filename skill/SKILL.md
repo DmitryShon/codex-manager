@@ -51,7 +51,7 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 | «Переключи активный аккаунт Codex» | `codex-mgr acc switch acc02 [--force] [--restart-codex] --json` (sync-back `refresh_token`, hot-swap прокси, `installation_id` по умолчанию ВКЛ) |
 | «Открой Codex под нужным аккаунтом и его прокси» | `codex-mgr acc launch [acc02] [--force] --json` (переключает акк + роутер и запускает `Codex.app`/`ChatGPT.app` с `--proxy-server` и `TZ` прокси) |
 | «Проверь квоты / подписку» | `codex-mgr acc check acc01 --json` (только `wham/usage`, не тратит генерацию) |
-| «Проверь capacity jail / живой ли акк» | `codex-mgr acc check acc01 --probe-jail --json` (3 SSE-запроса `reasoning=medium`, fail-fast; `--verify-reserve 1 --auto-swap-proxy` для разделения `proxy_issue` vs `account_capacity_jail`) |
+| «Проверь capacity jail / живой ли акк» | `codex-mgr acc check acc01 --probe-jail --json` (Deep Probe `gpt-6.3-astra`: 3 heavy SSE с кодом+tools + 2 `codex-cli` WebSocket, замер `queue_wait_ms`, fail-fast; в тихие часы после джейла ставит `probation` до пика 16:00–05:00 МСК) |
 | «Просканируй прокси / проверь пул прокси» | `codex-mgr proxy scan data/proxies.txt --concurrency 10 --json` |
 | «Отсей медленные прокси и оставь топ-25» | `codex-mgr proxy scan data/proxies.txt --max-latency-ms 2500 --top 25 --prune-bad --json` |
 | «Покажи свободные прокси» | `codex-mgr proxy list --free-only --json` |
@@ -72,8 +72,8 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 | «Добавь личный акк без антидетекта» | `codex-mgr acc add main --email <e> --no-create-profile --auto-proxy --json` → `codex-mgr acc codex-auth main --manual --json` → `codex-mgr acc check main --probe-jail --json` |
 | «Удали мёртвый акк и занеси в ЧС» | `codex-mgr acc delete acc06 --blacklist --reason account_deactivated --json` |
 | «Покажи чёрный список email» | `codex-mgr acc blacklist --json` |
-| «Сбрось все сессии и отправь в отлёгу» | `codex-mgr acc logout-all acc03 --cooldown-hours 24 --force --json` |
-| «Поставь на паузу / сними cooldown» | `codex-mgr acc cooldown acc01 --hours 24 --json` / `--clear` |
+| «Сбрось все сессии и отправь в отлёгу» | `codex-mgr acc logout-all acc03 --cooldown-hours 48 --force --json` |
+| «Поставь на паузу / сними cooldown» | `codex-mgr acc cooldown acc01 --hours 48 --json` / `--clear` |
 | «Сделай экспорт / бэкап всех акков и настроек» | `codex-mgr backup export -o ~/Desktop/codex-mgr-backup.json --json` (`--no-env` чтобы не включать `.env`) |
 | «Импортируй бэкап с другого Mac» | `codex-mgr backup import ~/Desktop/codex-mgr-backup.json --mode merge --json` (`--mode replace` для полной замены; профили AliasMode сбрасываются по умолчанию) |
 | «Поставь / обнови скилл и глобальный CLI» | `codex-mgr skill install --json` (`codex-mgr skill status --json` для проверки) |
@@ -193,17 +193,20 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 
 1. **Два разных режима — не путать:**
    - `codex-mgr acc check <alias> --json` — только `GET /backend-api/wham/usage` (план, 5h/weekly квоты, срок JWT). Генерацию не тратит и **не** проверяет capacity jail.
-   - `codex-mgr acc check <alias> --probe-jail --json` — проверяет capacity jail: по умолчанию **3 SSE-запроса** (`--probe-count 3`, `--reasoning medium`, пауза `1.5s`, **fail-fast без ретраев**).
+   - `codex-mgr acc check <alias> --probe-jail --json` — проверяет capacity jail в режиме **Deep Probe** (`--via deep`, модель `gpt-6.3-astra`):
+     - Фаза 1: 3 реалистичных heavy SSE-запроса (~4KB кода + `tools` + `reasoning=medium`) с замером чистого времени серверной очереди `queue_wait_ms` (порог `>=4000ms` x2 или `>=5000ms` total) — **fail-fast Circuit Breaker** без ретраев.
+     - Фаза 2: 2 прогона реального `codex-cli exec` (`responses_websocket` + постоянный `CODEX_HOME`).
+     - Если аккаунт выходит из джейла/отлёжки в **тихие часы OpenAI (02:00–13:00 UTC / 05:00–16:00 МСК)** — получает статус **`probation` («Ждёт пик»)** и НЕ переводится в `codex_ready` до контрольной пиковой проверки (13:00–02:00 UTC / 16:00–05:00 МСК).
    - Если `wham/usage` показал `limit_reached=True` (0% квоты), запрос к модели пропускается (`skipped_quota_exhausted`).
 2. **Разделение «сдох прокси» vs «джейл аккаунта» (`--verify-reserve`):**
    - При сбое/таймауте прогоняй `codex-mgr acc check <alias> --probe-jail --verify-reserve 1 --json` (можно с `--auto-swap-proxy`):
      - `diagnosis="proxy_issue"` → аккаунт **живой** (cooldown не ставится), перевесь прокси через `acc set-proxy`;
-     - `diagnosis="account_capacity_jail"` → подтверждён джейл аккаунта, ставится cooldown — **не ретраить**.
-3. **Когда нужен `--via cli`:**
-   - Основной путь — `--via http` (`curl_cffi` SSE). `--via cli` — только для явной ручной сверки, без автофоллбэка.
+     - `diagnosis="account_capacity_jail"` → подтверждён джейл аккаунта, ставится эскалированная отлёга **`48ч → 96ч → 168ч → 336ч`** — **не ретраить**.
+3. **Режимы `--via`:**
+   - По умолчанию `--via deep` (HTTP heavy + `codex-cli` WebSocket). Для быстрой массовой проверки можно `--via http` (heavy SSE); `--via cli` — только CLI.
 4. **OAuth-токены и рефреш:**
    - `access_token` живёт ~10 дней и продлевается фоновым POST-запросом через `refresh_token` (`acc check <alias> --refresh`) — **браузер не нужен**. `refresh_token` одноразовый: никогда не рефрешить во временной папке без сохранения новой пары обратно.
 5. **Протокол отлёжки после `account_capacity_jail`:**
-   1. Сбросить сессии (`acc logout-all <alias>` или `change-password --logout-all` + `rotate-2fa` для покупных акков).
-   2. Отлёжка 24–72ч (`codex-mgr acc cooldown <alias> --hours 48 --json`) — полная тишина.
-   3. После отлёжки: `acc cooldown <alias> --clear` → чистый вход (`acc login` + `acc codex-auth`) → `acc check <alias> --probe-jail --json`.
+   1. Сбросить сессии (`acc logout-all <alias> --cooldown-hours 48 --force` или `change-password --logout-all` + `rotate-2fa` для покупных акков).
+   2. Отлёжка **минимум 48ч** (при повторе — автоэскалация **96ч → 168ч → 336ч**) — полная тишина.
+   3. После отлёжки: `recover` (релогин + Deep Probe `gpt-6.3-astra` + `codex-cli`). Статус `codex_ready` выдаётся **только после чистого Deep Probe в пиковое окно OpenAI (16:00–05:00 МСК)**.

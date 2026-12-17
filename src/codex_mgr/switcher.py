@@ -566,6 +566,7 @@ def switch_account(
     parsed_proxy = _parsed_proxy_from_row(proxy_row)
     in_cd, cd_until = db.is_in_cooldown(acc)
     is_jailed = acc.get("status") == "jailed_403"
+    is_probation = acc.get("status") == "probation"
     is_bad_proxy = proxy_row.get("verdict") in ("dead", "burned")
 
     if not force:
@@ -578,6 +579,20 @@ def switch_account(
                 cooldown_until=cd_until,
                 proxy_masked=parsed_proxy.masked_url,
                 message=f"Аккаунт '{alias}' имеет статус jailed_403. Подтвердите переключение (--force) или выберите другой аккаунт.",
+            )
+        if is_probation:
+            return SwitchResult(
+                ok=False,
+                status="needs_confirm",
+                alias=alias,
+                warning_reason="probation",
+                cooldown_until=cd_until,
+                proxy_masked=parsed_proxy.masked_url,
+                message=(
+                    f"Аккаунт '{alias}' на испытательном сроке (probation): прошёл тест в тихие часы (off-peak), "
+                    "но ещё не подтверждён в пиковое окно OpenAI (16:00–05:00 МСК). "
+                    "Подтвердите переключение (--force) или дождитесь автопроверки в пик."
+                ),
             )
         if in_cd:
             return SwitchResult(

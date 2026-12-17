@@ -30,10 +30,17 @@ from codex_mgr.browser.aliasmode import AliasModeDriver, AliasModeError, AliasMo
 from codex_mgr.installer import get_setup_status, install_cli_and_skills
 from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, update_skill_from_github
 from codex_mgr.checker import (
+    DEFAULT_PROBE_MODEL,
+    ESCALATION_COOLDOWN_STEPS_HOURS,
     THROTTLE_LATENCY_MS,
+    THROTTLE_QUEUE_WAIT_MS,
     CheckResult,
+    account_needs_peak_verification,
     check_account_http,
+    compute_escalated_cooldown_hours,
     is_capacity_overload_error,
+    is_openai_peak_window,
+    next_peak_window_utc,
     warmup_account_http,
 )
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
@@ -179,6 +186,11 @@ def _latest_check_metrics_by_account(db: VaultDB) -> dict[int, dict[str, Any]]:
         metrics[int(acc_id)] = {
             "last_probe_latency_ms": latency,
             "last_probe_latencies_ms": details.get("probe_latencies_ms") or [],
+            "last_probe_queue_waits_ms": details.get("probe_queue_waits_ms") or [],
+            "last_probe_model": details.get("probe_model"),
+            "last_probe_mode": details.get("probe_mode"),
+            "last_cli_probe_status": details.get("cli_probe_status"),
+            "last_peak_window": details.get("peak_window"),
             "last_jail_status": jail_st,
             "last_diagnosis": details.get("diagnosis"),
             "last_checked_at": ev.get("created_at"),
@@ -235,6 +247,11 @@ def _sanitize_account_rich(
         "has_web_session": (acc_path / "web_session.json").exists(),
         "last_probe_latency_ms": cm.get("last_probe_latency_ms"),
         "last_probe_latencies_ms": cm.get("last_probe_latencies_ms") or [],
+        "last_probe_queue_waits_ms": cm.get("last_probe_queue_waits_ms") or [],
+        "last_probe_model": cm.get("last_probe_model"),
+        "last_probe_mode": cm.get("last_probe_mode"),
+        "last_cli_probe_status": cm.get("last_cli_probe_status"),
+        "last_peak_window": cm.get("last_peak_window"),
         "last_jail_status": cm.get("last_jail_status"),
         "last_diagnosis": cm.get("last_diagnosis"),
         "last_checked_at": cm.get("last_checked_at"),
@@ -449,16 +466,16 @@ class LaunchCodexRequest(BaseModel):
 class AccountActionRequest(BaseModel):
     headless: bool | None = None
     force: bool = False
-    hours: float = 24.0
-    cooldown_hours: float = 24.0
+    hours: float = 48.0
+    cooldown_hours: float = 48.0
     close_profile: bool = True
     refresh: bool = False
     probe_count: int = Field(default=3, ge=1, le=5)
     reasoning: Literal["none", "low", "medium", "high"] = "medium"
     verify_reserve: int = Field(default=1, ge=0, le=3)
     auto_swap_proxy: bool = True
-    via: Literal["http", "cli"] = "http"
-    model: str = "gpt-6.2-sol"
+    via: Literal["http", "cli", "deep"] = "deep"
+    model: str = DEFAULT_PROBE_MODEL
     url: str | None = None
     port: int = 1455
     only_idle: bool = False
@@ -473,7 +490,7 @@ class BulkWarmupRequest(BaseModel):
     only_idle: bool = True
     include_cooldown: bool = False
     concurrency: int = Field(default=5, ge=1, le=10)
-    model: str = "gpt-6.2-sol"
+    model: str = DEFAULT_PROBE_MODEL
     reasoning: Literal["none", "low", "medium", "high"] = "low"
 
 
@@ -483,7 +500,8 @@ class BulkJailProbeRequest(BaseModel):
     probe_count: int = Field(default=3, ge=1, le=5)
     verify_reserve: int = Field(default=1, ge=0, le=3)
     auto_swap_proxy: bool = True
-    model: str = "gpt-6.2-sol"
+    via: Literal["http", "cli", "deep"] = "http"
+    model: str = DEFAULT_PROBE_MODEL
     reasoning: Literal["none", "low", "medium", "high"] = "medium"
 
 
@@ -492,6 +510,8 @@ class BulkRecoverRequest(BaseModel):
     probe_jail: bool = True
     verify_reserve: int = Field(default=1, ge=0, le=3)
     auto_swap_proxy: bool = True
+    via: Literal["http", "cli", "deep"] = "deep"
+    model: str = DEFAULT_PROBE_MODEL
     headless: bool | None = None
     close_profile: bool = True
 
@@ -758,6 +778,7 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
 
     last_run_monotonic = 0.0
     last_jail_run_monotonic = 0.0
+    last_probation_run_monotonic = 0.0
     while True:
         cfg = rt.settings_store.load()
         interval_sec = max(60, int(cfg.auto_check_interval_min) * 60)
@@ -768,6 +789,30 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
                 await asyncio.to_thread(_run_read_only_auto_check_once, rt)
             except Exception:
                 pass
+
+        # Auto-verify probation accounts as soon as OpenAI peak window starts (13:00-02:00 UTC)
+        if is_openai_peak_window() and (
+            last_probation_run_monotonic == 0.0 or (now_m - last_probation_run_monotonic) >= 3600.0
+        ):
+            probation_aliases = [
+                acc["alias"]
+                for acc in rt.db.list_accounts()
+                if acc.get("status") == "probation" and not rt.db.is_in_cooldown(acc)[0]
+            ]
+            if probation_aliases:
+                last_probation_run_monotonic = now_m
+                try:
+                    rt.jobs.submit(
+                        "verify-probation",
+                        "all",
+                        lambda ctx, aliases=probation_aliases: _execute_verify_probation_job(rt, aliases, ctx),
+                        initial_message=f"Пиковое окно OpenAI: контрольная Deep-проверка {len(probation_aliases)} акк. (probation)...",
+                        exclusive_target=True,
+                    )
+                except JobConflictError:
+                    pass
+                except Exception:
+                    pass
 
         # Periodic jail probe every N hours (persisted via latest DB probe event so restarts don't spam)
         if cfg.auto_jail_check_enabled:
@@ -893,60 +938,12 @@ def _create_account_record(
     return acc, warning
 
 
-ESCALATION_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (24, 48, 96, 168)
-
-
-def _compute_escalated_cooldown_hours(db: VaultDB, account_id: int, base_hours: int = 24) -> int:
-    """Compute next jail cooldown duration with escalation (24h -> 48h -> 96h -> 168h).
-
-    Scans recent events backwards until the last clean healthy jail probe;
-    if the account already went through a cooldown/jail without recovering cleanly,
-    doubles the duration to the next step.
-    """
-    events = db.list_events(account_id=account_id, limit=40)
-    max_prev_hours = 0.0
-    jail_streak = 0
-    for ev in events:
-        etype = str(ev.get("event_type") or "")
-        estatus = str(ev.get("status") or "")
-        payload: dict[str, Any] = {}
-        raw_details = ev.get("details_json")
-        if isinstance(raw_details, str) and raw_details:
-            try:
-                parsed = json.loads(raw_details)
-                if isinstance(parsed, dict):
-                    payload = parsed
-            except Exception:
-                payload = {}
-        elif isinstance(ev.get("payload"), dict):
-            payload = ev["payload"]
-
-        # A clean healthy jail probe resets the escalation streak
-        if etype == "check" and estatus == "healthy" and payload.get("jail_probe_status") == "ok":
-            break
-
-        if etype == "check" and estatus == "jailed_403":
-            jail_streak += 1
-            h = payload.get("cooldown_hours")
-            if isinstance(h, (int, float)) and h > max_prev_hours:
-                max_prev_hours = float(h)
-            elif max_prev_hours < base_hours:
-                max_prev_hours = float(base_hours)
-        elif etype in ("cooldown_set", "logout_all"):
-            h = payload.get("cooldown_hours") or payload.get("hours")
-            if isinstance(h, (int, float)) and h > 0:
-                jail_streak += 1
-                if float(h) > max_prev_hours:
-                    max_prev_hours = float(h)
-
-    if max_prev_hours > 0:
-        for step in ESCALATION_COOLDOWN_STEPS_HOURS:
-            if step > max_prev_hours:
-                return step
-        return ESCALATION_COOLDOWN_STEPS_HOURS[-1]
-    if jail_streak >= 1:
-        return ESCALATION_COOLDOWN_STEPS_HOURS[1]
-    return base_hours
+def _compute_escalated_cooldown_hours(
+    db: VaultDB,
+    account_id: int,
+    base_hours: int = ESCALATION_COOLDOWN_STEPS_HOURS[0],
+) -> int:
+    return compute_escalated_cooldown_hours(db, account_id, base_hours=base_hours)
 
 
 def _execute_account_check_job(
@@ -1148,7 +1145,7 @@ def _execute_account_check_job(
             else:
                 diagnosis = "inconclusive_reserve_errors"
 
-    # If all probes were heavily throttled (>=4.5s) on a fast proxy and no reserve disproved it,
+    # If probes were heavily throttled (high server queue wait or >=5s on a fast proxy) and no reserve disproved it,
     # treat it as capacity jail instead of leaving a broken account as codex_ready.
     if (
         effective_status == "healthy"
@@ -1156,21 +1153,40 @@ def _execute_account_check_job(
         and diagnosis in (None, "no_free_reserve_proxies")
     ):
         proxy_lat = proxy_row.get("openai_latency_ms")
-        if proxy_lat is not None and proxy_lat < 1500:
+        qwaits = getattr(res, "probe_queue_waits_ms", None) or []
+        server_queue_throttled = any(q >= THROTTLE_QUEUE_WAIT_MS for q in qwaits)
+        if server_queue_throttled or (proxy_lat is not None and proxy_lat < 1500):
             diagnosis = "account_capacity_jail"
             effective_status = "jailed_403"
         else:
             diagnosis = "suspected_capacity_throttle"
 
+    # Off-peak trap protection: an account recovering from jail/cooldown that passes during off-peak
+    # hours (02:00-13:00 UTC) cannot be promoted to codex_ready until verified in peak hours.
+    peak_val = getattr(res, "peak_window", None)
+    peak_now = peak_val if peak_val is not None else is_openai_peak_window()
+    if (
+        probe_jail
+        and effective_status == "healthy"
+        and res.jail_probe_status == "ok"
+        and not peak_now
+        and account_needs_peak_verification(rt.db, acc)
+    ):
+        effective_status = "probation"
+        diagnosis = "off_peak_probation"
+
     applied_cooldown_hours: int | None = None
     if effective_status == "healthy":
         updates["status"] = "codex_ready"
+        updates["cooldown_until"] = None
+    elif effective_status == "probation":
+        updates["status"] = "probation"
         updates["cooldown_until"] = None
     elif effective_status == "session_expired":
         updates["status"] = "session_expired"
     elif effective_status == "jailed_403":
         updates["status"] = "jailed_403"
-        escalated_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"], base_hours=24)
+        escalated_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
         cd_seconds = (
             escalated_hours * 3600
             if diagnosis == "account_capacity_jail"
@@ -1185,13 +1201,19 @@ def _execute_account_check_job(
     if updates:
         rt.db.update_account(alias, **updates)
 
+    probation_note = (
+        " → на проверке (off-peak, ждёт пик 16:00 МСК)"
+        if effective_status == "probation"
+        else ""
+    )
     payload = strip_secrets(
         {
             **res.to_dict(),
-            "ok": effective_status == "healthy",
-            "status": "ok" if effective_status == "healthy" else "error",
+            "ok": effective_status in ("healthy", "probation"),
+            "status": "ok" if effective_status in ("healthy", "probation") else "error",
             "account": alias,
             "effective_status": effective_status,
+            "peak_window": peak_now,
             "refreshed": refreshed,
             "diagnosis": diagnosis,
             "cooldown_hours": applied_cooldown_hours,
@@ -1202,6 +1224,7 @@ def _execute_account_check_job(
                 f"{alias}: {effective_status}, 5h={updates.get('quota_5h_used_pct', res.quota_5h_used_pct)}%, "
                 f"weekly={updates.get('quota_weekly_used_pct', res.quota_weekly_used_pct)}%, "
                 f"jail={res.jail_probe_status or '-'}"
+                + probation_note
                 + (f" → отлёга {applied_cooldown_hours}ч" if applied_cooldown_hours else "")
                 + (f" ({swap_warning})" if swap_warning else "")
             ),
@@ -1213,6 +1236,7 @@ def _execute_account_check_job(
         effective_status,
         {
             **res.to_dict(),
+            "peak_window": peak_now,
             "diagnosis": diagnosis,
             "cooldown_hours": applied_cooldown_hours,
             "aliasmode_updated": swap_aliasmode_updated,
@@ -1262,32 +1286,41 @@ def _execute_account_warmup_job(
     )
 
     updates = _quota_updates_from_result(res)
-    if res.status == "healthy":
-        updates["status"] = "codex_ready"
+    warmup_effective_status = res.status
+    if res.status == "healthy" and res.jail_probe_status == "throttled_suspect":
+        warmup_effective_status = "jailed_403"
+        updates["status"] = "jailed_403"
+        cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+        updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=cd_hours)).isoformat()
+    elif res.status == "healthy":
+        if acc.get("status") != "probation":
+            updates["status"] = "codex_ready"
         updates["cooldown_until"] = None
     elif res.status == "session_expired":
         updates["status"] = "session_expired"
     elif res.status == "jailed_403":
         updates["status"] = "jailed_403"
-        cd_seconds = res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 24 * 3600
+        cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+        cd_seconds = max(cd_hours * 3600, res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 0)
         updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
 
     if updates:
         rt.db.update_account(alias, **updates)
 
-    rt.db.log_event(acc["id"], "warmup", res.status, res.to_dict())
+    rt.db.log_event(acc["id"], "warmup", warmup_effective_status, res.to_dict())
     rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "warmup"})
 
     label = (
         "окно 5h уже активно"
         if res.jail_probe_status == "already_active"
-        else ("окно 5h запущено" if res.status == "healthy" else res.status)
+        else ("подозрение на capacity jail (троттлинг)" if warmup_effective_status == "jailed_403" else ("окно 5h запущено" if res.status == "healthy" else res.status))
     )
     return strip_secrets(
         {
             **res.to_dict(),
-            "ok": res.status == "healthy",
-            "status": "ok" if res.status == "healthy" else "error",
+            "ok": warmup_effective_status == "healthy",
+            "status": "ok" if warmup_effective_status == "healthy" else "error",
+            "effective_status": warmup_effective_status,
             "account": alias,
             "message": f"{alias}: {label} (5h={res.quota_5h_used_pct}%, weekly={res.quota_weekly_used_pct}%)",
         }
@@ -1428,7 +1461,9 @@ def _execute_bulk_warmup_job(
     req: BulkWarmupRequest,
     ctx: JobContext,
 ) -> dict[str, Any]:
-    targets, skipped = _select_accounts_for_bulk(rt, include_cooldown=req.include_cooldown)
+    raw_targets, skipped = _select_accounts_for_bulk(rt, include_cooldown=req.include_cooldown)
+    targets = [item for item in raw_targets if item[0].get("status") != "probation"]
+    skipped["probation"] = len(raw_targets) - len(targets)
     if not targets:
         return {
             "ok": True,
@@ -1481,7 +1516,15 @@ def _execute_bulk_warmup_job(
                 results_summary.append({"alias": alias, "status": "error", "error": exc_msg})
             else:
                 updates = _quota_updates_from_result(res)
-                if res.status == "healthy":
+                eff_st = res.status
+                if res.status == "healthy" and res.jail_probe_status == "throttled_suspect":
+                    eff_st = "jailed_403"
+                    jailed_count += 1
+                    updates["status"] = "jailed_403"
+                    cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+                    updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=cd_hours)).isoformat()
+                    ctx.log(f"{alias}: троттлинг при прогреве ({res.probe_latency_ms}ms) — переведён в jail ({cd_hours}ч)")
+                elif res.status == "healthy":
                     if res.jail_probe_status == "already_active":
                         already_active_count += 1
                         ctx.log(f"{alias}: окно 5h уже активно ({res.quota_5h_used_pct}%) — пропущен")
@@ -1491,9 +1534,10 @@ def _execute_bulk_warmup_job(
                 elif res.status == "jailed_403":
                     jailed_count += 1
                     updates["status"] = "jailed_403"
-                    cd_sec = res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 24 * 3600
+                    cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+                    cd_sec = max(cd_hours * 3600, res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 0)
                     updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_sec)).isoformat()
-                    ctx.log(f"{alias}: jailed_403 ({res.raw_error}) — переведён в cooldown")
+                    ctx.log(f"{alias}: jailed_403 ({res.raw_error}) — переведён в отлёгу {cd_hours}ч")
                 elif res.status == "session_expired":
                     expired_count += 1
                     updates["status"] = "session_expired"
@@ -1503,7 +1547,7 @@ def _execute_bulk_warmup_job(
                     ctx.log(f"{alias}: {res.status} ({res.raw_error})")
                 if updates:
                     rt.db.update_account(alias, **updates)
-                rt.db.log_event(acc["id"], "warmup", res.status, res.to_dict())
+                rt.db.log_event(acc["id"], "warmup", eff_st, res.to_dict())
                 results_summary.append(
                     {
                         "alias": alias,
@@ -1572,13 +1616,14 @@ def _execute_bulk_jail_probe_job(
         }
 
     total = len(targets)
-    ctx.log(f"Проверка на capacity jail для {total} аккаунтов (каждый через свою прокси)...")
+    ctx.log(f"Проверка на capacity jail ({req.model}, via={req.via}) для {total} аккаунтов...")
     action_req = AccountActionRequest(
         force=req.include_cooldown,
         probe_count=req.probe_count,
         reasoning=req.reasoning,
         verify_reserve=req.verify_reserve,
         auto_swap_proxy=req.auto_swap_proxy,
+        via=req.via,
         model=req.model,
     )
 
@@ -1597,10 +1642,16 @@ def _execute_bulk_jail_probe_job(
         acc, _, _ = item
         alias = acc["alias"]
         try:
+            # Accounts on probation always get a full Deep Probe (HTTP heavy + codex-cli)
+            per_req = (
+                action_req.model_copy(update={"via": "deep"})
+                if acc.get("status") == "probation" and req.via != "deep"
+                else action_req
+            )
             res = _execute_account_check_job(
                 rt,
                 alias,
-                action_req,
+                per_req,
                 probe_jail=True,
                 ctx=_SubJobCtx(ctx, alias),  # type: ignore[arg-type]
             )
@@ -1609,6 +1660,7 @@ def _execute_bulk_jail_probe_job(
             return alias, {"ok": False, "effective_status": "error", "message": f"{type(exc).__name__}: {exc}"}
 
     healthy_count = 0
+    probation_count = 0
     jailed_count = 0
     expired_count = 0
     err_count = 0
@@ -1625,9 +1677,13 @@ def _execute_bulk_jail_probe_job(
             if eff == "healthy":
                 healthy_count += 1
                 ctx.log(f"{alias}: OK ({res.get('probe_latency_ms')}ms)")
+            elif eff == "probation":
+                probation_count += 1
+                ctx.log(f"{alias}: PROBATION ({res.get('probe_latency_ms')}ms — тихие часы, ждёт пик)")
             elif eff == "jailed_403":
                 jailed_count += 1
-                ctx.log(f"{alias}: JAIL ({res.get('diagnosis') or res.get('jail_probe_status')}) — переведён в отлёгу 24ч")
+                cd_h = res.get("cooldown_hours") or ESCALATION_COOLDOWN_STEPS_HOURS[0]
+                ctx.log(f"{alias}: JAIL ({res.get('diagnosis') or res.get('jail_probe_status')}) — переведён в отлёгу {cd_h}ч")
             elif eff == "session_expired":
                 expired_count += 1
                 ctx.log(f"{alias}: токен истёк")
@@ -1640,6 +1696,7 @@ def _execute_bulk_jail_probe_job(
                     "effective_status": eff,
                     "diagnosis": res.get("diagnosis"),
                     "probe_latency_ms": res.get("probe_latency_ms"),
+                    "cooldown_hours": res.get("cooldown_hours"),
                 }
             )
             pct = int((done / total) * 90) + 5
@@ -1647,6 +1704,8 @@ def _execute_bulk_jail_probe_job(
 
     rt.jobs.broadcast("overview_changed", {"action": "probe-jail-all", "jailed": jailed_count})
     parts = [f"Живых: {healthy_count}/{total}"]
+    if probation_count:
+        parts.append(f"ждут пик: {probation_count}")
     if jailed_count:
         parts.append(f"в Jail: {jailed_count}")
     if expired_count:
@@ -1662,12 +1721,59 @@ def _execute_bulk_jail_probe_job(
         "status": "ok",
         "total": total,
         "healthy": healthy_count,
+        "probation": probation_count,
         "jailed": jailed_count,
         "expired": expired_count,
         "errors": err_count,
         "skipped": skipped,
         "results": results_summary,
         "message": ", ".join(parts),
+    }
+
+
+def _execute_verify_probation_job(
+    rt: AppRuntime,
+    aliases: list[str],
+    ctx: JobContext,
+) -> dict[str, Any]:
+    """Run Deep Probe during OpenAI peak hours for all accounts waiting in `probation`."""
+    total = len(aliases)
+    verified = 0
+    jailed = 0
+    still_probation = 0
+    errors = 0
+    action_req = AccountActionRequest(
+        force=False,
+        probe_count=3,
+        reasoning="medium",
+        verify_reserve=1,
+        auto_swap_proxy=True,
+        via="deep",
+        model=DEFAULT_PROBE_MODEL,
+    )
+    for idx, alias in enumerate(aliases, start=1):
+        ctx.set_progress(int(((idx - 1) / max(1, total)) * 90) + 5, f"Пиковая Deep-проверка {idx}/{total}: {alias}...")
+        res = _execute_account_check_job(rt, alias, action_req, probe_jail=True, ctx=ctx)
+        eff = str(res.get("effective_status") or "error")
+        if eff == "healthy":
+            verified += 1
+        elif eff == "jailed_403":
+            jailed += 1
+        elif eff == "probation":
+            still_probation += 1
+        else:
+            errors += 1
+    ctx.set_progress(100, f"Готово: подтверждено {verified}/{total}, в Jail: {jailed}")
+    rt.jobs.broadcast("overview_changed", {"action": "verify-probation", "verified": verified, "jailed": jailed})
+    return {
+        "ok": True,
+        "status": "ok",
+        "total": total,
+        "verified": verified,
+        "jailed": jailed,
+        "probation": still_probation,
+        "errors": errors,
+        "message": f"Пиковая проверка probation: подтверждено {verified}/{total}, в Jail {jailed}",
     }
 
 
@@ -1798,7 +1904,8 @@ def _execute_browser_action_job(
                 rt.db.log_event(acc["id"], "recover", res.status, {"message": res.message})
                 return strip_secrets(res.to_dict())
 
-            upd: dict[str, Any] = {"status": "codex_ready", "cooldown_until": None}
+            # Never promote to codex_ready before Deep Probe confirms no jail!
+            upd: dict[str, Any] = {"status": "probation", "cooldown_until": None}
             if res.data.get("token_expires_at"):
                 upd["token_expires_at"] = res.data["token_expires_at"]
             if res.data.get("phone"):
@@ -1816,7 +1923,7 @@ def _execute_browser_action_job(
                 "account": alias,
                 "oauth_ok": True,
                 "token_expires_at": res.data.get("token_expires_at"),
-                "message": f"{alias}: OAuth обновлён, запускаю проверку Jail...",
+                "message": f"{alias}: OAuth обновлён, запускаю Deep-проверку Jail ({req.model})...",
             }
 
         if action == "codex-auth":
@@ -2006,6 +2113,8 @@ def _execute_bulk_recover_job(
             close_profile=req.close_profile,
             verify_reserve=req.verify_reserve,
             auto_swap_proxy=req.auto_swap_proxy,
+            via=req.via,
+            model=req.model,
         )
         out = _execute_browser_action_job(rt, alias, "recover", act_req, ctx)
         eff = str(out.get("effective_status") or out.get("status") or "error")
@@ -2217,6 +2326,10 @@ def create_app(
             "settings": rt.settings_store.load().to_dict(),
             "herosms": _get_herosms_info(rt, refresh=refresh_balance),
             "aliasmode": _get_aliasmode_info(rt, refresh=False),
+            "peak_window": {
+                "is_peak": is_openai_peak_window(),
+                "next_peak_at": next_peak_window_utc().isoformat(),
+            },
             "active_jobs": rt.jobs.active_count(),
             "blacklist_count": len(rt.db.list_blacklist()),
         }

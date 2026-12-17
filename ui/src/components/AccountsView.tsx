@@ -90,6 +90,12 @@ const STATUS_META: Record<
     dot: 'bg-[#2dd4bf]',
     hint: 'Доступна смена email',
   },
+  probation: {
+    label: 'Ждёт пик',
+    badge: 'bg-[#6e8eb2]/16 text-[#93c5fd] border-[#6e8eb2]/35',
+    dot: 'bg-[#60a5fa]',
+    hint: 'Прошёл тест в тихие часы (off-peak). Не заходите в аккаунт — контрольный Deep Probe запустится в прайм-тайм (16:00–05:00 МСК).',
+  },
   cooldown: {
     label: 'Пауза',
     badge: 'bg-[#e5a03b]/14 text-[#f0b454] border-[#e5a03b]/30',
@@ -100,7 +106,7 @@ const STATUS_META: Record<
     label: 'Jail',
     badge: 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30',
     dot: 'bg-[#e55b5b]',
-    hint: 'Поймал capacity jail от OpenAI (model at capacity / 403). Автоотлёга 24ч — не дёргать до конца таймера',
+    hint: 'Поймал capacity jail от OpenAI (model at capacity / 403 / очередь >=4с). Автоотлёга с эскалацией 48ч → 96ч → 168ч → 336ч — не дёргать до конца таймера.',
   },
   session_expired: {
     label: 'Токен истёк',
@@ -132,10 +138,10 @@ function latencyTone(ms: number | null, jailStatus: string | null): string {
   if (jailStatus === 'jailed_403' || jailStatus === 'jailed' || jailStatus === 'jailed_timeout') {
     return 'text-[#f07575] bg-[#e55b5b]/12 border-[#e55b5b]/25';
   }
-  if (jailStatus === 'throttled_suspect' || (ms !== null && ms >= 4500)) {
+  if (jailStatus === 'throttled_suspect' || (ms !== null && ms >= 5000)) {
     return 'text-[#f0b454] bg-[#e5a03b]/12 border-[#e5a03b]/25';
   }
-  if (ms !== null && ms >= 2500) {
+  if (ms !== null && ms >= 3500) {
     return 'text-[#e8c170] bg-[#e5a03b]/10 border-[#e5a03b]/20';
   }
   return 'text-[#34d399] bg-[#22c58b]/10 border-[#22c58b]/20';
@@ -165,15 +171,32 @@ function formatProbeSuffix(jailStatus: string | null): string | null {
   }
 }
 
-function formatProbeTooltip(
-  ms: number | null,
-  jailStatus: string | null,
-  diagnosis: string | null
-): string | undefined {
+function formatProbeTooltip(acc: AccountItem): string | undefined {
   const parts: string[] = [];
-  if (ms != null) parts.push(`Ответ: ${formatLatencyMs(ms)}`);
-  if (jailStatus === 'throttled_suspect' || diagnosis === 'suspected_capacity_throttle') {
-    parts.push('Медленный ответ — возможен троттлинг или тормозит прокси (аккаунт отвечает 200 OK, не в джейле)');
+  if (acc.last_probe_latency_ms != null) {
+    parts.push(`Ответ: ${formatLatencyMs(acc.last_probe_latency_ms)}`);
+  }
+  if (acc.last_probe_queue_waits_ms && acc.last_probe_queue_waits_ms.length > 0) {
+    const maxQ = Math.max(...acc.last_probe_queue_waits_ms);
+    parts.push(`Очередь OpenAI: ${formatLatencyMs(maxQ)}`);
+  }
+  if (acc.last_probe_model) {
+    parts.push(`Модель: ${acc.last_probe_model}`);
+  }
+  if (acc.last_cli_probe_status && acc.last_cli_probe_status !== 'skipped_cli_missing') {
+    parts.push(`CLI: ${acc.last_cli_probe_status}`);
+  }
+  if (acc.last_peak_window === false) {
+    parts.push('Окно: тихие часы (off-peak)');
+  } else if (acc.last_peak_window === true) {
+    parts.push('Окно: пик OpenAI');
+  }
+  const jailStatus = acc.last_jail_status;
+  const diagnosis = acc.last_diagnosis;
+  if (diagnosis === 'off_peak_probation') {
+    parts.push('Прошёл в тихие часы — ждёт контрольной проверки в прайм-тайм (16:00–05:00 МСК)');
+  } else if (jailStatus === 'throttled_suspect' || diagnosis === 'suspected_capacity_throttle') {
+    parts.push('Троттлинг / очередь >=4с — признак capacity jail OpenAI');
   } else if (jailStatus === 'jailed' || jailStatus === 'jailed_403' || jailStatus === 'jailed_timeout') {
     parts.push('Capacity jail (сервер перегружен / 403)');
   } else if (jailStatus === 'warmed') {
@@ -183,7 +206,7 @@ function formatProbeTooltip(
   } else if (jailStatus) {
     parts.push(`Статус пробы: ${jailStatus}`);
   }
-  if (diagnosis && diagnosis !== 'suspected_capacity_throttle') {
+  if (diagnosis && diagnosis !== 'suspected_capacity_throttle' && diagnosis !== 'off_peak_probation') {
     parts.push(`Диагноз: ${diagnosis}`);
   }
   return parts.length > 0 ? parts.join(' · ') : undefined;
@@ -257,7 +280,7 @@ export function AccountsView({
   const activeAccount = accounts.find((a) => a.is_active) ?? null;
   const readyCount = accounts.filter((a) => a.status === 'codex_ready').length;
   const problemCount = accounts.filter(
-    (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown
+    (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown
   ).length;
   const recoverableCount = useMemo(
     () =>
@@ -283,7 +306,7 @@ export function AccountsView({
       all: accounts.length,
       ready: accounts.filter((a) => a.status === 'codex_ready').length,
       cooldown_jail: accounts.filter(
-        (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown
+        (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown
       ).length,
       new: accounts.filter((a) => a.status === 'new' || a.status === 'logged_in').length,
       deactivated: accounts.filter(
@@ -299,7 +322,7 @@ export function AccountsView({
         if (filter === 'ready' && a.status !== 'codex_ready') return false;
         if (
           filter === 'cooldown_jail' &&
-          !(a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown)
+          !(a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown)
         ) {
           return false;
         }
@@ -569,11 +592,33 @@ export function AccountsView({
             <span>{bulkWarmupRunning ? 'Запуск 5h...' : 'Старт 5h'}</span>
           </button>
 
+          {overview?.peak_window && (
+            <span
+              title={
+                overview.peak_window.is_peak
+                  ? 'Сейчас пиковое окно нагрузки OpenAI (16:00–05:00 МСК) — Deep Probe даёт окончательный вердикт'
+                  : `Сейчас тихие часы (05:00–16:00 МСК): capacity jail может прятаться. После отлёжки аккаунты получат статус «Ждёт пик» до ${formatDateTimeShort(overview.peak_window.next_peak_at)}`
+              }
+              className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-help ${
+                overview.peak_window.is_peak
+                  ? 'bg-[#22c58b]/10 border-[#22c58b]/25 text-[#34d399]'
+                  : 'bg-[#e5a03b]/10 border-[#e5a03b]/25 text-[#f0b454]'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  overview.peak_window.is_peak ? 'bg-[#22c58b]' : 'bg-[#e5a03b]'
+                }`}
+              />
+              <span>{overview.peak_window.is_peak ? 'Пик OpenAI' : 'Тихие часы'}</span>
+            </span>
+          )}
+
           <button
             type="button"
-            disabled={bulkJailRunning || readyCount === 0}
+            disabled={bulkJailRunning || (readyCount === 0 && problemCount === 0)}
             onClick={onProbeJailAllAccounts}
-            title="Проверить все готовые аккаунты на capacity jail (3 пробы + резервная прокси; аккаунты в отлёге и с 100% 5h лимитом пропускаются)"
+            title="Проверить аккаунты на capacity jail (gpt-6.3-astra + контекст + tools + резервная прокси; отлёга и 100% 5h пропускаются)"
             className="h-7 px-2.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[11.5px] font-medium text-[#dce0e8] flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
             <ShieldCheck className={`w-3 h-3 text-[#8aa8c9] ${bulkJailRunning ? 'animate-pulse' : ''}`} />
@@ -585,7 +630,7 @@ export function AccountsView({
               type="button"
               disabled={bulkRecoverRunning || recoverableCount === 0}
               onClick={onRecoverExpiredAccounts}
-              title="Восстановить все аккаунты с вышедшей отлёгой или истёкшей сессией: релогин (OAuth) + проверка Jail; если джейл остался — отлёга удваивается (24ч → 48ч → 96ч). Активную отлёгу не трогает."
+              title="Восстановить все аккаунты с вышедшей отлёгой или истёкшей сессией: релогин (OAuth) + Deep Probe (gpt-6.3-astra + codex-cli); при сохранении джейла отлёга удваивается (48ч → 96ч → 168ч → 336ч); в тихие часы ставит «Ждёт пик»."
               className="h-7 px-2.5 rounded-lg bg-[#22c58b]/14 hover:bg-[#22c58b]/24 border border-[#22c58b]/40 text-[11.5px] font-medium text-[#5eead4] flex items-center gap-1.5 transition-colors disabled:opacity-50"
             >
               <RotateCcw className={`w-3 h-3 ${bulkRecoverRunning ? 'animate-spin' : ''}`} />
@@ -836,11 +881,7 @@ export function AccountsView({
                               acc.last_probe_latency_ms,
                               acc.last_jail_status
                             )}`}
-                            title={formatProbeTooltip(
-                              acc.last_probe_latency_ms,
-                              acc.last_jail_status,
-                              acc.last_diagnosis
-                            )}
+                            title={formatProbeTooltip(acc)}
                           >
                             <Activity className="w-2.5 h-2.5 shrink-0" />
                             <span className="shrink-0">{formatLatencyMs(acc.last_probe_latency_ms)}</span>
@@ -925,11 +966,25 @@ export function AccountsView({
                       <button
                         type="button"
                         onClick={() => onRunAction(acc.alias, 'recover')}
-                        title="Восстановить аккаунт в 1 клик: снять истёкшую отлёгу → релогин (OAuth) → проверка Jail (если джейл остался — отлёга удваивается 24ч → 48ч → 96ч)"
+                        title="Восстановить аккаунт в 1 клик: релогин (OAuth) → Deep Probe (gpt-6.3-astra + codex-cli). При сохранении джейла отлёга удваивается (48ч → 96ч → 168ч → 336ч); в тихие часы ставит «Ждёт пик»."
                         className="h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 bg-[#22c58b]/14 hover:bg-[#22c58b]/24 border-[#22c58b]/40 text-[#5eead4]"
                       >
                         <RotateCcw className="w-3 h-3 shrink-0" />
                         <span>Восстановить</span>
+                      </button>
+                    ) : acc.status === 'probation' ? (
+                      <button
+                        type="button"
+                        onClick={() => onRunAction(acc.alias, 'probe-jail', { via: 'deep' })}
+                        title={
+                          overview?.peak_window?.is_peak
+                            ? 'Сейчас пиковое окно OpenAI — запустить контрольный Deep Probe (gpt-6.3-astra + codex-cli) для окончательного подтверждения'
+                            : 'Аккаунт прошёл тест в тихие часы (off-peak). Дождитесь пика (16:00 МСК) для контрольной проверки.'
+                        }
+                        className="h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 bg-[#6e8eb2]/16 hover:bg-[#6e8eb2]/26 border-[#6e8eb2]/40 text-[#93c5fd]"
+                      >
+                        <ShieldCheck className="w-3 h-3 shrink-0" />
+                        <span>{overview?.peak_window?.is_peak ? 'Допроверить' : 'Ждёт пик'}</span>
                       </button>
                     ) : (
                       <button
@@ -1141,10 +1196,10 @@ export function AccountsView({
             ) : (
               <MenuBtn
                 icon={Clock}
-                label="Поставить Cooldown (24ч)"
+                label="Поставить Cooldown (48ч)"
                 tone="amber"
                 onClick={() => {
-                  onRunAction(menuAnchor.account.alias, 'cooldown', { hours: 24 });
+                  onRunAction(menuAnchor.account.alias, 'cooldown', { hours: 48 });
                   setMenuAnchor(null);
                 }}
               />
