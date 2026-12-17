@@ -94,12 +94,33 @@ final class BackendController {
 
         let forceStandalone = (env["CODEX_MGR_STANDALONE"] == "1")
         let homeDir = fm.homeDirectoryForCurrentUser
+        let hasBundledPayload: Bool = {
+            guard let resURL = Bundle.main.resourceURL else { return false }
+            let pyproject = resURL
+                .appendingPathComponent("app", isDirectory: true)
+                .appendingPathComponent("pyproject.toml")
+            return fm.fileExists(atPath: pyproject.path)
+        }()
 
         // 1. Explicit env override
         if !forceStandalone,
            let envDir = env["CODEX_MGR_PROJECT_DIR"] ?? env["CODEX_MGR_HOME"],
            !envDir.isEmpty {
             let url = URL(fileURLWithPath: envDir, isDirectory: true)
+            let hasDirectVenv = fm.isExecutableFile(atPath: url.appendingPathComponent(".venv/bin/codex-mgr").path)
+            let hasStandaloneRuntime = fm.fileExists(atPath: url.appendingPathComponent("runtime/app", isDirectory: true).path)
+            if hasDirectVenv {
+                self.dataRoot = url
+                self.runtimeDir = url
+                self.isStandalone = false
+                return
+            }
+            if hasStandaloneRuntime || hasBundledPayload {
+                self.dataRoot = url
+                self.runtimeDir = url.appendingPathComponent("runtime/app", isDirectory: true)
+                self.isStandalone = true
+                return
+            }
             self.dataRoot = url
             self.runtimeDir = url
             self.isStandalone = false

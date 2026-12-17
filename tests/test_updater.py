@@ -124,4 +124,4 @@ def test_relaunch_shell_cmd_stops_gui_and_backend_before_open():
     assert "kill -KILL 4242" in cmd
     assert "pkill -TERM -x CodexManager" in cmd
     assert "pkill -KILL -x CodexManager" in cmd
-    assert "open -n -a /Applications/CodexManager.app" in cmd
+    assert "env -u CODEX_MGR_HOME -u CODEX_MGR_PROJECT_DIR -u CODEX_MGR_SKILL_SOURCE open -n -a /Applications/CodexManager.app" in cmd

@@ -331,7 +331,7 @@ def _build_relaunch_shell_cmd(
         f"pkill -KILL -x CodexManager >/dev/null 2>&1 || true; "
         f"kill -KILL {int(server_pid)} >/dev/null 2>&1 || true; "
         f"sleep 0.4; "
-        f"open -n -a {quoted_app}"
+        f"env -u CODEX_MGR_HOME -u CODEX_MGR_PROJECT_DIR -u CODEX_MGR_SKILL_SOURCE open -n -a {quoted_app}"
     )
 
 
@@ -340,11 +340,17 @@ def schedule_app_relaunch(target_app: Path = Path("/Applications/CodexManager.ap
     if sys.platform != "darwin":
         return
     cmd = _build_relaunch_shell_cmd(target_app, server_pid=os.getpid(), delay_sec=delay_sec)
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CODEX_MGR_HOME", "CODEX_MGR_PROJECT_DIR", "CODEX_MGR_SKILL_SOURCE")
+    }
     subprocess.Popen(
         ["/bin/sh", "-c", cmd],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=clean_env,
         start_new_session=True,
     )
 

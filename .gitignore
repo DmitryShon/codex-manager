@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+/data
 data/
 proxies.txt
 proxy.txt
