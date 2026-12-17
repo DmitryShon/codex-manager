@@ -384,3 +384,49 @@ def test_web_api_gateway_apply_and_revert_endpoints(tmp_path):
         assert rv["ok"] is True
         assert rv["codex_config"]["applied"] is False
         assert inspect_codex_gateway_config(codex_dir)["applied"] is False
+
+
+def test_gateway_service_requests_match_signed_in_account_and_unlock_usage(tmp_path):
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    # acc01 has 15% 5h, acc02 has 25% 5h (and window is signed into org-acc02)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    store.update(active_alias="acc02")
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    seen: list[tuple[str, str, str]] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        seen.append((url, proxy_url, headers.get("ChatGPT-Account-Id", "")))
+        if "wham/accounts/check" in url:
+            return _make_upstream_resp(200, [b'{"accounts":{"org-acc02":{"ok":true}}}'], content_type="application/json")
+        if "wham/usage" in url:
+            return _make_upstream_resp(
+                200,
+                [
+                    b'{"plan_type":"plus","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100},"secondary_window":{"used_percent":30}}}'
+                ],
+                content_type="application/json",
+            )
+        return _make_upstream_resp(200, [b'{"ok":true}'], content_type="application/json")
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    # Service request for org-acc02 MUST hit acc02 (not acc01 with lower quota) and MUST NOT create sticky session
+    r_chk = client.get("/backend-api/wham/accounts/check", headers={"ChatGPT-Account-Id": "org-acc02"})
+    assert r_chk.status_code == 200
+    assert r_chk.headers["x-codexmgr-account"] == "acc02"
+    assert seen[0][1] == "http://u2:pw2@10.0.0.2:8002"
+    assert seen[0][2] == "org-acc02"
+    assert engine.status()["sticky_sessions"] == []
+
+    # Usage endpoint on exhausted acc02 still returns allowed=true while acc01 has spare quota
+    r_use = client.get("/backend-api/wham/usage", headers={"ChatGPT-Account-Id": "org-acc02"})
+    assert r_use.status_code == 200
+    body_use = r_use.json()
+    assert body_use["rate_limit"]["allowed"] is True
+    assert body_use["rate_limit"]["limit_reached"] is False
+    assert db.get_account("acc02")["quota_5h_used_pct"] == 100.0
+    assert len(engine.status()["recent_requests"]) == 2

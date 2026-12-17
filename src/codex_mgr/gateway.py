@@ -615,6 +615,7 @@ class CodexGatewayEngine:
         self._sticky: dict[str, StickySession] = {}
         self._temp_blocked: dict[str, tuple[float, str]] = {}
         self._recent_failovers: deque[dict[str, Any]] = deque(maxlen=25)
+        self._recent_requests: deque[dict[str, Any]] = deque(maxlen=30)
         self._stats: dict[str, int] = {
             "total_requests": 0,
             "responses_requests": 0,
@@ -663,6 +664,124 @@ class CodexGatewayEngine:
         with self._lock:
             self._temp_blocked[alias] = (time.monotonic() + max(30.0, duration_sec), reason)
 
+    def _record_request_trace(
+        self,
+        *,
+        method: str,
+        path: str,
+        alias: str | None,
+        status: int,
+        latency_ms: int,
+        kind: str,
+    ) -> None:
+        with self._lock:
+            self._recent_requests.appendleft(
+                {
+                    "timestamp": _utc_now_iso(),
+                    "method": method,
+                    "path": path[:120],
+                    "alias": alias,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "kind": kind,
+                }
+            )
+
+    def _build_candidate_from_row(
+        self,
+        acc: dict[str, Any],
+        *,
+        active_alias: str | None,
+        now_utc: datetime,
+        cdir: Path,
+    ) -> CandidateAccount | None:
+        alias = str(acc["alias"])
+        if not acc.get("proxy_id"):
+            return None
+        proxy_row = self.db.get_proxy(acc["proxy_id"])
+        if not proxy_row or not proxy_row.get("raw_url"):
+            return None
+        if proxy_row.get("verdict") in ("dead", "burned"):
+            return None
+
+        acc_path = account_dir(self.settings, alias)
+        auth_doc = load_codex_auth_file(acc_path)
+        if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+            return None
+        tokens = auth_doc["tokens"]
+        access_token = str(tokens.get("access_token") or "").strip()
+        if not access_token:
+            return None
+        exp_dt = decode_jwt_exp(access_token)
+        if exp_dt is not None and (exp_dt - now_utc).total_seconds() <= MIN_TOKEN_TTL_SEC:
+            return None
+
+        chatgpt_acc_id = (
+            tokens.get("account_id")
+            or extract_account_id_from_jwt(tokens.get("id_token"))
+            or extract_account_id_from_jwt(access_token)
+        )
+        inst_id = _ensure_account_installation_id(self.settings, alias, cdir)
+        q5h = float(acc["quota_5h_used_pct"]) if acc.get("quota_5h_used_pct") is not None else 0.0
+        qwk = float(acc["quota_weekly_used_pct"]) if acc.get("quota_weekly_used_pct") is not None else 0.0
+        return CandidateAccount(
+            alias=alias,
+            account_id_db=int(acc["id"]),
+            proxy_url=str(proxy_row["raw_url"]),
+            proxy_country=proxy_row.get("country"),
+            access_token=access_token,
+            chatgpt_account_id=str(chatgpt_acc_id) if chatgpt_acc_id else None,
+            installation_id=inst_id,
+            quota_5h=q5h,
+            quota_weekly=qwk,
+            is_active=(alias == active_alias),
+        )
+
+    def _find_service_candidate(
+        self,
+        incoming_account_id: str | None,
+        *,
+        exclude: set[str],
+    ) -> CandidateAccount | None:
+        """Select account for non-chat workspace/account/settings endpoints.
+
+        Must match the desktop app's signed-in ChatGPT-Account-Id (or active_alias) so
+        `/wham/accounts/check` and `/wham/settings/user` never fail workspace verification.
+        """
+        self._prune_stale()
+        active_alias = detect_active_alias(self.settings, self.db, self.settings_store, codex_dir=self.codex_dir)
+        if active_alias:
+            try:
+                sync_live_auth_for_alias(self.settings, self.db, active_alias, codex_dir=self.codex_dir)
+            except Exception:
+                pass
+
+        now_utc = datetime.now(timezone.utc)
+        cdir = Path(self.codex_dir) if self.codex_dir is not None else (Path.home() / ".codex")
+        active_cand: CandidateAccount | None = None
+        fallback_ready: list[CandidateAccount] = []
+
+        for acc in self.db.list_accounts():
+            alias = str(acc["alias"])
+            if alias in exclude or acc.get("status") == "deactivated":
+                continue
+            cand = self._build_candidate_from_row(acc, active_alias=active_alias, now_utc=now_utc, cdir=cdir)
+            if cand is None:
+                continue
+            if incoming_account_id and cand.chatgpt_account_id == incoming_account_id:
+                return cand
+            if alias == active_alias:
+                active_cand = cand
+            if acc.get("status") == "codex_ready" and not self.db.is_in_cooldown(acc)[0]:
+                fallback_ready.append(cand)
+
+        if active_cand is not None:
+            return active_cand
+        if fallback_ready:
+            fallback_ready.sort(key=lambda c: (c.quota_5h, c.quota_weekly, c.alias))
+            return fallback_ready[0]
+        return None
+
     def _list_candidates(self, *, exclude: set[str] | None = None) -> list[CandidateAccount]:
         self._prune_stale()
         excluded = exclude or set()
@@ -685,49 +804,9 @@ class CodexGatewayEngine:
                 continue
             if self.db.is_in_cooldown(acc)[0]:
                 continue
-            if not acc.get("proxy_id"):
-                continue
-            proxy_row = self.db.get_proxy(acc["proxy_id"])
-            if not proxy_row or not proxy_row.get("raw_url"):
-                continue
-            if proxy_row.get("verdict") in ("dead", "burned"):
-                continue
-
-            acc_path = account_dir(self.settings, alias)
-            auth_doc = load_codex_auth_file(acc_path)
-            if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
-                continue
-            tokens = auth_doc["tokens"]
-            access_token = str(tokens.get("access_token") or "").strip()
-            if not access_token:
-                continue
-            exp_dt = decode_jwt_exp(access_token)
-            if exp_dt is not None and (exp_dt - now_utc).total_seconds() <= MIN_TOKEN_TTL_SEC:
-                continue
-
-            chatgpt_acc_id = (
-                tokens.get("account_id")
-                or extract_account_id_from_jwt(tokens.get("id_token"))
-                or extract_account_id_from_jwt(access_token)
-            )
-            inst_id = _ensure_account_installation_id(self.settings, alias, cdir)
-
-            q5h = float(acc["quota_5h_used_pct"]) if acc.get("quota_5h_used_pct") is not None else 0.0
-            qwk = float(acc["quota_weekly_used_pct"]) if acc.get("quota_weekly_used_pct") is not None else 0.0
-            out.append(
-                CandidateAccount(
-                    alias=alias,
-                    account_id_db=int(acc["id"]),
-                    proxy_url=str(proxy_row["raw_url"]),
-                    proxy_country=proxy_row.get("country"),
-                    access_token=access_token,
-                    chatgpt_account_id=str(chatgpt_acc_id) if chatgpt_acc_id else None,
-                    installation_id=inst_id,
-                    quota_5h=q5h,
-                    quota_weekly=qwk,
-                    is_active=(alias == active_alias),
-                )
-            )
+            cand = self._build_candidate_from_row(acc, active_alias=active_alias, now_utc=now_utc, cdir=cdir)
+            if cand is not None:
+                out.append(cand)
         return out
 
     def _pick_best_candidate(
@@ -933,6 +1012,7 @@ class CodexGatewayEngine:
             ]
             stats = dict(self._stats)
             recent_failovers = list(self._recent_failovers)
+            recent_requests = list(self._recent_requests)
             temp_blocked = list(self._temp_blocked.keys())
 
         return {
@@ -945,6 +1025,7 @@ class CodexGatewayEngine:
             "temp_blocked_aliases": temp_blocked,
             "sticky_sessions": sticky_list,
             "recent_failovers": recent_failovers,
+            "recent_requests": recent_requests,
             "stats": stats,
             "codex_config": inspect_codex_gateway_config(self.codex_dir),
         }
@@ -958,7 +1039,134 @@ class CodexGatewayEngine:
             return str(payload["prompt_cache_key"]).strip()
         return "default"
 
+    async def _handle_service_request(
+        self,
+        *,
+        method: str,
+        upstream_path: str,
+        upstream_url: str,
+        incoming_headers: dict[str, str],
+        raw_body: bytes,
+        is_usage: bool,
+    ) -> Response:
+        """Forward non-chat workspace/account/settings/models requests strictly on the signed-in account."""
+        t0 = time.monotonic()
+        incoming_acc_id = next(
+            (v.strip() for k, v in incoming_headers.items() if k.lower() == "chatgpt-account-id" and v.strip()),
+            None,
+        )
+        cand = self._find_service_candidate(incoming_acc_id, exclude=set())
+        if cand is None:
+            self._inc("blocked_no_accounts", 1)
+            self._record_request_trace(
+                method=method,
+                path=upstream_path,
+                alias=None,
+                status=503,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                kind="service",
+            )
+            return JSONResponse(
+                {
+                    "error": {
+                        "message": "CodexManager gateway: no active account with valid proxy available.",
+                        "type": "codex_mgr_no_accounts",
+                    }
+                },
+                status_code=503,
+            )
+
+        # Preserve original headers cleanly, swapping only auth + account_id + hop-by-hop headers
+        up_headers: dict[str, str] = {}
+        for k, v in incoming_headers.items():
+            if k.lower() in _HOP_BY_HOP_HEADERS:
+                continue
+            up_headers[k] = v
+        up_headers["Authorization"] = f"Bearer {cand.access_token}"
+        if cand.chatgpt_account_id:
+            up_headers["ChatGPT-Account-Id"] = cand.chatgpt_account_id
+
+        try:
+            up_resp = await self._upstream_stream_fn(
+                method,
+                upstream_url,
+                up_headers,
+                raw_body if raw_body else None,
+                cand.proxy_url,
+                60.0,
+            )
+        except Exception as exc:
+            self._inc("upstream_errors", 1)
+            self._record_request_trace(
+                method=method,
+                path=upstream_path,
+                alias=cand.alias,
+                status=502,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                kind="service",
+            )
+            return JSONResponse(
+                {"error": {"message": f"CodexManager gateway proxy error ({type(exc).__name__})"}},
+                status_code=502,
+            )
+
+        status_code = up_resp.status_code
+        ctype = up_resp.headers.get("content-type", "").lower()
+        resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
+        resp_hdrs["X-CodexMgr-Account"] = cand.alias
+
+        if "text/event-stream" in ctype:
+            self._record_request_trace(
+                method=method,
+                path=upstream_path,
+                alias=cand.alias,
+                status=status_code,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                kind="service_sse",
+            )
+            return StreamingResponse(
+                up_resp.chunks,
+                status_code=status_code,
+                headers=resp_hdrs,
+                media_type="text/event-stream",
+            )
+
+        buf = bytearray()
+        try:
+            async for ch in up_resp.chunks:
+                buf.extend(ch)
+        finally:
+            await up_resp.aclose()
+        raw_resp = bytes(buf)
+
+        if is_usage and status_code == 200:
+            self._update_quota_from_usage_body(cand, raw_resp)
+            # If signed-in window account hit limit, keep UI unlocked while healthy pool accounts exist
+            try:
+                u_obj = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                if isinstance(u_obj, dict) and isinstance(u_obj.get("rate_limit"), dict):
+                    rl = u_obj["rate_limit"]
+                    if rl.get("limit_reached") is True or rl.get("allowed") is False:
+                        pool = self._list_candidates(exclude={cand.alias})
+                        if self._pick_best_candidate(pool, is_new_chat=False) is not None:
+                            rl["allowed"] = True
+                            rl["limit_reached"] = False
+                            raw_resp = json.dumps(u_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            except Exception:
+                pass
+
+        self._record_request_trace(
+            method=method,
+            path=upstream_path,
+            alias=cand.alias,
+            status=status_code,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            kind="usage" if is_usage else "service",
+        )
+        return Response(content=raw_resp, status_code=status_code, headers=resp_hdrs)
+
     async def handle_request(self, request: Request, full_path: str) -> Response:
+        t0 = time.monotonic()
         self._inc("total_requests", 1)
         method = request.method.upper()
         query = request.url.query
@@ -975,8 +1183,19 @@ class CodexGatewayEngine:
         is_responses = method == "POST" and upstream_path.rstrip("/").endswith("/codex/responses")
         is_usage = method == "GET" and upstream_path.rstrip("/").endswith("/wham/usage")
 
+        # Non-chat workspace/account/settings/models endpoints must match the app's signed-in account
+        if not is_responses:
+            return await self._handle_service_request(
+                method=method,
+                upstream_path=upstream_path,
+                upstream_url=upstream_url,
+                incoming_headers=incoming_headers,
+                raw_body=raw_body,
+                is_usage=is_usage,
+            )
+
         parsed_payload: dict[str, Any] | None = None
-        if is_responses and raw_body:
+        if raw_body:
             self._inc("responses_requests", 1)
             try:
                 decoded = json.loads(raw_body.decode("utf-8"))
@@ -1157,6 +1376,14 @@ class CodexGatewayEngine:
 
                 resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
                 resp_hdrs["X-CodexMgr-Account"] = cand.alias
+                self._record_request_trace(
+                    method=method,
+                    path=upstream_path,
+                    alias=cand.alias,
+                    status=status_code,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    kind="responses_sse",
+                )
                 return StreamingResponse(
                     _stream_sse(pre_chunks, it, stream_exhausted, up_resp),
                     status_code=status_code,
@@ -1164,30 +1391,25 @@ class CodexGatewayEngine:
                     media_type="text/event-stream",
                 )
 
-            # Standard non-SSE response (or usage/models/settings GET)
-            if is_usage:
-                buf = bytearray()
-                try:
-                    async for ch in up_resp.chunks:
-                        buf.extend(ch)
-                finally:
-                    await up_resp.aclose()
-                raw_resp = bytes(buf)
-                if status_code == 200:
-                    self._update_quota_from_usage_body(cand, raw_resp)
-                resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
-                resp_hdrs["X-CodexMgr-Account"] = cand.alias
-                return Response(content=raw_resp, status_code=status_code, headers=resp_hdrs)
-
-            # Stream other non-SSE/SSE responses directly
+            # Standard non-SSE response
+            buf = bytearray()
+            try:
+                async for ch in up_resp.chunks:
+                    buf.extend(ch)
+            finally:
+                await up_resp.aclose()
+            raw_resp = bytes(buf)
             resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
             resp_hdrs["X-CodexMgr-Account"] = cand.alias
-            return StreamingResponse(
-                up_resp.chunks,
-                status_code=status_code,
-                headers=resp_hdrs,
-                media_type=up_resp.headers.get("content-type"),
+            self._record_request_trace(
+                method=method,
+                path=upstream_path,
+                alias=cand.alias,
+                status=status_code,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                kind="responses_json",
             )
+            return Response(content=raw_resp, status_code=status_code, headers=resp_hdrs)
 
         return JSONResponse(last_error_body, status_code=last_error_status)
 
