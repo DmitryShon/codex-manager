@@ -119,7 +119,8 @@ def test_codex_config_apply_backup_and_clean_revert(tmp_path):
     assert st["backup_exists"] is True
 
     applied_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
-    # Root keys must appear before [mcp_servers.mytool]
+    # Root keys must appear before [mcp_servers.mytool] and must NOT override chatgpt_base_url
+    assert "chatgpt_base_url" not in applied_text
     assert applied_text.index('model_provider = "codex_mgr"') < applied_text.index("[mcp_servers.mytool]")
     assert "[model_providers.codex_mgr]" in applied_text
     assert '# [codex-mgr-orig] model_provider = "openai"' in applied_text

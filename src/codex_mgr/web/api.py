@@ -2314,8 +2314,15 @@ def create_app(
                 pass
             _sync_router_to_active(rt)
         if rt.enable_gateway and rt.gateway is not None and rt.settings_store.load().gateway_enabled:
+            gw_cfg = rt.settings_store.load()
             try:
-                await rt.gateway.start(rt.settings_store.load().gateway_port)
+                await rt.gateway.start(gw_cfg.gateway_port)
+            except OSError:
+                pass
+            # Upgrade legacy v2.7.0/v2.7.1 block that contained chatgpt_base_url (breaks ChatGPT.app workspace load)
+            try:
+                if inspect_codex_gateway_config(rt.codex_dir).get("needs_upgrade"):
+                    apply_gateway_to_codex_config(gw_cfg.gateway_port, codex_dir=rt.codex_dir)
             except OSError:
                 pass
         if rt.enable_scheduler:

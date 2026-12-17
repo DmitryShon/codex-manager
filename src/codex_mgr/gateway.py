@@ -144,7 +144,7 @@ def _split_toml_root_and_tables(text: str) -> tuple[str, str]:
 def _comment_conflicting_root_keys(root_text: str) -> str:
     out: list[str] = []
     for line in root_text.splitlines():
-        if re.match(r"^\s*(chatgpt_base_url|model_provider)\s*=", line):
+        if re.match(r"^\s*model_provider\s*=", line):
             out.append(f"{ORIG_COMMENT_PREFIX}{line}")
         else:
             out.append(line)
@@ -158,13 +158,19 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
     bak_path = cdir / "config.toml.codex-mgr.bak"
     applied = False
     configured_port: int | None = None
+    has_legacy_chatgpt_base_url = False
     if cfg_path.exists():
         try:
             text = cfg_path.read_text(encoding="utf-8")
             applied = TOP_START_MARKER in text and PROVIDER_START_MARKER in text
-            m = re.search(r'chatgpt_base_url\s*=\s*"http://127\.0\.0\.1:(\d+)/backend-api/"', text)
+            m = re.search(
+                r'(?:base_url|chatgpt_base_url)\s*=\s*"http://127\.0\.0\.1:(\d+)/backend-api',
+                text,
+            )
             if m:
                 configured_port = int(m.group(1))
+            if applied and "chatgpt_base_url = \"http://127.0.0.1:" in text:
+                has_legacy_chatgpt_base_url = True
         except OSError:
             pass
     return {
@@ -173,6 +179,7 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
         "config_path": str(cfg_path),
         "backup_exists": bak_path.exists(),
         "backup_path": str(bak_path),
+        "needs_upgrade": has_legacy_chatgpt_base_url,
     }
 
 
@@ -206,7 +213,6 @@ def apply_gateway_to_codex_config(
     top_block = "\n".join(
         [
             TOP_START_MARKER,
-            f'chatgpt_base_url = "http://{host}:{int(port)}/backend-api/"',
             'model_provider = "codex_mgr"',
             TOP_END_MARKER,
         ]
