@@ -121,7 +121,19 @@ def install_cli_and_skills(
     """Install global `~/.local/bin/codex-mgr` wrapper, `~/.config/codex-mgr/home`, and agent SKILL.md files."""
     home = (home_dir or Path.home()).resolve()
     ptr = pointer_file or (home / ".config" / "codex-mgr" / "home" if home_dir else HOME_POINTER_FILE)
-    save_home_pointer(settings.root_dir, ptr)
+    existing_home = read_home_pointer(ptr)
+    standalone_app_support = (home / "Library" / "Application Support" / "CodexManager").resolve()
+    # Never overwrite an existing standalone Application Support home pointer when running `skill install` from a repo checkout
+    if (
+        existing_home is not None
+        and existing_home.resolve() == standalone_app_support
+        and (standalone_app_support / "data" / "vault.db").is_file()
+        and settings.root_dir.resolve() != standalone_app_support
+    ):
+        effective_home = existing_home.resolve()
+    else:
+        effective_home = settings.root_dir.resolve()
+        save_home_pointer(effective_home, ptr)
 
     warnings: list[str] = []
     cli_wrapper_path = home / ".local" / "bin" / "codex-mgr"
@@ -136,7 +148,7 @@ def install_cli_and_skills(
             wrapper_script = (
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
-                f"export CODEX_MGR_HOME=\"${{CODEX_MGR_HOME:-{shlex.quote(str(settings.root_dir))}}}\"\n"
+                f"export CODEX_MGR_HOME=\"${{CODEX_MGR_HOME:-{shlex.quote(str(effective_home))}}}\"\n"
                 f"exec {shlex.quote(str(resolved_bin))} \"$@\"\n"
             )
             tmp = cli_wrapper_path.with_name("codex-mgr.tmp")

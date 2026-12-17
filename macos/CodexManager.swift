@@ -139,7 +139,21 @@ final class BackendController {
             }
         }
 
-        // 3. Saved home pointer (~/.config/codex-mgr/home) pointing to a repo checkout with .venv
+        let appSupport = homeDir.appendingPathComponent("Library/Application Support/CodexManager", isDirectory: true)
+        let appSupportHasDB = fm.fileExists(atPath: appSupport.appendingPathComponent("data/vault.db").path)
+        let isInstalledInApplications = Bundle.main.bundleURL.path.hasPrefix("/Applications/")
+
+        // 3. Standalone DMG installation takes precedence over ~/.config/codex-mgr/home
+        // when installed in /Applications or when standalone data/vault.db already exists.
+        // Prevents /Applications/CodexManager.app from silently jumping to a stale repo DB after updates.
+        if !forceStandalone && hasBundledPayload && (isInstalledInApplications || appSupportHasDB) {
+            self.dataRoot = appSupport
+            self.runtimeDir = appSupport.appendingPathComponent("runtime/app", isDirectory: true)
+            self.isStandalone = true
+            return
+        }
+
+        // 4. Saved home pointer (~/.config/codex-mgr/home) pointing to a repo checkout with .venv
         if !forceStandalone {
             let ptrFile = homeDir.appendingPathComponent(".config/codex-mgr/home")
             if let raw = try? String(contentsOf: ptrFile, encoding: .utf8) {
@@ -156,8 +170,7 @@ final class BackendController {
             }
         }
 
-        // 4. Standalone DMG installation -> ~/Library/Application Support/CodexManager
-        let appSupport = homeDir.appendingPathComponent("Library/Application Support/CodexManager", isDirectory: true)
+        // 5. Fallback standalone DMG installation -> ~/Library/Application Support/CodexManager
         self.dataRoot = appSupport
         self.runtimeDir = appSupport.appendingPathComponent("runtime/app", isDirectory: true)
         self.isStandalone = true
