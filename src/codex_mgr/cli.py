@@ -1643,7 +1643,13 @@ def acc_check_email_ready(
 def acc_change_email(
     alias: str = typer.Argument(...),
     new_email: str = typer.Option(..., "--new-email"),
-    code: str | None = typer.Option(None, "--code", help="Код подтверждения с почты"),
+    code: str | None = typer.Option(None, "--code", help="Код подтверждения с новой почты"),
+    reauth: bool = typer.Option(
+        True,
+        "--reauth/--no-reauth",
+        help="После подтверждения --code сразу перелогиниться под новой почтой и перевыпустить codex_auth.json",
+    ),
+    keep_open: bool = typer.Option(False, "--keep-open", help="Не закрывать браузер после завершения смены email"),
     force: bool = typer.Option(False, "--force"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -1651,12 +1657,54 @@ def acc_change_email(
     acc = _require_account(db, alias, as_json)
     if _check_cooldown_block(db, acc, force, as_json):
         return
+    acc_path = account_dir(settings, alias)
     session = _require_profile_session(settings, db, acc, as_json)
-    with connect_cdp_page(session) as (_, _, page):
-        res = run_change_email_flow(page, session, acc, new_email=new_email, email_code=code)
+
+    with connect_cdp_page(session, new_tab=not bool(code)) as (_, _, page):
+        res = run_change_email_flow(
+            page,
+            session,
+            acc,
+            new_email=new_email,
+            email_code=code,
+            account_path=acc_path,
+        )
+
     if res.ok:
         db.record_credential_backup(acc["id"], "email", acc.get("email"))
         db.update_account(alias, email=new_email)
+        if acc.get("totp_secret"):
+            save_qr_png(build_otpauth_uri(acc["totp_secret"], new_email), acc_path / "2fa_qr.png")
+        acc = db.get_account(alias) or acc
+
+        # OpenAI automatically logs out all sessions after email change -> re-login & re-issue Codex OAuth
+        if reauth and acc.get("proxy_id"):
+            proxy_row = db.get_proxy(acc["proxy_id"])
+            with connect_cdp_page(session, new_tab=True) as (_, _, page2):
+                r_login = run_login_flow(page2, session, acc, acc_path)
+                res.data["relogin_status"] = r_login.status
+                if r_login.ok and proxy_row is not None:
+                    r_oauth = run_codex_oauth_flow(
+                        page2,
+                        session,
+                        acc,
+                        proxy_row["raw_url"],
+                        acc_path,
+                    )
+                    res.data["codex_auth_status"] = r_oauth.status
+                    if r_oauth.ok:
+                        oauth_upd: dict[str, Any] = {"status": "codex_ready"}
+                        if r_oauth.data.get("token_expires_at"):
+                            oauth_upd["token_expires_at"] = r_oauth.data["token_expires_at"]
+                        db.update_account(alias, **oauth_upd)
+                        res.message = (
+                            f"Email успешно сменён на {new_email}; "
+                            "выполнен повторный вход и перевыпущен codex_auth.json."
+                        )
+                        page2.close()
+        if not keep_open:
+            _close_profile_quiet(settings, session.profile_id)
+
     db.log_event(acc["id"], "change_email", res.status, {"message": res.message})
     _output_flow_result(res, as_json)
 

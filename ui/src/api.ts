@@ -204,6 +204,23 @@ export const api = {
     });
   },
 
+  recoverExpiredAccounts(payload: {
+    include_session_expired?: boolean;
+    probe_jail?: boolean;
+    verify_reserve?: number;
+    auto_swap_proxy?: boolean;
+  } = {}): Promise<{ ok: boolean; job: JobRecord }> {
+    return request('/api/accounts/recover-expired', {
+      method: 'POST',
+      body: JSON.stringify({
+        include_session_expired: payload.include_session_expired !== false,
+        probe_jail: payload.probe_jail !== false,
+        verify_reserve: payload.verify_reserve ?? 1,
+        auto_swap_proxy: payload.auto_swap_proxy !== false,
+      }),
+    });
+  },
+
   deleteAccount(
     alias: string,
     opts: { blacklist?: boolean; reason?: string; keep_files?: boolean } = {}

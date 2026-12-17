@@ -145,6 +145,215 @@ def run_login_flow(
         return _run_login_flow_inner(page, session, account, account_path, has_passkey_attached=has_pk)
 
 
+def complete_openai_auth_form(
+    page: Any,
+    session: BrowserSession,
+    account: dict[str, Any],
+    account_path: Path,
+    *,
+    has_passkey_attached: bool = False,
+) -> FlowResult | None:
+    """Complete the auth.openai.com login form (email -> password/passkey -> TOTP 2FA).
+
+    Returns None on success (form submitted without terminal error or human takeover),
+    or a FlowResult when human/agent intervention or terminal error occurs.
+    """
+    alias = account["alias"]
+
+    if detect_captcha(page):
+        return make_needs_human(
+            alias,
+            session,
+            page,
+            next_action="human_captcha",
+            message="Обнаружена CAPTCHA на странице входа OpenAI.",
+        )
+
+    term_err = _detect_auth_terminal_error(page)
+    if term_err is not None:
+        term_status, term_msg = term_err
+        return FlowResult(
+            ok=False,
+            status=term_status,
+            account=alias,
+            profile_id=session.profile_id,
+            cdp_url=session.cdp_url,
+            current_url=str(page.url),
+            next_action="none",
+            message=term_msg,
+            data={"error_code": term_status},
+        )
+
+    used_passkey = False
+    pwd_already_visible = find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=500) is not None
+    otp_already_visible = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=500) is not None
+
+    if not pwd_already_visible and not otp_already_visible:
+        email_input = find_first_visible(page, EMAIL_INPUT_SELECTORS, timeout_ms=8000)
+        if email_input is None:
+            return make_needs_agent(
+                alias,
+                session,
+                page,
+                message="Не найдено поле ввода email на экране входа OpenAI.",
+                account_path=account_path,
+                screenshot_name="login_no_email",
+            )
+
+        email_input.fill(account["email"])
+        _submit_input_form(email_input)
+
+        # Wait up to 8s for redirect to either /log-in/password OR /email-verification
+        deadline_step2 = time.monotonic() + 8.0
+        while time.monotonic() < deadline_step2:
+            page.wait_for_timeout(500)
+            if detect_captcha(page):
+                return make_needs_human(
+                    alias,
+                    session,
+                    page,
+                    next_action="human_captcha",
+                    message="Обнаружена CAPTCHA после ввода email.",
+                )
+            if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
+                break
+            if "email-verification" in str(page.url or "").lower():
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                pw_switch = None
+                pk_switch = None
+                ev_deadline = time.monotonic() + 8.0
+                while time.monotonic() < ev_deadline:
+                    if detect_captcha(page):
+                        return make_needs_human(
+                            alias,
+                            session,
+                            page,
+                            next_action="human_captcha",
+                            message="Обнаружена CAPTCHA на странице проверки email.",
+                        )
+                    if has_passkey_attached:
+                        pk_switch = find_first_visible(page, SWITCH_TO_PASSKEY_SELECTORS, timeout_ms=400)
+                        if pk_switch is not None:
+                            break
+                    if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=300) is not None:
+                        break
+                    pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=600)
+                    if pw_switch is not None:
+                        break
+                    page.wait_for_timeout(300)
+                if pk_switch is not None:
+                    # Re-attach virtual authenticator directly on auth.openai.com (cross-origin resets WebAuthn)
+                    with virtual_passkey_context(page, account_path):
+                        pk_switch.click()
+                        page.wait_for_timeout(4000)
+                    used_passkey = True
+                    break
+                if pw_switch is not None:
+                    pw_switch.click()
+                    page.wait_for_timeout(1500)
+                    break
+                if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
+                    break
+                return make_needs_human(
+                    alias,
+                    session,
+                    page,
+                    next_action="email_code",
+                    message="OpenAI требует код с почты (нет ссылки входа по паролю) — введите код в открытом окне.",
+                )
+
+    if detect_captcha(page):
+        return make_needs_human(
+            alias,
+            session,
+            page,
+            next_action="human_captcha",
+            message="Обнаружена CAPTCHA перед вводом пароля.",
+        )
+
+    if not used_passkey and not otp_already_visible:
+        pwd_input = find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=6000)
+        if pwd_input is None:
+            return make_needs_agent(
+                alias,
+                session,
+                page,
+                message="Не найдено поле пароля после ввода email.",
+                account_path=account_path,
+                screenshot_name="login_no_password",
+            )
+
+        pwd_input.fill(account["password"])
+        _submit_input_form(pwd_input)
+        page.wait_for_timeout(3000)
+
+    if detect_captcha(page):
+        return make_needs_human(
+            alias,
+            session,
+            page,
+            next_action="human_captcha",
+            message="Обнаружена CAPTCHA после ввода пароля.",
+        )
+
+    term_err = _detect_auth_terminal_error(page)
+    if term_err is not None:
+        term_status, term_msg = term_err
+        return FlowResult(
+            ok=False,
+            status=term_status,
+            account=alias,
+            profile_id=session.profile_id,
+            cdp_url=session.cdp_url,
+            current_url=str(page.url),
+            next_action="none",
+            message=term_msg,
+            data={"error_code": term_status},
+        )
+
+    # Handle MFA / TOTP challenge (language-independent via URL + input attributes)
+    otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=6000)
+    if otp_input is not None:
+        cur_url_low = str(page.url or "").lower()
+        is_email_otp = "email-verification" in cur_url_low
+        if is_email_otp:
+            return make_needs_human(
+                alias,
+                session,
+                page,
+                next_action="email_code",
+                message="OpenAI запросил одноразовый код с почты после пароля — введите код в открытом окне.",
+            )
+
+        if not account.get("totp_secret"):
+            return make_needs_human(
+                alias,
+                session,
+                page,
+                next_action="email_code",
+                message="OpenAI запросил 2FA/код, но totp_secret не задан в vault.db.",
+            )
+
+        code = _fresh_totp(account["totp_secret"])
+        otp_input.fill(code)
+        _submit_input_form(otp_input)
+        page.wait_for_timeout(3500)
+
+    if detect_captcha(page):
+        return make_needs_human(
+            alias,
+            session,
+            page,
+            next_action="human_captcha",
+            message="Обнаружена CAPTCHA после ввода 2FA.",
+        )
+
+    return None
+
+
 def _run_login_flow_inner(
     page: Any,
     session: BrowserSession,
@@ -190,170 +399,31 @@ def _run_login_flow_inner(
             },
         )
 
-    login_btn = find_first_visible(page, LOGIN_BUTTON_SELECTORS, timeout_ms=6000)
-    if login_btn is not None:
-        login_btn.click()
-        page.wait_for_timeout(2000)
-
-    if detect_captcha(page):
-        return make_needs_human(
-            alias,
-            session,
-            page,
-            next_action="human_captcha",
-            message="Обнаружена CAPTCHA на странице входа OpenAI.",
-        )
-
-    email_input = find_first_visible(page, EMAIL_INPUT_SELECTORS, timeout_ms=8000)
-    if email_input is None:
-        return make_needs_agent(
-            alias,
-            session,
-            page,
-            message="Не найдено поле ввода email на экране входа OpenAI.",
-            account_path=account_path,
-            screenshot_name="login_no_email",
-        )
-
-    email_input.fill(account["email"])
-    _submit_input_form(email_input)
-
-    # Wait up to 12s for redirect to either /log-in/password OR /email-verification
-    used_passkey = False
-    deadline_step2 = time.monotonic() + 12.0
-    while time.monotonic() < deadline_step2:
-        page.wait_for_timeout(500)
-        if detect_captcha(page):
-            return make_needs_human(
-                alias,
-                session,
-                page,
-                next_action="human_captcha",
-                message="Обнаружена CAPTCHA после ввода email.",
-            )
-        if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
-            break
-        if "email-verification" in str(page.url or "").lower():
+    if find_first_visible(page, EMAIL_INPUT_SELECTORS, timeout_ms=1000) is None:
+        login_btn = find_first_visible(page, LOGIN_BUTTON_SELECTORS, timeout_ms=5000)
+        if login_btn is not None:
             try:
-                page.wait_for_load_state("domcontentloaded", timeout=8000)
+                login_btn.click(timeout=5000)
+                page.wait_for_timeout(1800)
             except Exception:
-                pass
-            pw_switch = None
-            pk_switch = None
-            ev_deadline = time.monotonic() + 15.0
-            while time.monotonic() < ev_deadline:
-                if detect_captcha(page):
-                    return make_needs_human(
-                        alias,
-                        session,
-                        page,
-                        next_action="human_captcha",
-                        message="Обнаружена CAPTCHA на странице проверки email.",
-                    )
-                if has_passkey_attached:
-                    pk_switch = find_first_visible(page, SWITCH_TO_PASSKEY_SELECTORS, timeout_ms=400)
-                    if pk_switch is not None:
-                        break
-                if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=300) is not None:
-                    break
-                pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=600)
-                if pw_switch is not None:
-                    break
-                page.wait_for_timeout(300)
-            if pk_switch is not None:
-                # Re-attach virtual authenticator directly on auth.openai.com (cross-origin resets WebAuthn)
-                with virtual_passkey_context(page, account_path):
-                    pk_switch.click()
-                    page.wait_for_timeout(4000)
-                used_passkey = True
-                break
-            if pw_switch is not None:
-                pw_switch.click()
+                page.goto("https://chatgpt.com/auth/login", wait_until="domcontentloaded", timeout=25000)
                 page.wait_for_timeout(1500)
-                break
-            if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
-                break
-            return make_needs_human(
-                alias,
-                session,
-                page,
-                next_action="email_code",
-                message="OpenAI требует код с почты (нет ссылки входа по паролю) — введите код в открытом окне.",
-            )
+        else:
+            page.goto("https://chatgpt.com/auth/login", wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(1500)
 
-    if detect_captcha(page):
-        return make_needs_human(
-            alias,
-            session,
-            page,
-            next_action="human_captcha",
-            message="Обнаружена CAPTCHA перед вводом пароля.",
-        )
-
-    if not used_passkey:
-        pwd_input = find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=10000)
-        if pwd_input is None:
-            return make_needs_agent(
-                alias,
-                session,
-                page,
-                message="Не найдено поле пароля после ввода email.",
-                account_path=account_path,
-                screenshot_name="login_no_password",
-            )
-
-        pwd_input.fill(account["password"])
-        _submit_input_form(pwd_input)
-        page.wait_for_timeout(3000)
-
-    if detect_captcha(page):
-        return make_needs_human(
-            alias,
-            session,
-            page,
-            next_action="human_captcha",
-            message="Обнаружена CAPTCHA после ввода пароля.",
-        )
-
-    # Handle MFA / TOTP challenge (language-independent via URL + input attributes)
-    otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=6000)
-    if otp_input is not None:
-        cur_url_low = str(page.url or "").lower()
-        is_email_otp = "email-verification" in cur_url_low
-        if is_email_otp:
-            return make_needs_human(
-                alias,
-                session,
-                page,
-                next_action="email_code",
-                message="OpenAI запросил одноразовый код с почты после пароля — введите код в открытом окне.",
-            )
-
-        if not account.get("totp_secret"):
-            return make_needs_human(
-                alias,
-                session,
-                page,
-                next_action="email_code",
-                message="OpenAI запросил 2FA/код, но totp_secret не задан в vault.db.",
-            )
-
-        code = _fresh_totp(account["totp_secret"])
-        otp_input.fill(code)
-        _submit_input_form(otp_input)
-        page.wait_for_timeout(3500)
-
-    if detect_captcha(page):
-        return make_needs_human(
-            alias,
-            session,
-            page,
-            next_action="human_captcha",
-            message="Обнаружена CAPTCHA после ввода 2FA.",
-        )
+    auth_err = complete_openai_auth_form(
+        page,
+        session,
+        account,
+        account_path,
+        has_passkey_attached=has_passkey_attached,
+    )
+    if auth_err is not None:
+        return auth_err
 
     try:
-        page.wait_for_url("https://chatgpt.com/**", timeout=20000)
+        page.wait_for_url("https://chatgpt.com/**", timeout=12000)
     except Exception:
         pass
     page.wait_for_timeout(2000)

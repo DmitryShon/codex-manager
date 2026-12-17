@@ -85,8 +85,8 @@ def run_bind_phone_flow(
     countries: list[int],
     *,
     max_price: float | None = None,
-    poll_timeout_sec: float = 150.0,
-    poll_interval_sec: float = 5.0,
+    poll_timeout_sec: float = 60.0,
+    poll_interval_sec: float = 4.0,
 ) -> FlowResult:
     alias = account["alias"]
 

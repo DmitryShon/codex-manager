@@ -467,6 +467,21 @@ export function App() {
     }
   };
 
+  const handleRecoverExpiredAccounts = async () => {
+    try {
+      const res = await api.recoverExpiredAccounts({ include_session_expired: true });
+      const job = res.job;
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 50));
+      notify('info', 'Восстановление аккаунтов запущено', job.message);
+    } catch (err) {
+      notify(
+        'error',
+        'Не удалось запустить восстановление',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
   const handleToggleAutoCheck = async () => {
     const currentEnabled = Boolean(overview?.settings?.auto_check_enabled);
     const currentInterval = overview?.settings?.auto_check_interval_min ?? 3;
@@ -573,6 +588,14 @@ export function App() {
     () =>
       jobs.some(
         (j) => j.kind === 'probe-jail-all' && (j.status === 'queued' || j.status === 'running')
+      ),
+    [jobs]
+  );
+
+  const bulkRecoverRunning = useMemo(
+    () =>
+      jobs.some(
+        (j) => j.kind === 'recover-expired' && (j.status === 'queued' || j.status === 'running')
       ),
     [jobs]
   );
@@ -707,9 +730,11 @@ export function App() {
                   bulkQuotaRunning={bulkQuotaRunning}
                   bulkWarmupRunning={bulkWarmupRunning}
                   bulkJailRunning={bulkJailRunning}
+                  bulkRecoverRunning={bulkRecoverRunning}
                   onCheckAllQuotas={() => void handleCheckAllQuotas()}
                   onWarmupAllAccounts={() => void handleWarmupAllAccounts()}
                   onProbeJailAllAccounts={() => void handleProbeJailAllAccounts()}
+                  onRecoverExpiredAccounts={() => void handleRecoverExpiredAccounts()}
                   onToggleAutoCheck={() => void handleToggleAutoCheck()}
                   onSwitch={(acc) => void handleSwitch(acc, false)}
                   onLaunchCodex={(acc) => void handleLaunchCodex(acc, false)}

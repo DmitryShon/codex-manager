@@ -965,6 +965,35 @@ def test_web_api_throttled_primary_triggers_jail_and_bulk_probe_jail_all(tmp_pat
         assert acc01["cooldown_until"] is not None
 
 
+def test_escalated_cooldown_hours_doubles_and_resets_after_clean_healthy(tmp_path: Path):
+    from codex_mgr.web.api import _compute_escalated_cooldown_hours
+
+    settings = _make_settings(tmp_path / "esc_cd")
+    db = _seed_db(settings)
+    acc = db.get_account("acc01")
+    assert acc is not None
+    acc_id = acc["id"]
+
+    # First jail -> 24h
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 24
+
+    # After 24h cooldown without clean healthy -> 48h
+    db.log_event(acc_id, "logout_all", "ok", {"cooldown_hours": 24})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 48
+
+    # After 48h jail -> 96h
+    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 48})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 96
+
+    # After 96h jail -> 168h (cap)
+    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 96})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 168
+
+    # Clean healthy jail probe resets escalation back to 24h
+    db.log_event(acc_id, "check", "healthy", {"jail_probe_status": "ok"})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 24
+
+
 
 
 

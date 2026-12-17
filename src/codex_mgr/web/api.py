@@ -487,6 +487,15 @@ class BulkJailProbeRequest(BaseModel):
     reasoning: Literal["none", "low", "medium", "high"] = "medium"
 
 
+class BulkRecoverRequest(BaseModel):
+    include_session_expired: bool = True
+    probe_jail: bool = True
+    verify_reserve: int = Field(default=1, ge=0, le=3)
+    auto_swap_proxy: bool = True
+    headless: bool | None = None
+    close_profile: bool = True
+
+
 class SetProxyRequest(BaseModel):
     proxy_id: int | None = None
     proxy: str | None = None
@@ -884,6 +893,62 @@ def _create_account_record(
     return acc, warning
 
 
+ESCALATION_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (24, 48, 96, 168)
+
+
+def _compute_escalated_cooldown_hours(db: VaultDB, account_id: int, base_hours: int = 24) -> int:
+    """Compute next jail cooldown duration with escalation (24h -> 48h -> 96h -> 168h).
+
+    Scans recent events backwards until the last clean healthy jail probe;
+    if the account already went through a cooldown/jail without recovering cleanly,
+    doubles the duration to the next step.
+    """
+    events = db.list_events(account_id=account_id, limit=40)
+    max_prev_hours = 0.0
+    jail_streak = 0
+    for ev in events:
+        etype = str(ev.get("event_type") or "")
+        estatus = str(ev.get("status") or "")
+        payload: dict[str, Any] = {}
+        raw_details = ev.get("details_json")
+        if isinstance(raw_details, str) and raw_details:
+            try:
+                parsed = json.loads(raw_details)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except Exception:
+                payload = {}
+        elif isinstance(ev.get("payload"), dict):
+            payload = ev["payload"]
+
+        # A clean healthy jail probe resets the escalation streak
+        if etype == "check" and estatus == "healthy" and payload.get("jail_probe_status") == "ok":
+            break
+
+        if etype == "check" and estatus == "jailed_403":
+            jail_streak += 1
+            h = payload.get("cooldown_hours")
+            if isinstance(h, (int, float)) and h > max_prev_hours:
+                max_prev_hours = float(h)
+            elif max_prev_hours < base_hours:
+                max_prev_hours = float(base_hours)
+        elif etype in ("cooldown_set", "logout_all"):
+            h = payload.get("cooldown_hours") or payload.get("hours")
+            if isinstance(h, (int, float)) and h > 0:
+                jail_streak += 1
+                if float(h) > max_prev_hours:
+                    max_prev_hours = float(h)
+
+    if max_prev_hours > 0:
+        for step in ESCALATION_COOLDOWN_STEPS_HOURS:
+            if step > max_prev_hours:
+                return step
+        return ESCALATION_COOLDOWN_STEPS_HOURS[-1]
+    if jail_streak >= 1:
+        return ESCALATION_COOLDOWN_STEPS_HOURS[1]
+    return base_hours
+
+
 def _execute_account_check_job(
     rt: AppRuntime,
     alias: str,
@@ -1097,6 +1162,7 @@ def _execute_account_check_job(
         else:
             diagnosis = "suspected_capacity_throttle"
 
+    applied_cooldown_hours: int | None = None
     if effective_status == "healthy":
         updates["status"] = "codex_ready"
         updates["cooldown_until"] = None
@@ -1104,11 +1170,16 @@ def _execute_account_check_job(
         updates["status"] = "session_expired"
     elif effective_status == "jailed_403":
         updates["status"] = "jailed_403"
+        escalated_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"], base_hours=24)
         cd_seconds = (
-            24 * 3600
+            escalated_hours * 3600
             if diagnosis == "account_capacity_jail"
-            else (effective_retry_after if (effective_retry_after and effective_retry_after > 60) else 24 * 3600)
+            else max(
+                escalated_hours * 3600,
+                int(effective_retry_after) if (effective_retry_after and effective_retry_after > 60) else 0,
+            )
         )
+        applied_cooldown_hours = max(1, round(cd_seconds / 3600))
         updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
 
     if updates:
@@ -1123,6 +1194,7 @@ def _execute_account_check_job(
             "effective_status": effective_status,
             "refreshed": refreshed,
             "diagnosis": diagnosis,
+            "cooldown_hours": applied_cooldown_hours,
             "reserve_checks": reserve_checks,
             "aliasmode_updated": swap_aliasmode_updated,
             "warning": swap_warning,
@@ -1130,6 +1202,7 @@ def _execute_account_check_job(
                 f"{alias}: {effective_status}, 5h={updates.get('quota_5h_used_pct', res.quota_5h_used_pct)}%, "
                 f"weekly={updates.get('quota_weekly_used_pct', res.quota_weekly_used_pct)}%, "
                 f"jail={res.jail_probe_status or '-'}"
+                + (f" → отлёга {applied_cooldown_hours}ч" if applied_cooldown_hours else "")
                 + (f" ({swap_warning})" if swap_warning else "")
             ),
         }
@@ -1138,7 +1211,13 @@ def _execute_account_check_job(
         acc["id"],
         "check",
         effective_status,
-        {**res.to_dict(), "diagnosis": diagnosis, "aliasmode_updated": swap_aliasmode_updated, "warning": swap_warning},
+        {
+            **res.to_dict(),
+            "diagnosis": diagnosis,
+            "cooldown_hours": applied_cooldown_hours,
+            "aliasmode_updated": swap_aliasmode_updated,
+            "warning": swap_warning,
+        },
     )
     rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "probe-jail" if probe_jail else "check"})
     return payload
@@ -1679,6 +1758,67 @@ def _execute_browser_action_job(
             rt.db.log_event(acc["id"], "login", res.status, {"message": res.message})
             return strip_secrets(res.to_dict())
 
+        if action == "recover":
+            if not acc.get("proxy_id"):
+                return {"ok": False, "status": "error", "message": "Нет прокси (fail-closed)"}
+            proxy_row = rt.db.get_proxy(acc["proxy_id"])
+            assert proxy_row is not None
+            if acc.get("cooldown_until"):
+                rt.db.update_account(alias, cooldown_until=None)
+            ctx.set_progress(35, f"Релогин + OAuth2 PKCE для {alias}...")
+            sms_client = HeroSMSClient(rt.settings.herosms_api_key) if rt.settings.herosms_api_key else None
+            try:
+                with connect_cdp_page(session, new_tab=True, cleanup_tabs=True) as (_, _, page):
+                    res = run_codex_oauth_flow(
+                        page,
+                        session,
+                        acc,
+                        proxy_row["raw_url"],
+                        acc_path,
+                        port=req.port,
+                        sms_client=sms_client,
+                        sms_countries=rt.settings.herosms_countries,
+                    )
+                    capture_headless_screenshot_if_needed(page, session, res, acc_path)
+                    if res.ok or res.status == "deactivated":
+                        page.close()
+            finally:
+                if sms_client is not None:
+                    sms_client.close()
+            res = _maybe_reopen_visible(rt.settings, session, res)
+            if not res.ok:
+                if res.status == "deactivated":
+                    rt.db.update_account(alias, status="deactivated", notes=res.message)
+                    if req.close_profile:
+                        try:
+                            with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                                drv.close_profile(session.profile_id)
+                        except Exception:
+                            pass
+                rt.db.log_event(acc["id"], "recover", res.status, {"message": res.message})
+                return strip_secrets(res.to_dict())
+
+            upd: dict[str, Any] = {"status": "codex_ready", "cooldown_until": None}
+            if res.data.get("token_expires_at"):
+                upd["token_expires_at"] = res.data["token_expires_at"]
+            if res.data.get("phone"):
+                upd["phone"] = res.data["phone"]
+            rt.db.update_account(alias, **upd)
+            if req.close_profile:
+                try:
+                    with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                        drv.close_profile(session.profile_id)
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "status": "ok",
+                "account": alias,
+                "oauth_ok": True,
+                "token_expires_at": res.data.get("token_expires_at"),
+                "message": f"{alias}: OAuth обновлён, запускаю проверку Jail...",
+            }
+
         if action == "codex-auth":
             if not acc.get("proxy_id"):
                 return {"ok": False, "status": "error", "message": "Нет прокси (fail-closed)"}
@@ -1720,7 +1860,12 @@ def _execute_browser_action_job(
                             drv.close_profile(session.profile_id)
                     except Exception:
                         pass
-            rt.db.log_event(acc["id"], "logout_all", res.status, {"message": res.message})
+            rt.db.log_event(
+                acc["id"],
+                "logout_all",
+                res.status,
+                {"message": res.message, "cooldown_hours": req.cooldown_hours if res.ok else 0},
+            )
             return strip_secrets(res.to_dict())
 
         if action == "check-email-ready":
@@ -1767,15 +1912,141 @@ def _execute_browser_action_job(
 
         return {"ok": False, "status": "error", "message": f"Неизвестное действие: {action}"}
 
-    if action == "codex-auth":
+    if action in ("codex-auth", "recover"):
         ctx.log("Ожидание блокировки порта OAuth :1455...")
         with rt.jobs.oauth_lock:
             out = _run_core()
     else:
         out = _run_core()
 
+    if action == "recover" and out.get("ok") and out.get("oauth_ok"):
+        ctx.set_progress(70, f"Проверка квот и capacity jail для {alias}...")
+        check_req = AccountActionRequest(
+            force=True,
+            probe_count=req.probe_count,
+            reasoning=req.reasoning,
+            verify_reserve=req.verify_reserve,
+            auto_swap_proxy=req.auto_swap_proxy,
+            via=req.via,
+            model=req.model,
+        )
+        check_out = _execute_account_check_job(rt, alias, check_req, probe_jail=True, ctx=ctx)
+        rt.db.log_event(
+            acc["id"],
+            "recover",
+            "ok" if check_out.get("ok") else str(check_out.get("effective_status") or "error"),
+            {
+                "effective_status": check_out.get("effective_status"),
+                "jail_probe_status": check_out.get("jail_probe_status"),
+                "cooldown_hours": check_out.get("cooldown_hours"),
+                "message": check_out.get("message"),
+            },
+        )
+        out = check_out
+
     rt.jobs.broadcast("overview_changed", {"alias": alias, "action": action})
     return out
+
+
+def _execute_bulk_recover_job(
+    rt: AppRuntime,
+    req: BulkRecoverRequest,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    accounts = rt.db.list_accounts()
+    targets: list[dict[str, Any]] = []
+    skipped_active_cooldown = 0
+    skipped_no_password = 0
+
+    for acc in accounts:
+        status = str(acc.get("status") or "")
+        if status == "deactivated":
+            continue
+        in_cd, _ = rt.db.is_in_cooldown(acc)
+        if in_cd:
+            skipped_active_cooldown += 1
+            continue
+        cooldown_expired = bool(acc.get("cooldown_until")) and status in ("cooldown", "jailed_403", "session_expired")
+        is_session_expired = req.include_session_expired and status == "session_expired"
+        if not (cooldown_expired or is_session_expired):
+            continue
+        if not acc.get("password"):
+            skipped_no_password += 1
+            continue
+        targets.append(acc)
+
+    if not targets:
+        return {
+            "ok": True,
+            "status": "ok",
+            "total": 0,
+            "recovered": 0,
+            "still_jailed": 0,
+            "needs_attention": 0,
+            "skipped_active_cooldown": skipped_active_cooldown,
+            "skipped_no_password": skipped_no_password,
+            "items": [],
+            "message": "Нет аккаунтов с вышедшей отлёгой или истёкшей сессией для восстановления.",
+        }
+
+    recovered = 0
+    still_jailed = 0
+    needs_attention = 0
+    items: list[dict[str, Any]] = []
+    total = len(targets)
+
+    for idx, acc in enumerate(targets, start=1):
+        alias = acc["alias"]
+        pct = min(95, int(((idx - 1) / total) * 100))
+        ctx.set_progress(pct, f"Восстановление {idx}/{total}: {alias}...")
+        ctx.log(f"[{idx}/{total}] {alias}: запуск релогина + проверки Jail...")
+        act_req = AccountActionRequest(
+            headless=req.headless,
+            force=False,
+            close_profile=req.close_profile,
+            verify_reserve=req.verify_reserve,
+            auto_swap_proxy=req.auto_swap_proxy,
+        )
+        out = _execute_browser_action_job(rt, alias, "recover", act_req, ctx)
+        eff = str(out.get("effective_status") or out.get("status") or "error")
+        if out.get("ok"):
+            recovered += 1
+        elif eff == "jailed_403":
+            still_jailed += 1
+        else:
+            needs_attention += 1
+        items.append(
+            {
+                "alias": alias,
+                "ok": bool(out.get("ok")),
+                "status": eff,
+                "cooldown_hours": out.get("cooldown_hours"),
+                "message": out.get("message"),
+            }
+        )
+        ctx.log(f"[{idx}/{total}] {alias}: {out.get('message') or eff}")
+
+    ctx.set_progress(100, f"Готово: восстановлено {recovered}, в джейле {still_jailed}")
+    rt.jobs.broadcast("overview_changed", {"action": "recover-expired"})
+    summary_parts = [f"восстановлено {recovered}/{total}"]
+    if still_jailed:
+        summary_parts.append(f"остались в jail (отлёга продлена): {still_jailed}")
+    if needs_attention:
+        summary_parts.append(f"требуют внимания: {needs_attention}")
+    if skipped_active_cooldown:
+        summary_parts.append(f"в активной отлёге (не трогали): {skipped_active_cooldown}")
+    return {
+        "ok": needs_attention == 0,
+        "status": "ok" if needs_attention == 0 else "partial",
+        "total": total,
+        "recovered": recovered,
+        "still_jailed": still_jailed,
+        "needs_attention": needs_attention,
+        "skipped_active_cooldown": skipped_active_cooldown,
+        "skipped_no_password": skipped_no_password,
+        "items": items,
+        "message": "Восстановление завершено: " + ", ".join(summary_parts),
+    }
 
 
 # ======================== APP FACTORY ========================
@@ -2099,6 +2370,30 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"ok": True, "job": job}
 
+    @app.post("/api/accounts/recover-expired")
+    def api_recover_expired(req: BulkRecoverRequest | None = None) -> dict[str, Any]:
+        body = req or BulkRecoverRequest()
+        am_info = _get_aliasmode_info(rt, refresh=True)
+        if not am_info["available"]:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"AliasMode не установлен или не запущен ({rt.settings.aliasmode_api_url}). "
+                    "Для массового релогина/восстановления нужен запущенный AliasMode."
+                ),
+            )
+        try:
+            job = rt.jobs.submit(
+                "recover-expired",
+                "all",
+                lambda ctx: _execute_bulk_recover_job(rt, body, ctx),
+                initial_message="Восстановление аккаунтов с вышедшей отлёгой / истёкшей сессией...",
+                exclusive_target=True,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True, "job": job}
+
     @app.post("/api/accounts/{alias}/switch")
     def api_switch_account(alias: str, req: SwitchAccountRequest) -> dict[str, Any]:
         if rt.db.get_account(alias) is None:
@@ -2242,7 +2537,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             return {"ok": True, "job": job}
 
-        if act in ("login", "codex-auth", "logout-all", "open", "check-email-ready", "rotate-2fa", "bind-phone"):
+        if act in ("login", "codex-auth", "recover", "logout-all", "open", "check-email-ready", "rotate-2fa", "bind-phone"):
             am_info = _get_aliasmode_info(rt, refresh=True)
             if not am_info["available"]:
                 raise HTTPException(

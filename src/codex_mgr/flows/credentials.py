@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Any
 
 from codex_mgr.browser.base import BrowserSession
@@ -10,12 +12,16 @@ from codex_mgr.flows.common import (
     make_needs_agent,
     make_needs_human,
 )
+from codex_mgr.flows.passkey import _handle_stepup_with_password_and_totp
+from codex_mgr.passkey import has_passkey, virtual_passkey_context
 
 ACCOUNT_SETTINGS_URL = "https://chatgpt.com/settings/account"
 SECURITY_SETTINGS_URL = "https://chatgpt.com/settings/security"
 SECURITY_SESSIONS_URL = "https://chatgpt.com/settings/security?view=sessions"
 
 CHANGE_EMAIL_SELECTORS = [
+    'main button[aria-label*="@"]',
+    'button[aria-label*="@"]',
     'button[aria-label^="Change email"]',
     'button:has-text("Change email")',
     'button:has-text("Update email")',
@@ -54,12 +60,17 @@ PASSWORD_INPUT_SELECTORS = [
 ]
 
 CODE_INPUT_SELECTORS = [
+    '[role="dialog"] input[name="verification_code"]',
+    '[role="dialog"] input[autocomplete="one-time-code"]',
+    'input[name="verification_code"]',
     'input[name="code"]',
     'input[autocomplete="one-time-code"]',
     'input[inputmode="numeric"]',
 ]
 
 SUBMIT_SELECTORS = [
+    '[role="dialog"] button[type="submit"]',
+    '[role="alertdialog"] button[type="submit"]',
     'button[type="submit"]',
     'button:has-text("Save")',
     'button:has-text("Continue")',
@@ -77,6 +88,11 @@ CREDENTIAL_ERROR_MARKERS = (
     "something went wrong",
     "try again",
     "неверный код",
+    "falscher code",
+    "ungültiger code",
+    "bereits verwendet",
+    "ongeldige code",
+    "onjuiste code",
 )
 
 
@@ -165,42 +181,84 @@ def run_check_email_ready_flow(
     )
 
 
+def _find_open_code_page(page: Any) -> tuple[Any, Any | None]:
+    """Find the tab currently showing the email verification code dialog."""
+    code_input = find_first_visible(page, CODE_INPUT_SELECTORS, timeout_ms=2500)
+    if code_input is not None:
+        return page, code_input
+    ctx = getattr(page, "context", None)
+    pages = getattr(ctx, "pages", None) if ctx is not None else None
+    if pages:
+        for candidate in reversed(list(pages)):
+            if candidate is page:
+                continue
+            cand_in = find_first_visible(candidate, CODE_INPUT_SELECTORS, timeout_ms=1500)
+            if cand_in is not None:
+                try:
+                    candidate.bring_to_front()
+                except Exception:
+                    pass
+                return candidate, cand_in
+    return page, None
+
+
 def run_change_email_flow(
     page: Any,
     session: BrowserSession,
     account: dict[str, Any],
     new_email: str,
     email_code: str | None = None,
+    *,
+    account_path: Path | None = None,
 ) -> FlowResult:
     alias = account["alias"]
 
     if email_code:
-        code_input = find_first_visible(page, CODE_INPUT_SELECTORS, timeout_ms=4000)
+        page, code_input = _find_open_code_page(page)
         if code_input is None:
             return make_needs_agent(
                 alias,
                 session,
                 page,
-                message="Передан --code, но поле ввода кода подтверждения не найдено на текущей странице.",
+                message="Передан --code, но поле ввода кода подтверждения не найдено на открытых вкладках.",
+                account_path=account_path,
+                screenshot_name="change_email_no_code_input",
             )
-        code_input.fill(email_code)
+        code_input.fill(email_code.strip())
         sub = find_first_visible(page, SUBMIT_SELECTORS, timeout_ms=3000)
         if sub is not None:
             sub.click()
         else:
             code_input.press("Enter")
-        page.wait_for_timeout(2500)
 
-        err_text = _page_has_credential_error(page)
-        still_open = find_first_visible(page, CODE_INPUT_SELECTORS, timeout_ms=1500) is not None
-        if err_text or still_open:
-            reason = f"ошибка OpenAI ({err_text})" if err_text else "форма подтверждения кода не закрылась"
-            return make_needs_agent(
-                alias,
-                session,
-                page,
-                message=f"Смена email не подтвердилась ({reason}) — старый email в vault.db не изменён.",
-            )
+        # OpenAI takes ~5-8s to verify new email and trigger global logout -> redirect to /auth/login
+        deadline = time.monotonic() + 12.0
+        logged_out = False
+        err_text: str | None = None
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(600)
+            cur_low = str(page.url or "").lower()
+            if "/auth/login" in cur_low or "auth.openai.com" in cur_low:
+                logged_out = True
+                break
+            err_text = _page_has_credential_error(page)
+            if err_text:
+                break
+            if find_first_visible(page, CODE_INPUT_SELECTORS, timeout_ms=500) is None:
+                break
+
+        if not logged_out:
+            still_open = find_first_visible(page, CODE_INPUT_SELECTORS, timeout_ms=800) is not None
+            if err_text or still_open:
+                reason = f"ошибка OpenAI ({err_text})" if err_text else "форма подтверждения кода не закрылась"
+                return make_needs_agent(
+                    alias,
+                    session,
+                    page,
+                    message=f"Смена email не подтвердилась ({reason}) — старый email в vault.db не изменён.",
+                    account_path=account_path,
+                    screenshot_name="change_email_verify_failed",
+                )
 
         return FlowResult(
             ok=True,
@@ -210,11 +268,11 @@ def run_change_email_flow(
             cdp_url=session.cdp_url,
             current_url=str(page.url),
             next_action="none",
-            message=f"Email успешно сменён на {new_email}.",
-            data={"new_email": new_email},
+            message=f"Email успешно сменён на {new_email}." + (" Выполнен авто-выход со всех устройств." if logged_out else ""),
+            data={"new_email": new_email, "logged_out_all": logged_out},
         )
 
-    page.goto(ACCOUNT_SETTINGS_URL, wait_until="domcontentloaded", timeout=45000)
+    page.goto(ACCOUNT_SETTINGS_URL, wait_until="domcontentloaded", timeout=25000)
     page.wait_for_timeout(2000)
 
     if detect_captcha(page):
@@ -226,14 +284,32 @@ def run_change_email_flow(
             message="Обнаружена CAPTCHA перед сменой email.",
         )
 
-    btn = find_first_visible(page, CHANGE_EMAIL_SELECTORS, timeout_ms=4000)
+    selectors = list(CHANGE_EMAIL_SELECTORS)
+    cur_email = str(account.get("email") or "").strip()
+    if cur_email:
+        selectors.insert(0, f'button[aria-label*="{cur_email}"]')
+
+    btn = find_first_visible(page, selectors, timeout_ms=5000)
     if btn is None:
         return make_needs_agent(
             alias,
             session,
             page,
             message="Кнопка смены email не найдена в Settings → Account.",
+            account_path=account_path,
+            screenshot_name="change_email_no_button",
         )
+    try:
+        if btn.is_disabled():
+            return make_needs_human(
+                alias,
+                session,
+                page,
+                next_action="wait_24h",
+                message="Кнопка смены email неактивна (вероятно, ещё не прошла 24ч отлёжка).",
+            )
+    except Exception:
+        pass
 
     btn.click()
     page.wait_for_timeout(1500)
@@ -245,6 +321,8 @@ def run_change_email_flow(
             session,
             page,
             message="Поле ввода нового email не появилось.",
+            account_path=account_path,
+            screenshot_name="change_email_no_input",
         )
 
     email_input.fill(new_email)
@@ -253,14 +331,72 @@ def run_change_email_flow(
         sub.click()
     else:
         email_input.press("Enter")
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(3000)
+
+    # OpenAI typically redirects to auth.openai.com/sso step-up after submitting the new email
+    if "auth.openai.com" in str(page.url or "").lower():
+        has_pk = bool(account_path is not None and has_passkey(account_path))
+        with virtual_passkey_context(page, account_path) as attached:
+            stepup = _handle_stepup_with_password_and_totp(
+                page,
+                account,
+                has_loaded_passkey=bool(attached or has_pk),
+            )
+        if stepup == "captcha":
+            return make_needs_human(
+                alias,
+                session,
+                page,
+                next_action="human_captcha",
+                message="Обнаружена CAPTCHA на step-up проверке при смене email.",
+            )
+        if stepup == "email_code":
+            return make_needs_human(
+                alias,
+                session,
+                page,
+                next_action="old_email_code",
+                message="OpenAI потребовал код со СТАРОЙ почты на step-up проверке.",
+            )
+        if stepup != "ok":
+            return make_needs_agent(
+                alias,
+                session,
+                page,
+                message="Неожиданный экран step-up при смене email.",
+                account_path=account_path,
+                screenshot_name="change_email_stepup_failed",
+            )
+        page.wait_for_timeout(1500)
+
+    err_early = _page_has_credential_error(page)
+    if err_early:
+        return make_needs_agent(
+            alias,
+            session,
+            page,
+            message=f"OpenAI отклонил новый email ({err_early}).",
+            account_path=account_path,
+            screenshot_name="change_email_rejected",
+        )
+
+    code_ready = find_first_visible(page, CODE_INPUT_SELECTORS, timeout_ms=6000) is not None
+    if not code_ready:
+        return make_needs_agent(
+            alias,
+            session,
+            page,
+            message="После step-up не появилось поле ввода 6-значного кода с новой почты.",
+            account_path=account_path,
+            screenshot_name="change_email_no_code_modal",
+        )
 
     return make_needs_human(
         alias,
         session,
         page,
         next_action="email_code",
-        message="OpenAI отправил код подтверждения на почту — повторите команду с --code <CODE> или введите код в окне.",
+        message=f"OpenAI отправил 6-значный код на {new_email} — повторите команду с --code <CODE>.",
         data={"pending_email": new_email},
     )
 

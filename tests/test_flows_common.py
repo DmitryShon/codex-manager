@@ -224,3 +224,111 @@ def test_change_password_runs_logout_all_strictly_after_password_change(monkeypa
     fill_idx = next(i for i, e in enumerate(events) if e.startswith("fill:"))
     logout_idx = next(i for i, e in enumerate(events) if "Log out of all devices" in e)
     assert fill_idx < logout_idx
+
+
+def test_change_email_localized_selector_and_verify_code_redirect_logout(monkeypatch):
+    from codex_mgr.flows.credentials import run_change_email_flow
+
+    monkeypatch.setattr("codex_mgr.flows.common.notify_macos", lambda *a, **k: None)
+
+    state = {"phase": "account"}
+
+    class FakeLoc:
+        def __init__(self, sel: str, visible: bool):
+            self._sel = sel
+            self._visible = visible
+            self.first = self
+
+        def wait_for(self, state="visible", timeout=1000):
+            if not self._visible:
+                raise TimeoutError("not visible")
+
+        def is_disabled(self):
+            return False
+
+        def fill(self, val):
+            pass
+
+        def click(self):
+            if "aria-label" in self._sel:
+                state["phase"] = "email_modal"
+            elif state["phase"] == "email_modal" and "submit" in self._sel:
+                state["phase"] = "code_modal"
+            elif state["phase"] == "code_modal" and "submit" in self._sel:
+                state["phase"] = "logged_out"
+                page.url = "https://chatgpt.com/auth/login?next=%2Fsettings%2Faccount"
+
+        def press(self, key):
+            pass
+
+    class FakePage:
+        url = "https://chatgpt.com/settings/account"
+
+        def goto(self, url, **kw):
+            self.url = url
+
+        def title(self):
+            return "Konto"
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def evaluate(self, script):
+            if "iframe" in script:
+                return False
+            return ""
+
+        def locator(self, sel: str):
+            if state["phase"] == "account" and 'aria-label*="@"' in sel:
+                return FakeLoc(sel, True)
+            if state["phase"] == "email_modal" and ('input[type="email"]' in sel or "submit" in sel):
+                return FakeLoc(sel, True)
+            if state["phase"] == "code_modal" and ("verification_code" in sel or "one-time-code" in sel or "submit" in sel):
+                return FakeLoc(sel, True)
+            return FakeLoc(sel, False)
+
+    page = FakePage()
+    session = BrowserSession(profile_id="p1", cdp_url="ws://127.0.0.1:9333/devtools/browser/x", debug_port=9333)
+    acc = {"alias": "acc09", "email": "old@icloud.com", "password": "pw", "totp_secret": "JBSWY3DPEHPK3PXP"}
+
+    r1 = run_change_email_flow(page, session, acc, new_email="new@icloud.com")
+    assert r1.ok is False
+    assert r1.status == "needs_human"
+    assert r1.next_action == "email_code"
+
+    r2 = run_change_email_flow(page, session, acc, new_email="new@icloud.com", email_code="582528")
+    assert r2.ok is True
+    assert r2.data.get("new_email") == "new@icloud.com"
+    assert r2.data.get("logged_out_all") is True
+
+
+
+def test_cleanup_stale_tabs_closes_only_extra_service_tabs():
+    from codex_mgr.flows.common import cleanup_stale_tabs
+
+    class FakeTab:
+        def __init__(self, url: str):
+            self.url = url
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeCtx:
+        def __init__(self, pages):
+            self.pages = pages
+
+    keep = FakeTab("https://auth.openai.com/oauth/authorize?x=1")
+    blank = FakeTab("about:blank")
+    old_auth = FakeTab("https://auth.openai.com/log-in")
+    old_cb = FakeTab("http://localhost:1455/auth/callback?code=1")
+    external = FakeTab("https://example.com/")
+
+    ctx = FakeCtx([blank, old_auth, old_cb, external, keep])
+    closed = cleanup_stale_tabs(ctx, keep)
+    assert closed == 3
+    assert keep.closed is False
+    assert external.closed is False
+    assert blank.closed is True
+    assert old_auth.closed is True
+    assert old_cb.closed is True

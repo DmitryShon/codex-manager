@@ -65,7 +65,8 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 | «Полный автомат онбординга акка одной командой» | `codex-mgr acc onboard acc10 --email ... --password ... [--totp ...] [--rotate-2fa] --json` |
 | «Дай текущий 2FA код» | `codex-mgr acc 2fa-code acc01 --json` |
 | «Проверь, прошла ли отлёжка 24ч под смену почты» | `codex-mgr acc check-email-ready acc01 --json` (или `--all`) |
-| «Смени почту / пароль» | `codex-mgr acc change-email acc01 --new-email ... [--code ...] --json` / `change-password` |
+| «Смени почту» | Шаг 1: `codex-mgr acc change-email acc09 --new-email new@mail.com --json` (сам проходит `/sso` step-up паролем + TOTP и ждёт 6-значный код с новой почты). Шаг 2: `codex-mgr acc change-email acc09 --new-email new@mail.com --code 123456 --json` (подтверждает код, обновляет БД + `2fa_qr.png`, перелогинивается под новой почтой после авто-логаута OpenAI, перевыпускает `codex_auth.json` и закрывает браузер). Затем `acc check acc09 --probe-jail --json`. |
+| «Смени пароль» | `codex-mgr acc change-password acc01 --new-password ... [--code ...] [--logout-all] --json` |
 | «Привяжи номер телефона» | `codex-mgr acc bind-phone acc01 --json` (Hero-SMS, сервис `dr`, страны `4,16,10,52`, авто-возврат `setStatus=8`) |
 | «Получи `codex_auth.json` / релогинь Codex» | `codex-mgr acc codex-auth acc01 --json` (с `--manual` — без AliasMode: выдаёт `OAUTH_AUTHORIZE_URL` для обычного браузера) |
 | «Добавь личный акк без антидетекта» | `codex-mgr acc add main --email <e> --no-create-profile --auto-proxy --json` → `codex-mgr acc codex-auth main --manual --json` → `codex-mgr acc check main --probe-jail --json` |
@@ -134,7 +135,29 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 **Только если пользователь явно сказал «новый акк»** (или прямо попросил сменить 2FA):
 1. `codex-mgr acc onboard <alias> --email <e> --password <p> [--totp <t>] --rotate-2fa --json`
    - Цикл: `add → login → bind-passkey → rotate-2fa → clear-passkeys → codex-auth + Hero-SMS → close → check --probe-jail`.
-2. После отлёжки 24ч+ (по команде пользователя): `check-email-ready` → `change-email` → `change-password`.
+2. После отлёжки 24ч+ (по команде пользователя): смена почты по протоколу ниже → при необходимости `change-password`.
+
+### C. «Смени почту на акке» (универсальный 2-шаговый протокол)
+Требуется прошедшая 24ч отлёжка с `first_login_at` и рабочая 2FA/пароль в `vault.db` (доступ к **старой** почте НЕ нужен):
+1. **Шаг 1 (запрос кода на новую почту):**
+   `codex-mgr acc change-email <alias> --new-email <new_email> --json`
+   - В `Settings → Account` находит кнопку смены почты по `aria-label` (работает в любой локали: DE/NL/EN/FR/PL/RU — `aria-label` всегда содержит текущий email).
+   - Вводит `<new_email>`, нажимает отправку.
+   - OpenAI кидает на `auth.openai.com/sso` (step-up) → скрипт сам жмёт «Продолжить с Email» → «Продолжить с паролем» → вводит пароль + TOTP из `vault.db` (или Passkey).
+   - Возвращается на модалку 6-значного кода для `<new_email>` и возвращает `status="needs_human", next_action="email_code"` (окно остаётся открытым).
+2. **Попросить у пользователя 6-значный код с новой почты.**
+3. **Шаг 2 (подтверждение и авто-переподключение):**
+   `codex-mgr acc change-email <alias> --new-email <new_email> --code <CODE> --json`
+   - Находит открытую вкладку с модалкой `verification_code`, вводит код и ждёт до 12с: после подтверждения OpenAI **автоматически разлогинивает все устройства** (редирект на `/auth/login` через 5–7с — это штатный признак успеха!).
+   - Обновляет `email` в `vault.db` (старый в `credential_history`) + перегенерирует `2fa_qr.png`.
+   - Автоматически перелогинивается уже под `<new_email>` (с обходом `<dialog id="mobile-auth-dialog">` через прямой переход на `/auth/login`), перевыпускает `codex_auth.json` и **закрывает браузер**.
+4. **Финал:** `codex-mgr acc check <alias> --probe-jail --json`.
+
+**Типовые грабли смены почты (уже зашиты в код):**
+- Не искать кнопку по английскому тексту `"Change email"` — использовать `button[aria-label*="<current_email>"]` / `main button[aria-label*="@"]`.
+- После сабмита нового email почти всегда вылетает `auth.openai.com/sso` — на экране `email-verification` **никогда не вводить TOTP в поле email-кода**, сразу переключаться на пароль (`/log-in/password`) → TOTP.
+- После ввода кода с новой почты OpenAI обрабатывает смену + глобальный logout ~5–8с; редирект на `/auth/login` означает успех, а старые `codex_auth.json` становятся невалидны — обязательно сразу перевыпускать через `login` + `codex-auth`.
+- После глобального logout на `chatgpt.com/` всплывает `<dialog open id="mobile-auth-dialog">`, перекрывающий кнопку входа в шапке — при таймауте клика (5с) `login.py` переходит прямо на `https://chatgpt.com/auth/login`.
 
 ---
 

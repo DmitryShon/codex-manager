@@ -18,6 +18,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -51,9 +52,11 @@ interface Props {
   bulkQuotaRunning: boolean;
   bulkWarmupRunning: boolean;
   bulkJailRunning: boolean;
+  bulkRecoverRunning: boolean;
   onCheckAllQuotas: () => void;
   onWarmupAllAccounts: () => void;
   onProbeJailAllAccounts: () => void;
+  onRecoverExpiredAccounts: () => void;
   onToggleAutoCheck: () => void;
   onSwitch: (acc: AccountItem) => void;
   onLaunchCodex: (acc: AccountItem) => void;
@@ -205,9 +208,11 @@ export function AccountsView({
   bulkQuotaRunning,
   bulkWarmupRunning,
   bulkJailRunning,
+  bulkRecoverRunning,
   onCheckAllQuotas,
   onWarmupAllAccounts,
   onProbeJailAllAccounts,
+  onRecoverExpiredAccounts,
   onToggleAutoCheck,
   onSwitch,
   onLaunchCodex,
@@ -254,6 +259,19 @@ export function AccountsView({
   const problemCount = accounts.filter(
     (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.in_cooldown
   ).length;
+  const recoverableCount = useMemo(
+    () =>
+      accounts.filter((a) => {
+        if (a.status === 'deactivated' || a.in_cooldown) return false;
+        const cdRem = a.cooldown_until ? secondsUntilIso(a.cooldown_until, nowMs) : 0;
+        if (cdRem > 0) return false;
+        const cdExpired =
+          Boolean(a.cooldown_until) &&
+          (a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'session_expired');
+        return cdExpired || a.status === 'session_expired';
+      }).length,
+    [accounts, nowMs]
+  );
   const freeGoodWarnCount = overview
     ? overview.proxy_summary.free
     : 0;
@@ -562,6 +580,23 @@ export function AccountsView({
             <span>{bulkJailRunning ? 'Проверяю Jail...' : 'Проверить Jail'}</span>
           </button>
 
+          {(recoverableCount > 0 || bulkRecoverRunning) && (
+            <button
+              type="button"
+              disabled={bulkRecoverRunning || recoverableCount === 0}
+              onClick={onRecoverExpiredAccounts}
+              title="Восстановить все аккаунты с вышедшей отлёгой или истёкшей сессией: релогин (OAuth) + проверка Jail; если джейл остался — отлёга удваивается (24ч → 48ч → 96ч). Активную отлёгу не трогает."
+              className="h-7 px-2.5 rounded-lg bg-[#22c58b]/14 hover:bg-[#22c58b]/24 border border-[#22c58b]/40 text-[11.5px] font-medium text-[#5eead4] flex items-center gap-1.5 transition-colors disabled:opacity-50"
+            >
+              <RotateCcw className={`w-3 h-3 ${bulkRecoverRunning ? 'animate-spin' : ''}`} />
+              <span>
+                {bulkRecoverRunning
+                  ? 'Восстанавливаю...'
+                  : `Восстановить (${recoverableCount})`}
+              </span>
+            </button>
+          )}
+
           <span className="text-[11.5px] text-[#626b7a] font-mono-num pl-1">
             Показано: {filteredAccounts.length}
           </span>
@@ -609,6 +644,17 @@ export function AccountsView({
               ? secondsUntilIso(acc.quota_weekly_reset_at, nowMs)
               : 0;
             const isDeactivated = acc.status === 'deactivated';
+            const isCooldownExpired =
+              !acc.in_cooldown &&
+              cdRemaining <= 0 &&
+              (acc.status === 'cooldown' ||
+                acc.status === 'jailed_403' ||
+                (acc.status === 'session_expired' && Boolean(acc.cooldown_until)));
+            const needsRecover =
+              !isDeactivated &&
+              !acc.in_cooldown &&
+              cdRemaining <= 0 &&
+              (isCooldownExpired || acc.status === 'session_expired');
             const isSwitching = switchingAlias === acc.alias;
             const pInfo = acc.proxy_info;
 
@@ -679,9 +725,9 @@ export function AccountsView({
                           <Clock className="w-2.5 h-2.5" />
                           {formatRemainingSeconds(cdRemaining)}
                         </span>
-                      ) : (acc.status === 'cooldown' || acc.status === 'jailed_403') ? (
+                      ) : isCooldownExpired ? (
                         <span
-                          title="Таймер отлёги истёк — можно проверить на Jail и вернуть аккаунт в работу"
+                          title="Таймер отлёги истёк — нажмите «Восстановить» (релогин + проверка Jail; при сохранении джейла отлёга удвоится)"
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#5eead4] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap cursor-help"
                         >
                           Отлёга вышла
@@ -875,6 +921,16 @@ export function AccountsView({
                           {launchingAlias === acc.alias ? 'Запуск...' : 'Открыть Codex'}
                         </span>
                       </button>
+                    ) : needsRecover ? (
+                      <button
+                        type="button"
+                        onClick={() => onRunAction(acc.alias, 'recover')}
+                        title="Восстановить аккаунт в 1 клик: снять истёкшую отлёгу → релогин (OAuth) → проверка Jail (если джейл остался — отлёга удваивается 24ч → 48ч → 96ч)"
+                        className="h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 bg-[#22c58b]/14 hover:bg-[#22c58b]/24 border-[#22c58b]/40 text-[#5eead4]"
+                      >
+                        <RotateCcw className="w-3 h-3 shrink-0" />
+                        <span>Восстановить</span>
+                      </button>
                     ) : (
                       <button
                         type="button"
@@ -1010,6 +1066,14 @@ export function AccountsView({
             />
             <div className="my-1 border-t border-white/[0.06]" />
 
+            <MenuBtn
+              icon={RotateCcw}
+              label="Восстановить (релогин + Jail)"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'recover');
+                setMenuAnchor(null);
+              }}
+            />
             <MenuBtn
               icon={LogIn}
               label="Войти (Login)"

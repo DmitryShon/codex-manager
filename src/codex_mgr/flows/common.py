@@ -213,8 +213,42 @@ def find_first_visible(page: Any, selectors: list[str], timeout_ms: int = 3000) 
     return None
 
 
+def cleanup_stale_tabs(context: Any, keep_page: Any) -> int:
+    """Close extra stale tabs in the browser context, keeping `keep_page` open."""
+    closed = 0
+    try:
+        pages = list(context.pages)
+    except Exception:
+        return 0
+    for p in pages:
+        if p is keep_page:
+            continue
+        try:
+            url = str(p.url or "").lower()
+        except Exception:
+            url = ""
+        if (
+            not url
+            or url in ("about:blank", "chrome://newtab/", "edge://newtab/")
+            or "localhost:1455/auth/callback" in url
+            or "auth.openai.com/" in url
+            or "chatgpt.com/" in url
+        ):
+            try:
+                p.close()
+                closed += 1
+            except Exception:
+                pass
+    return closed
+
+
 @contextmanager
-def connect_cdp_page(session: BrowserSession, *, new_tab: bool = False) -> Iterator[tuple[Any, Any, Any]]:
+def connect_cdp_page(
+    session: BrowserSession,
+    *,
+    new_tab: bool = False,
+    cleanup_tabs: bool = True,
+) -> Iterator[tuple[Any, Any, Any]]:
     """Connect Playwright over CDP to an existing AliasMode Chromium session without proxy override."""
     from playwright.sync_api import sync_playwright
 
@@ -225,6 +259,8 @@ def connect_cdp_page(session: BrowserSession, *, new_tab: bool = False) -> Itera
             page = context.new_page()
         else:
             page = context.pages[0]
+        if cleanup_tabs:
+            cleanup_stale_tabs(context, page)
         yield browser, context, page
 
 
