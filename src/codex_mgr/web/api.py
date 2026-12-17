@@ -60,6 +60,13 @@ from codex_mgr.flows.credentials import (
 from codex_mgr.flows.login import run_login_flow
 from codex_mgr.flows.phone import run_bind_phone_flow
 from codex_mgr.flows.rotate_2fa import run_rotate_2fa_flow
+from codex_mgr.gateway import (
+    CodexGatewayEngine,
+    GatewayServerManager,
+    apply_gateway_to_codex_config,
+    inspect_codex_gateway_config,
+    revert_gateway_from_codex_config,
+)
 from codex_mgr.herosms import HeroSMSClient, HeroSMSError
 from codex_mgr.oauth import (
     OAuthError,
@@ -547,6 +554,14 @@ class SettingsPatchRequest(BaseModel):
     auto_check_interval_min: int | None = None
     auto_jail_check_enabled: bool | None = None
     auto_jail_check_interval_hours: int | None = None
+    gateway_enabled: bool | None = None
+    gateway_port: int | None = None
+    gateway_new_chat_threshold_pct: int | None = None
+    gateway_failover_threshold_pct: int | None = None
+
+
+class GatewayRevertRequest(BaseModel):
+    disable_gateway: bool = True
 
 
 class BackupImportRequest(BaseModel):
@@ -574,8 +589,10 @@ class AppRuntime:
     settings_store: SettingsStore
     jobs: JobManager
     router: InMemoryProxyRouter | None
+    gateway: GatewayServerManager | None
     codex_dir: Path | None
     enable_router: bool
+    enable_gateway: bool
     enable_scheduler: bool
     herosms_balance_fn: Callable[[], float] | None = None
     herosms_cache: dict[str, Any] = field(default_factory=dict)
@@ -2237,6 +2254,7 @@ def create_app(
     router: InMemoryProxyRouter | None = None,
     codex_dir: Path | None = None,
     enable_router: bool = True,
+    enable_gateway: bool = True,
     enable_scheduler: bool = True,
     herosms_balance_fn: Callable[[], float] | None = None,
     aliasmode_health_fn: Callable[[], bool] | None = None,
@@ -2258,14 +2276,25 @@ def create_app(
     if enable_router and resolved_router is None:
         resolved_router = InMemoryProxyRouter(host="127.0.0.1", port=app_cfg.router_port)
 
+    gw_engine = CodexGatewayEngine(
+        cfg_settings,
+        db,
+        settings_store,
+        codex_dir=codex_dir,
+        on_overview_changed=lambda payload: jobs.broadcast("overview_changed", payload),
+    )
+    resolved_gateway = GatewayServerManager(gw_engine, host="127.0.0.1")
+
     rt = AppRuntime(
         settings=cfg_settings,
         db=db,
         settings_store=settings_store,
         jobs=jobs,
         router=resolved_router,
+        gateway=resolved_gateway,
         codex_dir=codex_dir,
         enable_router=enable_router,
+        enable_gateway=enable_gateway,
         enable_scheduler=enable_scheduler,
         herosms_balance_fn=herosms_balance_fn,
         aliasmode_health_fn=aliasmode_health_fn,
@@ -2284,6 +2313,11 @@ def create_app(
                 # Port already busy (e.g. external service); keep API alive and report router stopped
                 pass
             _sync_router_to_active(rt)
+        if rt.enable_gateway and rt.gateway is not None and rt.settings_store.load().gateway_enabled:
+            try:
+                await rt.gateway.start(rt.settings_store.load().gateway_port)
+            except OSError:
+                pass
         if rt.enable_scheduler:
             rt.scheduler_task = asyncio.create_task(_auto_check_loop(rt))
         try:
@@ -2295,6 +2329,8 @@ def create_app(
                     await rt.scheduler_task
                 except asyncio.CancelledError:
                     pass
+            if rt.gateway is not None:
+                await rt.gateway.stop()
             if rt.router is not None:
                 await rt.router.stop()
             rt.jobs.shutdown()
@@ -2392,6 +2428,7 @@ def create_app(
             "active_alias": active_alias,
             "accounts": accounts,
             "router": router_status,
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
             "proxy_summary": proxy_summary,
             "settings": rt.settings_store.load().to_dict(),
             "herosms": _get_herosms_info(rt, refresh=refresh_balance),
@@ -3047,6 +3084,7 @@ def create_app(
             "ok": True,
             "settings": rt.settings_store.load().to_dict(),
             "router": rt.router.status() if rt.router is not None else None,
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
             "herosms": _get_herosms_info(rt, refresh=False),
         }
 
@@ -3072,11 +3110,81 @@ def create_app(
                     detail=f"Не удалось переключить порт роутера на {updated.router_port}: {exc}",
                 ) from None
 
+        if rt.enable_gateway and rt.gateway is not None:
+            if updated.gateway_enabled and not rt.gateway.is_running:
+                try:
+                    await rt.gateway.start(updated.gateway_port)
+                except Exception as exc:
+                    rt.settings_store.update(gateway_enabled=prev.gateway_enabled, gateway_port=prev.gateway_port)
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Не удалось запустить L7-диспетчер на порту {updated.gateway_port}: {exc}",
+                    ) from None
+            elif not updated.gateway_enabled and rt.gateway.is_running:
+                await rt.gateway.stop()
+            elif updated.gateway_enabled and updated.gateway_port != prev.gateway_port:
+                try:
+                    await rt.gateway.rebind(updated.gateway_port)
+                except Exception as exc:
+                    rt.settings_store.update(gateway_port=prev.gateway_port)
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Не удалось переключить порт L7-диспетчера на {updated.gateway_port}: {exc}",
+                    ) from None
+                if inspect_codex_gateway_config(rt.codex_dir).get("applied"):
+                    apply_gateway_to_codex_config(updated.gateway_port, codex_dir=rt.codex_dir)
+
         rt.jobs.broadcast("overview_changed", {"action": "settings_updated"})
         return {
             "ok": True,
             "settings": updated.to_dict(),
             "router": rt.router.status() if rt.router is not None else None,
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
+        }
+
+    # ---- L7 Gateway (Seamless Auto-Switch) ----
+
+    @app.get("/api/gateway/status")
+    def api_gateway_status() -> dict[str, Any]:
+        if rt.gateway is None:
+            return {"ok": False, "gateway": None}
+        return {"ok": True, "gateway": rt.gateway.status()}
+
+    @app.post("/api/gateway/apply-config")
+    async def api_gateway_apply_config() -> dict[str, Any]:
+        cfg = rt.settings_store.update(gateway_enabled=True)
+        if rt.enable_gateway and rt.gateway is not None and not rt.gateway.is_running:
+            try:
+                await rt.gateway.start(cfg.gateway_port)
+            except Exception as exc:
+                rt.settings_store.update(gateway_enabled=False)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Не удалось запустить L7-диспетчер на порту {cfg.gateway_port}: {exc}",
+                ) from None
+        codex_cfg = apply_gateway_to_codex_config(cfg.gateway_port, codex_dir=rt.codex_dir)
+        rt.jobs.broadcast("overview_changed", {"action": "gateway_config_applied"})
+        return {
+            "ok": True,
+            "codex_config": codex_cfg,
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
+            "message": f"Диспетчер запущен на 127.0.0.1:{cfg.gateway_port} и подключён к config.toml.",
+        }
+
+    @app.post("/api/gateway/revert-config")
+    async def api_gateway_revert_config(req: GatewayRevertRequest | None = None) -> dict[str, Any]:
+        body = req or GatewayRevertRequest()
+        codex_cfg = revert_gateway_from_codex_config(rt.codex_dir)
+        if body.disable_gateway:
+            rt.settings_store.update(gateway_enabled=False)
+            if rt.gateway is not None and rt.gateway.is_running:
+                await rt.gateway.stop()
+        rt.jobs.broadcast("overview_changed", {"action": "gateway_config_reverted"})
+        return {
+            "ok": True,
+            "codex_config": codex_cfg,
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
+            "message": "Блок Диспетчера удалён из config.toml, исходные настройки восстановлены.",
         }
 
     # ---- Backup (Export / Import JSON) ----

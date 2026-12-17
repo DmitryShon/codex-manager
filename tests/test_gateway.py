@@ -1,0 +1,386 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import stat
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from codex_mgr.config import Settings, account_dir, ensure_data_dirs
+from codex_mgr.db import VaultDB
+from codex_mgr.gateway import (
+    CodexGatewayEngine,
+    UpstreamResponse,
+    apply_gateway_to_codex_config,
+    build_upstream_headers,
+    create_gateway_app,
+    inspect_codex_gateway_config,
+    revert_gateway_from_codex_config,
+    sanitize_responses_payload,
+)
+from codex_mgr.oauth import save_codex_auth_files
+from codex_mgr.settings_store import SettingsStore
+from codex_mgr.web.api import create_app
+
+
+def _jwt_in(hours: float, account_id: str) -> str:
+    exp = int(time.time() + hours * 3600)
+    payload = {
+        "exp": exp,
+        "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
+    }
+    b = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"eyJhbGciOiJSUzI1NiJ9.{b}.sig"
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    data_dir = tmp_path / "data"
+    s = Settings(
+        root_dir=tmp_path,
+        data_dir=data_dir,
+        db_path=data_dir / "vault.db",
+        proxies_file=data_dir / "proxies.txt",
+        accounts_dir=data_dir / "accounts",
+        aliasmode_api_url="http://127.0.0.1:50400",
+        herosms_api_key="",
+        herosms_countries=[4, 16, 10, 52],
+        app_settings_path=data_dir / "app_settings.json",
+    )
+    ensure_data_dirs(s)
+    return s
+
+
+def _seed_two_accounts(settings: Settings) -> VaultDB:
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+    p1 = db.upsert_proxy("http://u1:pw1@10.0.0.1:8001", "10.0.0.1", 8001, "u1", "pw1", verdict="good", verdict_reason="ok")
+    p2 = db.upsert_proxy("http://u2:pw2@10.0.0.2:8002", "10.0.0.2", 8002, "u2", "pw2", verdict="good", verdict_reason="ok")
+
+    db.create_account("acc01", "a1@example.com", "pw1", proxy_id=p1)
+    db.update_account("acc01", status="codex_ready", quota_5h_used_pct=15.0, quota_weekly_used_pct=20.0)
+    d1 = account_dir(settings, "acc01")
+    save_codex_auth_files(
+        d1,
+        {
+            "access_token": _jwt_in(24, "org-acc01"),
+            "id_token": _jwt_in(24, "org-acc01"),
+            "refresh_token": "rt1",
+            "account_id": "org-acc01",
+        },
+    )
+    (d1 / "codex_home" / "installation_id").write_text("inst-uuid-acc01\n", encoding="utf-8")
+
+    db.create_account("acc02", "a2@example.com", "pw2", proxy_id=p2)
+    db.update_account("acc02", status="codex_ready", quota_5h_used_pct=25.0, quota_weekly_used_pct=30.0)
+    d2 = account_dir(settings, "acc02")
+    save_codex_auth_files(
+        d2,
+        {
+            "access_token": _jwt_in(24, "org-acc02"),
+            "id_token": _jwt_in(24, "org-acc02"),
+            "refresh_token": "rt2",
+            "account_id": "org-acc02",
+        },
+    )
+    (d2 / "codex_home" / "installation_id").write_text("inst-uuid-acc02\n", encoding="utf-8")
+    return db
+
+
+def _make_upstream_resp(status: int, chunks: list[bytes], content_type: str = "text/event-stream") -> UpstreamResponse:
+    async def _gen():
+        for c in chunks:
+            yield c
+
+    return UpstreamResponse(
+        status_code=status,
+        headers={"content-type": content_type},
+        chunks=_gen(),
+    )
+
+
+def test_codex_config_apply_backup_and_clean_revert(tmp_path):
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+    orig = (
+        'model = "gpt-5.4"\n'
+        'model_provider = "openai"\n\n'
+        "[mcp_servers.mytool]\n"
+        'command = "node"\n'
+    )
+    (codex_dir / "config.toml").write_text(orig, encoding="utf-8")
+
+    st = apply_gateway_to_codex_config(18089, codex_dir=codex_dir)
+    assert st["applied"] is True
+    assert st["port"] == 18089
+    assert st["backup_exists"] is True
+
+    applied_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
+    # Root keys must appear before [mcp_servers.mytool]
+    assert applied_text.index('model_provider = "codex_mgr"') < applied_text.index("[mcp_servers.mytool]")
+    assert "[model_providers.codex_mgr]" in applied_text
+    assert '# [codex-mgr-orig] model_provider = "openai"' in applied_text
+    assert stat.S_IMODE(os.stat(codex_dir / "config.toml.codex-mgr.bak").st_mode) == 0o600
+
+    # User edits another table while gateway is active — revert must keep user edit & restore original provider
+    (codex_dir / "config.toml").write_text(applied_text + "\n[user_custom]\nfoo = 1\n", encoding="utf-8")
+    rev = revert_gateway_from_codex_config(codex_dir=codex_dir)
+    assert rev["applied"] is False
+    reverted_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
+    assert 'model_provider = "openai"' in reverted_text
+    assert "codex_mgr" not in reverted_text
+    assert "[mcp_servers.mytool]" in reverted_text
+    assert "[user_custom]" in reverted_text
+
+
+def test_sanitize_payload_and_rewrite_turn_metadata():
+    payload = {
+        "model": "gpt-5.4",
+        "store": False,
+        "previous_response_id": "resp_from_acc01",
+        "prompt_cache_key": "old-cache-key",
+        "input": [
+            {"type": "message", "role": "user", "content": "fix bug"},
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC_FROM_A", "summary": []},
+            {"type": "compaction", "id": "cmp_1", "encrypted_content": "CMP_FROM_A"},
+            {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ],
+    }
+    clean, stats = sanitize_responses_payload(
+        payload,
+        mapped_cache_key="new-cache-b",
+        strip_all_encrypted=True,
+        foreign_hashes=set(),
+        foreign_item_ids=set(),
+    )
+    assert "previous_response_id" not in clean
+    assert clean["prompt_cache_key"] == "new-cache-b"
+    assert stats["stripped_reasoning_encrypted"] == 1
+    assert stats["stripped_compaction"] == 1
+    assert [it["type"] for it in clean["input"]] == ["message", "function_call", "function_call_output"]
+
+    hdrs = build_upstream_headers(
+        {
+            "authorization": "Bearer old",
+            "chatgpt-account-id": "org-old",
+            "x-codex-turn-state": "stale-turn-state-A",
+            "session-id": "sess-orig",
+            "thread-id": "sess-orig",
+            "x-codex-window-id": "sess-orig:0",
+            "x-codex-turn-metadata": json.dumps(
+                {
+                    "installation_id": "inst-old",
+                    "session_id": "sess-orig",
+                    "thread_id": "sess-orig",
+                    "window_id": "sess-orig:0",
+                }
+            ),
+        },
+        access_token="tok-new",
+        account_id="org-acc02",
+        installation_id="inst-uuid-acc02",
+        mapped_session_id="mapped-sess-b",
+        mapped_thread_id="mapped-thread-b",
+        switched=True,
+    )
+    assert hdrs["Authorization"] == "Bearer tok-new"
+    assert hdrs["ChatGPT-Account-Id"] == "org-acc02"
+    assert "x-codex-turn-state" not in {k.lower() for k in hdrs}
+    meta = json.loads(hdrs["x-codex-turn-metadata"])
+    assert meta["installation_id"] == "inst-uuid-acc02"
+    assert meta["session_id"] == "mapped-sess-b"
+    assert meta["window_id"] == "mapped-sess-b:0"
+
+
+def test_gateway_sticky_429_failover_and_foreign_encrypted_persistence(tmp_path):
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        parsed = json.loads(body.decode("utf-8")) if body else None
+        calls.append({"url": url, "proxy": proxy_url, "headers": headers, "body": parsed})
+        # Call 1 (acc01): 200 OK
+        if len(calls) == 1:
+            return _make_upstream_resp(
+                200,
+                [
+                    b'data: {"type":"response.created","response":{"id":"r1"}}\n\n',
+                    b'data: {"type":"response.output_text.delta","delta":"hello from A"}\n\n',
+                    b'data: {"type":"response.completed","response":{"id":"r1"}}\n\n',
+                ],
+            )
+        # Call 2 (still sticky acc01): 429 quota exhausted -> trigger seamless failover to acc02!
+        if len(calls) == 2:
+            return _make_upstream_resp(
+                429,
+                [b'{"error":{"code":"usage_limit_reached","message":"5h limit reached"}}'],
+                content_type="application/json",
+            )
+        # Call 3 (failover to acc02) & Call 4 (next turn on acc02): 200 OK
+        return _make_upstream_resp(
+            200,
+            [
+                b'data: {"type":"response.output_text.delta","delta":"seamless from B"}\n\n',
+                b'data: {"type":"response.completed","response":{"id":"r2"}}\n\n',
+            ],
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    base_headers = {
+        "session-id": "chat-1",
+        "thread-id": "chat-1",
+        "x-codex-turn-state": "state-A",
+        "x-codex-turn-metadata": json.dumps({"installation_id": "orig-inst", "session_id": "chat-1"}),
+    }
+
+    # Turn 1: lands on acc01 via proxy 10.0.0.1
+    r1 = client.post(
+        "/backend-api/codex/responses",
+        headers=base_headers,
+        json={"model": "gpt-5.4", "store": False, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r1.status_code == 200
+    assert r1.headers["x-codexmgr-account"] == "acc01"
+    assert "hello from A" in r1.text
+    assert calls[0]["proxy"] == "http://u1:pw1@10.0.0.1:8001"
+    assert json.loads(calls[0]["headers"]["x-codex-turn-metadata"])["installation_id"] == "inst-uuid-acc01"
+
+    # Turn 2: includes encrypted_content from A -> acc01 returns 429 -> seamless retry on acc02!
+    r2 = client.post(
+        "/backend-api/codex/responses",
+        headers=base_headers,
+        json={
+            "model": "gpt-5.4",
+            "store": False,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "reasoning", "id": "rs_A", "encrypted_content": "SECRET_A_BLOB", "summary": []},
+                {"type": "message", "role": "user", "content": "continue"},
+            ],
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.headers["x-codexmgr-account"] == "acc02"
+    assert "seamless from B" in r2.text
+    assert len(calls) == 3
+    # Call 3 went strictly through acc02's proxy & installation_id with zero A encrypted_content
+    assert calls[2]["proxy"] == "http://u2:pw2@10.0.0.2:8002"
+    assert calls[2]["headers"]["ChatGPT-Account-Id"] == "org-acc02"
+    assert json.loads(calls[2]["headers"]["x-codex-turn-metadata"])["installation_id"] == "inst-uuid-acc02"
+    assert all(it.get("encrypted_content") != "SECRET_A_BLOB" for it in calls[2]["body"]["input"])
+    assert db.get_account("acc01")["quota_5h_used_pct"] == 100.0
+
+    # Turn 3 on acc02: client replays old SECRET_A_BLOB + new SECRET_B_BLOB
+    # Gateway must strip SECRET_A_BLOB but preserve SECRET_B_BLOB!
+    r3 = client.post(
+        "/backend-api/codex/responses",
+        headers={**base_headers, "x-codex-turn-state": "state-B"},
+        json={
+            "model": "gpt-5.4",
+            "store": False,
+            "input": [
+                {"type": "reasoning", "id": "rs_A", "encrypted_content": "SECRET_A_BLOB", "summary": []},
+                {"type": "reasoning", "id": "rs_B", "encrypted_content": "SECRET_B_BLOB", "summary": [{"text": "ok"}]},
+                {"type": "message", "role": "user", "content": "step 3"},
+            ],
+        },
+    )
+    assert r3.status_code == 200
+    assert r3.headers["x-codexmgr-account"] == "acc02"
+    sent_enc = [it.get("encrypted_content") for it in calls[3]["body"]["input"] if "encrypted_content" in it]
+    assert sent_enc == ["SECRET_B_BLOB"]
+    # Turn 3 stayed on acc02, so x-codex-turn-state from B is preserved
+    assert calls[3]["headers"]["x-codex-turn-state"] == "state-B"
+
+
+def test_gateway_sse_capacity_overload_triggers_circuit_breaker_and_failover(tmp_path):
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    proxies_seen: list[str] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        proxies_seen.append(proxy_url)
+        if len(proxies_seen) == 1:
+            return _make_upstream_resp(
+                200,
+                [
+                    b'data: {"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"Selected model is at capacity"}}}\n\n'
+                ],
+            )
+        return _make_upstream_resp(
+            200,
+            [
+                b'data: {"type":"response.output_text.delta","delta":"rescued by acc02"}\n\n',
+                b'data: {"type":"response.completed","response":{"id":"r_ok"}}\n\n',
+            ],
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    r = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-cap"},
+        json={"model": "gpt-6.3-astra", "store": False, "input": [{"type": "message", "role": "user", "content": "go"}]},
+    )
+    assert r.status_code == 200
+    assert r.headers["x-codexmgr-account"] == "acc02"
+    assert "rescued by acc02" in r.text
+    assert proxies_seen == ["http://u1:pw1@10.0.0.1:8001", "http://u2:pw2@10.0.0.2:8002"]
+
+    # Circuit breaker must have immediately jailed acc01 with cooldown
+    acc1 = db.get_account("acc01")
+    assert acc1["status"] == "jailed_403"
+    assert acc1["cooldown_until"] is not None
+    assert engine.status()["stats"]["circuit_breaks"] == 1
+
+    # Analytics events are dropped locally (no upstream hit)
+    prev_len = len(proxies_seen)
+    ra = client.post("/backend-api/codex/analytics-events/events", json={"events": []})
+    assert ra.status_code == 202
+    assert len(proxies_seen) == prev_len
+
+
+def test_web_api_gateway_apply_and_revert_endpoints(tmp_path):
+    settings = _make_settings(tmp_path)
+    _seed_two_accounts(settings)
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "config.toml").write_text('model = "gpt-5.4"\n', encoding="utf-8")
+
+    app = create_app(
+        settings=settings,
+        codex_dir=codex_dir,
+        enable_router=False,
+        enable_gateway=False,
+        enable_scheduler=False,
+    )
+    with TestClient(app) as client:
+        st0 = client.get("/api/gateway/status").json()
+        assert st0["ok"] is True
+        assert st0["gateway"]["codex_config"]["applied"] is False
+
+        ap = client.post("/api/gateway/apply-config").json()
+        assert ap["ok"] is True
+        assert ap["codex_config"]["applied"] is True
+        assert inspect_codex_gateway_config(codex_dir)["applied"] is True
+
+        rv = client.post("/api/gateway/revert-config", json={"disable_gateway": True}).json()
+        assert rv["ok"] is True
+        assert rv["codex_config"]["applied"] is False
+        assert inspect_codex_gateway_config(codex_dir)["applied"] is False

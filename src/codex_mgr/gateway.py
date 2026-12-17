@@ -1,0 +1,1293 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable
+
+import uvicorn
+from curl_cffi import requests as curl_requests
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from codex_mgr.checker import (
+    CheckResult,
+    _as_float,
+    _parse_window_reset_at,
+    compute_escalated_cooldown_hours,
+    is_capacity_overload_error,
+    parse_sse_events,
+    quota_updates_from_result,
+)
+from codex_mgr.config import Settings, account_dir
+from codex_mgr.db import VaultDB, utc_now_iso
+from codex_mgr.oauth import decode_jwt_exp, extract_account_id_from_jwt, load_codex_auth_file
+from codex_mgr.settings_store import DEFAULT_GATEWAY_PORT, SettingsStore
+from codex_mgr.switcher import _ensure_account_installation_id, detect_active_alias, sync_live_auth_for_alias
+
+UPSTREAM_CHATGPT_ORIGIN = "https://chatgpt.com"
+TOP_START_MARKER = "# >>> codex-mgr gateway top start >>>"
+TOP_END_MARKER = "# <<< codex-mgr gateway top end <<<"
+PROVIDER_START_MARKER = "# >>> codex-mgr gateway provider start >>>"
+PROVIDER_END_MARKER = "# <<< codex-mgr gateway provider end <<<"
+ORIG_COMMENT_PREFIX = "# [codex-mgr-orig] "
+
+STICKY_TTL_SEC = 6 * 3600.0
+DEFAULT_429_BLOCK_SEC = 300.0
+MAX_FAILOVER_ATTEMPTS = 3
+MIN_TOKEN_TTL_SEC = 60.0
+UPSTREAM_TIMEOUT_SEC = 300.0
+
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "accept-encoding",
+        "authorization",
+        "chatgpt-account-id",
+        "cookie",
+    }
+)
+
+_RESP_SKIP_HEADERS = frozenset(
+    {
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "set-cookie",
+    }
+)
+
+_CONTENT_SSE_TYPES = frozenset(
+    {
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_part.added",
+        "response.function_call_arguments.delta",
+        "response.completed",
+    }
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    os.chmod(path, mode)
+
+
+# ---------------------------------------------------------------------------
+# Safe ~/.codex/config.toml integration (with automatic backup & 1-click revert)
+# ---------------------------------------------------------------------------
+
+
+def _strip_marker_block(text: str, start_marker: str, end_marker: str) -> str:
+    pattern = re.compile(
+        rf"(?:^|\n){re.escape(start_marker)}\n.*?{re.escape(end_marker)}\n?",
+        flags=re.DOTALL,
+    )
+    cleaned = pattern.sub("\n", text)
+    return cleaned.lstrip("\n")
+
+
+def _restore_commented_orig_lines(text: str) -> str:
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(ORIG_COMMENT_PREFIX):
+            out_lines.append(line[len(ORIG_COMMENT_PREFIX) :])
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if text.endswith("\n") or out_lines else "")
+
+
+def _split_toml_root_and_tables(text: str) -> tuple[str, str]:
+    """Split TOML into root key-value section (before first `[table]`) and the rest."""
+    lines = text.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("[") and not stripped.startswith("[[") or stripped.startswith("[["):
+            if re.match(r"^\s*\[{1,2}[^\]]+\]{1,2}\s*(?:#.*)?$", line):
+                return "".join(lines[:idx]), "".join(lines[idx:])
+    return text, ""
+
+
+def _comment_conflicting_root_keys(root_text: str) -> str:
+    out: list[str] = []
+    for line in root_text.splitlines():
+        if re.match(r"^\s*(chatgpt_base_url|model_provider)\s*=", line):
+            out.append(f"{ORIG_COMMENT_PREFIX}{line}")
+        else:
+            out.append(line)
+    joined = "\n".join(out)
+    return (joined + "\n") if joined.strip() else ""
+
+
+def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any]:
+    cdir = Path(codex_dir) if codex_dir is not None else (Path.home() / ".codex")
+    cfg_path = cdir / "config.toml"
+    bak_path = cdir / "config.toml.codex-mgr.bak"
+    applied = False
+    configured_port: int | None = None
+    if cfg_path.exists():
+        try:
+            text = cfg_path.read_text(encoding="utf-8")
+            applied = TOP_START_MARKER in text and PROVIDER_START_MARKER in text
+            m = re.search(r'chatgpt_base_url\s*=\s*"http://127\.0\.0\.1:(\d+)/backend-api/"', text)
+            if m:
+                configured_port = int(m.group(1))
+        except OSError:
+            pass
+    return {
+        "applied": applied,
+        "port": configured_port,
+        "config_path": str(cfg_path),
+        "backup_exists": bak_path.exists(),
+        "backup_path": str(bak_path),
+    }
+
+
+def apply_gateway_to_codex_config(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    codex_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Idempotently add codex-mgr gateway block to ~/.codex/config.toml with one-time backup."""
+    cdir = Path(codex_dir) if codex_dir is not None else (Path.home() / ".codex")
+    cdir.mkdir(parents=True, exist_ok=True)
+    cfg_path = cdir / "config.toml"
+    bak_path = cdir / "config.toml.codex-mgr.bak"
+
+    existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+
+    # Create one-time backup of original user config before first modification
+    if cfg_path.exists() and not bak_path.exists() and TOP_START_MARKER not in existing:
+        _atomic_write_text(bak_path, existing, mode=0o600)
+
+    # First strip any previous codex-mgr blocks & restore commented originals so re-applying is clean
+    base = _strip_marker_block(existing, TOP_START_MARKER, TOP_END_MARKER)
+    base = _strip_marker_block(base, PROVIDER_START_MARKER, PROVIDER_END_MARKER)
+    base = _restore_commented_orig_lines(base)
+
+    root_part, tables_part = _split_toml_root_and_tables(base)
+    root_clean = _comment_conflicting_root_keys(root_part).strip("\n")
+    tables_clean = tables_part.strip("\n")
+
+    top_block = "\n".join(
+        [
+            TOP_START_MARKER,
+            f'chatgpt_base_url = "http://{host}:{int(port)}/backend-api/"',
+            'model_provider = "codex_mgr"',
+            TOP_END_MARKER,
+        ]
+    )
+    provider_block = "\n".join(
+        [
+            PROVIDER_START_MARKER,
+            "[model_providers.codex_mgr]",
+            'name = "openai"',
+            f'base_url = "http://{host}:{int(port)}/backend-api/codex"',
+            'wire_api = "responses"',
+            "supports_websockets = false",
+            "requires_openai_auth = true",
+            PROVIDER_END_MARKER,
+        ]
+    )
+
+    sections: list[str] = [top_block]
+    if root_clean:
+        sections.append(root_clean)
+    if tables_clean:
+        sections.append(tables_clean)
+    sections.append(provider_block)
+
+    final_text = "\n\n".join(sections) + "\n"
+    _atomic_write_text(cfg_path, final_text, mode=0o600)
+    return inspect_codex_gateway_config(cdir)
+
+
+def revert_gateway_from_codex_config(codex_dir: Path | None = None) -> dict[str, Any]:
+    """Remove codex-mgr gateway blocks from ~/.codex/config.toml and restore original keys."""
+    cdir = Path(codex_dir) if codex_dir is not None else (Path.home() / ".codex")
+    cfg_path = cdir / "config.toml"
+    if not cfg_path.exists():
+        return inspect_codex_gateway_config(cdir)
+
+    existing = cfg_path.read_text(encoding="utf-8")
+    cleaned = _strip_marker_block(existing, TOP_START_MARKER, TOP_END_MARKER)
+    cleaned = _strip_marker_block(cleaned, PROVIDER_START_MARKER, PROVIDER_END_MARKER)
+    cleaned = _restore_commented_orig_lines(cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n")
+    final_text = (cleaned + "\n") if cleaned else ""
+    _atomic_write_text(cfg_path, final_text, mode=0o600)
+    return inspect_codex_gateway_config(cdir)
+
+
+# ---------------------------------------------------------------------------
+# Payload & Header Sanitization (zero cross-account leakage)
+# ---------------------------------------------------------------------------
+
+
+def _hash_blob(blob: str) -> str:
+    return hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _deterministic_uuid(namespace: str, alias: str, original: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"codex-mgr:{namespace}:{alias}:{original}"))
+
+
+def extract_encrypted_fingerprints(payload: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Collect encrypted_content hashes and reasoning/compaction item IDs from Responses `input`."""
+    hashes: set[str] = set()
+    item_ids: set[str] = set()
+    inp = payload.get("input")
+    if not isinstance(inp, list):
+        return hashes, item_ids
+    for item in inp:
+        if not isinstance(item, dict):
+            continue
+        enc = item.get("encrypted_content")
+        if isinstance(enc, str) and enc:
+            hashes.add(_hash_blob(enc))
+            if item.get("id"):
+                item_ids.add(str(item["id"]))
+        elif item.get("type") == "compaction" and item.get("id"):
+            item_ids.add(str(item["id"]))
+    return hashes, item_ids
+
+
+def sanitize_responses_payload(
+    payload: dict[str, Any],
+    *,
+    mapped_cache_key: str,
+    strip_all_encrypted: bool,
+    foreign_hashes: set[str],
+    foreign_item_ids: set[str],
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Return a deep-copied payload safe to send to target account without cross-account artifacts."""
+    out = copy.deepcopy(payload)
+    stats = {
+        "stripped_reasoning_encrypted": 0,
+        "stripped_compaction": 0,
+        "stripped_previous_response_id": 0,
+    }
+
+    if "prompt_cache_key" in out or mapped_cache_key:
+        out["prompt_cache_key"] = mapped_cache_key
+
+    if (strip_all_encrypted or foreign_hashes or foreign_item_ids) and "previous_response_id" in out:
+        out.pop("previous_response_id", None)
+        stats["stripped_previous_response_id"] = 1
+
+    inp = out.get("input")
+    if isinstance(inp, list):
+        new_input: list[Any] = []
+        for item in inp:
+            if not isinstance(item, dict):
+                new_input.append(item)
+                continue
+
+            item_type = str(item.get("type") or "")
+            item_id = str(item.get("id") or "")
+            enc = item.get("encrypted_content")
+            enc_hash = _hash_blob(enc) if isinstance(enc, str) and enc else None
+
+            is_foreign = strip_all_encrypted or (
+                (enc_hash is not None and enc_hash in foreign_hashes)
+                or (item_id != "" and item_id in foreign_item_ids)
+            )
+
+            if item_type == "compaction":
+                if is_foreign or enc is not None:
+                    stats["stripped_compaction"] += 1
+                    continue
+                new_input.append(item)
+                continue
+
+            if enc is not None and is_foreign:
+                item.pop("encrypted_content", None)
+                stats["stripped_reasoning_encrypted"] += 1
+                if item_type == "reasoning":
+                    summary = item.get("summary")
+                    content = item.get("content")
+                    has_summary = isinstance(summary, list) and len(summary) > 0
+                    has_content = isinstance(content, list) and len(content) > 0
+                    if not has_summary and not has_content:
+                        # Drop empty reasoning stub so OpenAI doesn't reject with 400
+                        continue
+
+            new_input.append(item)
+        out["input"] = new_input
+
+    return out, stats
+
+
+def _rewrite_window_id(raw_window_id: str, mapped_session_id: str) -> str:
+    if ":" in raw_window_id:
+        _, suffix = raw_window_id.rsplit(":", 1)
+        return f"{mapped_session_id}:{suffix}"
+    return mapped_session_id
+
+
+def build_upstream_headers(
+    incoming_headers: dict[str, str],
+    *,
+    access_token: str,
+    account_id: str | None,
+    installation_id: str,
+    mapped_session_id: str,
+    mapped_thread_id: str,
+    switched: bool,
+) -> dict[str, str]:
+    """Build clean upstream headers bound strictly to target account's identity and installation_id."""
+    out: dict[str, str] = {}
+    for raw_k, raw_v in incoming_headers.items():
+        k_low = raw_k.lower()
+        if k_low in _HOP_BY_HOP_HEADERS:
+            continue
+        if switched and k_low == "x-codex-turn-state":
+            continue
+        if k_low == "session-id":
+            out[raw_k] = mapped_session_id
+        elif k_low == "thread-id":
+            out[raw_k] = mapped_thread_id
+        elif k_low == "x-client-request-id":
+            out[raw_k] = str(uuid.uuid4()) if switched else mapped_session_id
+        elif k_low == "x-codex-window-id":
+            out[raw_k] = _rewrite_window_id(raw_v, mapped_session_id)
+        elif k_low == "x-codex-turn-metadata":
+            try:
+                meta = json.loads(raw_v)
+                if isinstance(meta, dict):
+                    meta["installation_id"] = installation_id
+                    if "session_id" in meta:
+                        meta["session_id"] = mapped_session_id
+                    if "thread_id" in meta:
+                        meta["thread_id"] = mapped_thread_id
+                    if "window_id" in meta and isinstance(meta["window_id"], str):
+                        meta["window_id"] = _rewrite_window_id(meta["window_id"], mapped_session_id)
+                    if switched:
+                        if "context_window_id" in meta:
+                            meta["context_window_id"] = _deterministic_uuid(
+                                "ctxwin", installation_id, str(meta["context_window_id"])
+                            )
+                        if "root_turn_id" in meta:
+                            meta["root_turn_id"] = _deterministic_uuid(
+                                "rootturn", installation_id, str(meta["root_turn_id"])
+                            )
+                        if "turn_id" in meta:
+                            meta["turn_id"] = str(uuid.uuid4())
+                    out[raw_k] = json.dumps(meta, separators=(",", ":"), ensure_ascii=False)
+                else:
+                    out[raw_k] = raw_v
+            except Exception:
+                out[raw_k] = raw_v
+        else:
+            out[raw_k] = raw_v
+
+    out["Authorization"] = f"Bearer {access_token}"
+    if account_id:
+        out["ChatGPT-Account-Id"] = str(account_id)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Upstream Stream Abstraction (curl_cffi async + mockable for tests)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class UpstreamResponse:
+    status_code: int
+    headers: dict[str, str]
+    chunks: AsyncIterator[bytes]
+    close_fn: Callable[[], Any] | None = None
+
+    async def aclose(self) -> None:
+        if self.close_fn is None:
+            return
+        res = self.close_fn()
+        if asyncio.iscoroutine(res):
+            await res
+
+
+UpstreamStreamFn = Callable[
+    [str, str, dict[str, str], bytes | None, str, float],
+    Any,  # Awaitable[UpstreamResponse]
+]
+
+
+async def _curl_cffi_upstream_stream(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    proxy_url: str,
+    timeout: float,
+) -> UpstreamResponse:
+    if not proxy_url or not proxy_url.strip():
+        raise ValueError("Proxy URL is required for gateway upstream request (fail-closed)")
+
+    session = curl_requests.AsyncSession(impersonate="chrome")
+    session.trust_env = False
+    proxies = {"http": proxy_url, "https": proxy_url}
+    try:
+        resp = await session.request(
+            method=method.upper(),
+            url=url,
+            headers=headers,
+            data=body if body else None,
+            proxies=proxies,
+            timeout=timeout,
+            stream=True,
+            default_headers=False,
+            discard_cookies=True,
+        )
+    except Exception:
+        await session.close()
+        raise
+
+    resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+    closed = False
+
+    async def _close() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            await resp.aclose()
+        except Exception:
+            pass
+        try:
+            await session.close()
+        except Exception:
+            pass
+
+    async def _iter_chunks() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in resp.aiter_content():
+                if chunk:
+                    yield chunk
+        finally:
+            await _close()
+
+    return UpstreamResponse(
+        status_code=int(resp.status_code),
+        headers=resp_headers,
+        chunks=_iter_chunks(),
+        close_fn=_close,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sticky Sessions, Candidate Selection & Failover Engine
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StickySession:
+    chat_key: str
+    alias: str
+    mapped_session_id: str
+    mapped_thread_id: str
+    mapped_cache_key: str
+    foreign_hashes: set[str] = field(default_factory=set)
+    foreign_item_ids: set[str] = field(default_factory=set)
+    last_used_monotonic: float = field(default_factory=time.monotonic)
+    switch_count: int = 0
+    created_at: str = field(default_factory=_utc_now_iso)
+
+
+@dataclass
+class CandidateAccount:
+    alias: str
+    account_id_db: int
+    proxy_url: str
+    proxy_country: str | None
+    access_token: str
+    chatgpt_account_id: str | None
+    installation_id: str
+    quota_5h: float
+    quota_weekly: float
+    is_active: bool
+
+
+def _extract_error_from_json_bytes(raw: bytes) -> tuple[str, str]:
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return "", raw.decode("utf-8", errors="replace")[:500]
+    if not isinstance(obj, dict):
+        return "", str(obj)[:500]
+    err = obj.get("error")
+    if isinstance(err, dict):
+        return str(err.get("code") or err.get("type") or ""), str(err.get("message") or "")
+    detail = obj.get("detail")
+    if isinstance(detail, dict):
+        return str(detail.get("code") or ""), str(detail.get("message") or "")
+    if isinstance(detail, str):
+        return "", detail
+    return "", str(obj.get("message") or "")
+
+
+def _classify_sse_error_event(ev: dict[str, Any]) -> tuple[str | None, str]:
+    """Return ('quota' | 'jail' | 'auth' | None, message) if SSE event signals a retryable/breaker error."""
+    ev_type = str(ev.get("type") or "")
+    err_obj: dict[str, Any] = {}
+    if ev_type == "error":
+        err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else ev
+    elif ev_type == "response.failed":
+        resp_obj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+        err_obj = resp_obj.get("error") if isinstance(resp_obj.get("error"), dict) else {}
+    else:
+        return None, ""
+
+    code = str(err_obj.get("code") or err_obj.get("type") or "")
+    msg = str(err_obj.get("message") or "")
+    combined = f"{code} {msg}".lower()
+    if is_capacity_overload_error(combined) or "403" in combined:
+        return "jail", msg or code or "capacity_overload"
+    if (
+        "usage_limit_reached" in combined
+        or "usage limit" in combined
+        or "rate_limit" in combined
+        or "quota" in combined
+        or "429" in combined
+    ):
+        return "quota", msg or code or "usage_limit_reached"
+    if "invalid_api_key" in combined or "token_expired" in combined or "unauthorized" in combined or "401" in combined:
+        return "auth", msg or code or "session_expired"
+    return None, msg or code
+
+
+class CodexGatewayEngine:
+    """L7 OpenAI Codex proxy with 1:1:1 per-account proxies, sticky sessions, sanitization & failover."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: VaultDB,
+        settings_store: SettingsStore,
+        *,
+        codex_dir: Path | None = None,
+        upstream_stream_fn: UpstreamStreamFn | None = None,
+        on_overview_changed: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.settings_store = settings_store
+        self.codex_dir = codex_dir
+        self._upstream_stream_fn = upstream_stream_fn or _curl_cffi_upstream_stream
+        self._on_overview_changed = on_overview_changed
+
+        self._lock = threading.Lock()
+        self._sticky: dict[str, StickySession] = {}
+        self._temp_blocked: dict[str, tuple[float, str]] = {}
+        self._recent_failovers: deque[dict[str, Any]] = deque(maxlen=25)
+        self._stats: dict[str, int] = {
+            "total_requests": 0,
+            "responses_requests": 0,
+            "failovers": 0,
+            "circuit_breaks": 0,
+            "sanitized_requests": 0,
+            "compaction_stripped": 0,
+            "blocked_no_accounts": 0,
+            "analytics_dropped": 0,
+            "upstream_errors": 0,
+        }
+
+    def _inc(self, key: str, delta: int = 1) -> None:
+        with self._lock:
+            self._stats[key] = self._stats.get(key, 0) + delta
+
+    def _notify_changed(self, payload: dict[str, Any]) -> None:
+        if self._on_overview_changed is not None:
+            try:
+                self._on_overview_changed(payload)
+            except Exception:
+                pass
+
+    def _prune_stale(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            stale_chats = [k for k, v in self._sticky.items() if (now - v.last_used_monotonic) > STICKY_TTL_SEC]
+            for k in stale_chats:
+                self._sticky.pop(k, None)
+            expired_blocks = [a for a, (until_m, _) in self._temp_blocked.items() if now >= until_m]
+            for a in expired_blocks:
+                self._temp_blocked.pop(a, None)
+
+    def _is_temp_blocked(self, alias: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._temp_blocked.get(alias)
+            if not entry:
+                return False
+            if now >= entry[0]:
+                self._temp_blocked.pop(alias, None)
+                return False
+            return True
+
+    def _mark_temp_blocked(self, alias: str, duration_sec: float, reason: str) -> None:
+        with self._lock:
+            self._temp_blocked[alias] = (time.monotonic() + max(30.0, duration_sec), reason)
+
+    def _list_candidates(self, *, exclude: set[str] | None = None) -> list[CandidateAccount]:
+        self._prune_stale()
+        excluded = exclude or set()
+        active_alias = detect_active_alias(self.settings, self.db, self.settings_store, codex_dir=self.codex_dir)
+        if active_alias:
+            try:
+                sync_live_auth_for_alias(self.settings, self.db, active_alias, codex_dir=self.codex_dir)
+            except Exception:
+                pass
+
+        now_utc = datetime.now(timezone.utc)
+        cdir = Path(self.codex_dir) if self.codex_dir is not None else (Path.home() / ".codex")
+        out: list[CandidateAccount] = []
+        for acc in self.db.list_accounts():
+            alias = str(acc["alias"])
+            if alias in excluded or self._is_temp_blocked(alias):
+                continue
+            # Strictly only codex_ready accounts (never deactivated, jailed_403, probation, cooldown, session_expired)
+            if acc.get("status") != "codex_ready":
+                continue
+            if self.db.is_in_cooldown(acc)[0]:
+                continue
+            if not acc.get("proxy_id"):
+                continue
+            proxy_row = self.db.get_proxy(acc["proxy_id"])
+            if not proxy_row or not proxy_row.get("raw_url"):
+                continue
+            if proxy_row.get("verdict") in ("dead", "burned"):
+                continue
+
+            acc_path = account_dir(self.settings, alias)
+            auth_doc = load_codex_auth_file(acc_path)
+            if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+                continue
+            tokens = auth_doc["tokens"]
+            access_token = str(tokens.get("access_token") or "").strip()
+            if not access_token:
+                continue
+            exp_dt = decode_jwt_exp(access_token)
+            if exp_dt is not None and (exp_dt - now_utc).total_seconds() <= MIN_TOKEN_TTL_SEC:
+                continue
+
+            chatgpt_acc_id = (
+                tokens.get("account_id")
+                or extract_account_id_from_jwt(tokens.get("id_token"))
+                or extract_account_id_from_jwt(access_token)
+            )
+            inst_id = _ensure_account_installation_id(self.settings, alias, cdir)
+
+            q5h = float(acc["quota_5h_used_pct"]) if acc.get("quota_5h_used_pct") is not None else 0.0
+            qwk = float(acc["quota_weekly_used_pct"]) if acc.get("quota_weekly_used_pct") is not None else 0.0
+            out.append(
+                CandidateAccount(
+                    alias=alias,
+                    account_id_db=int(acc["id"]),
+                    proxy_url=str(proxy_row["raw_url"]),
+                    proxy_country=proxy_row.get("country"),
+                    access_token=access_token,
+                    chatgpt_account_id=str(chatgpt_acc_id) if chatgpt_acc_id else None,
+                    installation_id=inst_id,
+                    quota_5h=q5h,
+                    quota_weekly=qwk,
+                    is_active=(alias == active_alias),
+                )
+            )
+        return out
+
+    def _pick_best_candidate(
+        self,
+        candidates: list[CandidateAccount],
+        *,
+        is_new_chat: bool,
+    ) -> CandidateAccount | None:
+        cfg = self.settings_store.load()
+        new_thresh = float(cfg.gateway_new_chat_threshold_pct)
+        fail_thresh = float(cfg.gateway_failover_threshold_pct)
+
+        viable = [c for c in candidates if max(c.quota_5h, c.quota_weekly) < fail_thresh]
+        if not viable:
+            return None
+
+        if is_new_chat:
+            fresh = [c for c in viable if max(c.quota_5h, c.quota_weekly) < new_thresh]
+            pool = fresh if fresh else viable
+        else:
+            pool = viable
+
+        # Prefer lowest 5h usage, then lowest weekly usage, then active account, then alias
+        pool.sort(key=lambda c: (c.quota_5h, c.quota_weekly, 0 if c.is_active else 1, c.alias))
+        return pool[0]
+
+    def _resolve_candidate_for_chat(
+        self,
+        chat_key: str,
+        *,
+        incoming_payload: dict[str, Any] | None,
+        exclude: set[str],
+        force_switch_reason: str | None = None,
+    ) -> tuple[CandidateAccount | None, StickySession | None, bool]:
+        """Select candidate account + StickySession. Returns (candidate, sticky, switched_now)."""
+        candidates = self._list_candidates(exclude=exclude)
+        by_alias = {c.alias: c for c in candidates}
+        cfg = self.settings_store.load()
+        fail_thresh = float(cfg.gateway_failover_threshold_pct)
+
+        with self._lock:
+            existing = self._sticky.get(chat_key)
+
+        if existing is not None and existing.alias in by_alias and force_switch_reason is None:
+            cand = by_alias[existing.alias]
+            if max(cand.quota_5h, cand.quota_weekly) < fail_thresh:
+                with self._lock:
+                    existing.last_used_monotonic = time.monotonic()
+                return cand, existing, False
+            # Sticky owner exceeded proactive failover threshold -> switch
+            force_switch_reason = (
+                f"threshold_{int(max(cand.quota_5h, cand.quota_weekly))}%"
+            )
+            candidates = [c for c in candidates if c.alias != existing.alias]
+
+        picked = self._pick_best_candidate(candidates, is_new_chat=(existing is None))
+        if picked is None:
+            return None, existing, False
+
+        switched = existing is not None and existing.alias != picked.alias
+        prev_alias = existing.alias if existing is not None else None
+
+        foreign_hashes = set(existing.foreign_hashes) if existing else set()
+        foreign_ids = set(existing.foreign_item_ids) if existing else set()
+        if switched and incoming_payload is not None:
+            h_set, id_set = extract_encrypted_fingerprints(incoming_payload)
+            foreign_hashes |= h_set
+            foreign_ids |= id_set
+
+        new_sticky = StickySession(
+            chat_key=chat_key,
+            alias=picked.alias,
+            mapped_session_id=_deterministic_uuid("session", picked.alias, chat_key),
+            mapped_thread_id=_deterministic_uuid("thread", picked.alias, chat_key),
+            mapped_cache_key=_deterministic_uuid("cache", picked.alias, chat_key),
+            foreign_hashes=foreign_hashes,
+            foreign_item_ids=foreign_ids,
+            last_used_monotonic=time.monotonic(),
+            switch_count=(existing.switch_count + 1) if switched and existing else 0,
+            created_at=existing.created_at if existing else _utc_now_iso(),
+        )
+        with self._lock:
+            self._sticky[chat_key] = new_sticky
+            if switched:
+                self._stats["failovers"] = self._stats.get("failovers", 0) + 1
+                self._recent_failovers.appendleft(
+                    {
+                        "timestamp": _utc_now_iso(),
+                        "from_alias": prev_alias,
+                        "to_alias": picked.alias,
+                        "reason": force_switch_reason or "account_unavailable",
+                        "chat_key": chat_key[:16],
+                    }
+                )
+        if switched:
+            self.db.log_event(
+                picked.account_id_db,
+                "gateway_failover",
+                "ok",
+                {
+                    "from_alias": prev_alias,
+                    "to_alias": picked.alias,
+                    "reason": force_switch_reason or "account_unavailable",
+                    "chat_key": chat_key[:16],
+                },
+            )
+            self._notify_changed({"source": "gateway_failover", "from": prev_alias, "to": picked.alias})
+        return picked, new_sticky, switched
+
+    def _record_account_failure(
+        self,
+        cand: CandidateAccount,
+        kind: str,
+        reason: str,
+        retry_after_sec: int | None = None,
+    ) -> None:
+        if kind == "jail":
+            self._inc("circuit_breaks", 1)
+            cd_hours = compute_escalated_cooldown_hours(self.db, cand.account_id_db)
+            cd_sec = max(cd_hours * 3600, retry_after_sec if (retry_after_sec and retry_after_sec > 60) else 0)
+            cd_until = (datetime.now(timezone.utc) + timedelta(seconds=cd_sec)).isoformat()
+            self.db.update_account(cand.alias, status="jailed_403", cooldown_until=cd_until)
+            self.db.log_event(
+                cand.account_id_db,
+                "gateway_circuit_breaker",
+                "jailed_403",
+                {"reason": reason[:300], "cooldown_hours": cd_hours},
+            )
+            self._mark_temp_blocked(cand.alias, float(cd_sec), "jailed_403")
+            self._notify_changed({"source": "gateway_circuit_breaker", "alias": cand.alias})
+        elif kind == "quota":
+            block_sec = float(retry_after_sec) if (retry_after_sec and retry_after_sec > 0) else DEFAULT_429_BLOCK_SEC
+            self._mark_temp_blocked(cand.alias, block_sec, "quota_429")
+            self.db.update_account(
+                cand.alias,
+                quota_5h_used_pct=100.0,
+                quota_checked_at=utc_now_iso(),
+            )
+            self.db.log_event(
+                cand.account_id_db,
+                "gateway_quota_limit",
+                "quota_exhausted",
+                {"reason": reason[:300], "retry_after_sec": retry_after_sec},
+            )
+            self._notify_changed({"source": "gateway_quota_limit", "alias": cand.alias})
+        elif kind == "auth":
+            self._mark_temp_blocked(cand.alias, 600.0, "session_expired")
+            self.db.update_account(cand.alias, status="session_expired")
+            self.db.log_event(
+                cand.account_id_db,
+                "gateway_auth_error",
+                "session_expired",
+                {"reason": reason[:300]},
+            )
+            self._notify_changed({"source": "gateway_auth_error", "alias": cand.alias})
+
+    def _update_quota_from_usage_body(self, cand: CandidateAccount, raw_body: bytes) -> None:
+        try:
+            u_body = json.loads(raw_body.decode("utf-8", errors="replace"))
+        except Exception:
+            return
+        if not isinstance(u_body, dict):
+            return
+        rate_limit = u_body.get("rate_limit")
+        if not isinstance(rate_limit, dict):
+            return
+        primary = rate_limit.get("primary_window")
+        secondary = rate_limit.get("secondary_window")
+        q5h = _as_float(primary.get("used_percent")) if isinstance(primary, dict) else (
+            0.0 if (primary is None and rate_limit.get("allowed") is not False and rate_limit.get("limit_reached") is not True) else None
+        )
+        qwk = _as_float(secondary.get("used_percent")) if isinstance(secondary, dict) else None
+        q5h_reset = _parse_window_reset_at(primary) if isinstance(primary, dict) else None
+        qwk_reset = _parse_window_reset_at(secondary) if isinstance(secondary, dict) else None
+        plan_type = str(u_body["plan_type"]) if u_body.get("plan_type") is not None else None
+        updates = quota_updates_from_result(
+            CheckResult(
+                status="healthy",
+                plan_type=plan_type,
+                quota_5h_used_pct=q5h,
+                quota_weekly_used_pct=qwk,
+                quota_5h_reset_at=q5h_reset,
+                quota_weekly_reset_at=qwk_reset,
+            ),
+            now_iso=utc_now_iso(),
+        )
+        if updates:
+            self.db.update_account(cand.alias, **updates)
+
+    def status(self) -> dict[str, Any]:
+        self._prune_stale()
+        cfg = self.settings_store.load()
+        candidates = self._list_candidates()
+        with self._lock:
+            sticky_list = [
+                {
+                    "chat_key": s.chat_key[:16],
+                    "alias": s.alias,
+                    "switch_count": s.switch_count,
+                    "created_at": s.created_at,
+                }
+                for s in sorted(self._sticky.values(), key=lambda x: x.last_used_monotonic, reverse=True)[:15]
+            ]
+            stats = dict(self._stats)
+            recent_failovers = list(self._recent_failovers)
+            temp_blocked = list(self._temp_blocked.keys())
+
+        return {
+            "enabled": cfg.gateway_enabled,
+            "port": cfg.gateway_port,
+            "new_chat_threshold_pct": cfg.gateway_new_chat_threshold_pct,
+            "failover_threshold_pct": cfg.gateway_failover_threshold_pct,
+            "healthy_candidates": len(candidates),
+            "candidate_aliases": [c.alias for c in candidates],
+            "temp_blocked_aliases": temp_blocked,
+            "sticky_sessions": sticky_list,
+            "recent_failovers": recent_failovers,
+            "stats": stats,
+            "codex_config": inspect_codex_gateway_config(self.codex_dir),
+        }
+
+    def _extract_chat_key(self, headers: dict[str, str], payload: dict[str, Any] | None) -> str:
+        for k in ("session-id", "thread-id", "x-client-request-id"):
+            for hk, hv in headers.items():
+                if hk.lower() == k and hv.strip():
+                    return hv.strip()
+        if isinstance(payload, dict) and payload.get("prompt_cache_key"):
+            return str(payload["prompt_cache_key"]).strip()
+        return "default"
+
+    async def handle_request(self, request: Request, full_path: str) -> Response:
+        self._inc("total_requests", 1)
+        method = request.method.upper()
+        query = request.url.query
+        upstream_path = f"/{full_path.lstrip('/')}"
+        upstream_url = f"{UPSTREAM_CHATGPT_ORIGIN}{upstream_path}" + (f"?{query}" if query else "")
+
+        # Drop telemetry analytics locally (zero leakage of local workspace paths / git remotes)
+        if "analytics-events" in upstream_path:
+            self._inc("analytics_dropped", 1)
+            return JSONResponse({"ok": True}, status_code=202)
+
+        raw_body = await request.body()
+        incoming_headers = {k: v for k, v in request.headers.items()}
+        is_responses = method == "POST" and upstream_path.rstrip("/").endswith("/codex/responses")
+        is_usage = method == "GET" and upstream_path.rstrip("/").endswith("/wham/usage")
+
+        parsed_payload: dict[str, Any] | None = None
+        if is_responses and raw_body:
+            self._inc("responses_requests", 1)
+            try:
+                decoded = json.loads(raw_body.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    parsed_payload = decoded
+            except Exception:
+                parsed_payload = None
+
+        chat_key = self._extract_chat_key(incoming_headers, parsed_payload)
+        tried_aliases: set[str] = set()
+        force_reason: str | None = None
+        last_error_status = 503
+        last_error_body: dict[str, Any] = {
+            "error": {
+                "message": "CodexManager gateway: no healthy accounts with quota available.",
+                "type": "codex_mgr_no_accounts",
+            }
+        }
+
+        for _attempt in range(MAX_FAILOVER_ATTEMPTS):
+            cand, sticky, switched = self._resolve_candidate_for_chat(
+                chat_key,
+                incoming_payload=parsed_payload,
+                exclude=tried_aliases,
+                force_switch_reason=force_reason,
+            )
+            if cand is None or sticky is None:
+                self._inc("blocked_no_accounts", 1)
+                return JSONResponse(last_error_body, status_code=last_error_status)
+
+            tried_aliases.add(cand.alias)
+            send_body = raw_body
+            if is_responses and parsed_payload is not None:
+                clean_payload, san_stats = sanitize_responses_payload(
+                    parsed_payload,
+                    mapped_cache_key=sticky.mapped_cache_key,
+                    strip_all_encrypted=switched,
+                    foreign_hashes=sticky.foreign_hashes,
+                    foreign_item_ids=sticky.foreign_item_ids,
+                )
+                if (
+                    san_stats["stripped_reasoning_encrypted"] > 0
+                    or san_stats["stripped_compaction"] > 0
+                    or san_stats["stripped_previous_response_id"] > 0
+                ):
+                    self._inc("sanitized_requests", 1)
+                if san_stats["stripped_compaction"] > 0:
+                    self._inc("compaction_stripped", san_stats["stripped_compaction"])
+                send_body = json.dumps(clean_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+            up_headers = build_upstream_headers(
+                incoming_headers,
+                access_token=cand.access_token,
+                account_id=cand.chatgpt_account_id,
+                installation_id=cand.installation_id,
+                mapped_session_id=sticky.mapped_session_id,
+                mapped_thread_id=sticky.mapped_thread_id,
+                switched=switched,
+            )
+
+            try:
+                up_resp = await self._upstream_stream_fn(
+                    method,
+                    upstream_url,
+                    up_headers,
+                    send_body if send_body else None,
+                    cand.proxy_url,
+                    UPSTREAM_TIMEOUT_SEC,
+                )
+            except Exception as exc:
+                self._inc("upstream_errors", 1)
+                force_reason = f"proxy_error:{type(exc).__name__}"
+                last_error_status = 502
+                last_error_body = {
+                    "error": {
+                        "message": f"CodexManager gateway upstream error on {cand.alias}: {type(exc).__name__}",
+                        "type": "codex_mgr_upstream_error",
+                    }
+                }
+                continue
+
+            status_code = up_resp.status_code
+            ctype = up_resp.headers.get("content-type", "").lower()
+            is_sse = "text/event-stream" in ctype
+
+            # Handle non-200 responses before streaming anything to Codex
+            if status_code in (401, 403, 429) or (status_code >= 500 and not is_sse):
+                err_buf = bytearray()
+                try:
+                    async for ch in up_resp.chunks:
+                        err_buf.extend(ch)
+                        if len(err_buf) > 32768:
+                            break
+                finally:
+                    await up_resp.aclose()
+
+                raw_err_bytes = bytes(err_buf)
+                code_str, msg_str = _extract_error_from_json_bytes(raw_err_bytes)
+                retry_after_raw = up_resp.headers.get("retry-after")
+                retry_after_sec: int | None = None
+                if retry_after_raw and retry_after_raw.strip().isdigit():
+                    retry_after_sec = int(retry_after_raw.strip())
+
+                if status_code == 403 or "cf-mitigated" in up_resp.headers or is_capacity_overload_error(msg_str):
+                    self._record_account_failure(cand, "jail", msg_str or f"http_{status_code}", retry_after_sec)
+                    force_reason = f"jailed_{status_code}"
+                elif status_code == 429:
+                    self._record_account_failure(cand, "quota", msg_str or "http_429", retry_after_sec)
+                    force_reason = "quota_429"
+                elif status_code == 401:
+                    self._record_account_failure(cand, "auth", msg_str or "http_401")
+                    force_reason = "session_expired_401"
+                else:
+                    force_reason = f"http_{status_code}"
+
+                last_error_status = status_code
+                try:
+                    parsed_err = json.loads(raw_err_bytes.decode("utf-8", errors="replace"))
+                    if isinstance(parsed_err, dict):
+                        last_error_body = parsed_err
+                except Exception:
+                    last_error_body = {"error": {"message": msg_str or f"HTTP {status_code}"}}
+                continue
+
+            # For SSE responses: buffer initial events until first real content so we can failover
+            # transparently if OpenAI returns HTTP 200 with an immediate SSE error (at capacity / 429).
+            if is_responses and is_sse:
+                pre_chunks: list[bytes] = []
+                sse_text_acc = ""
+                retry_kind: str | None = None
+                retry_msg = ""
+                stream_exhausted = False
+                it = up_resp.chunks.__aiter__()
+
+                while True:
+                    try:
+                        chunk = await it.__anext__()
+                    except StopAsyncIteration:
+                        stream_exhausted = True
+                        break
+                    pre_chunks.append(chunk)
+                    sse_text_acc += chunk.decode("utf-8", errors="replace")
+                    events = parse_sse_events(sse_text_acc)
+                    has_content = False
+                    for ev in events:
+                        rk, rm = _classify_sse_error_event(ev)
+                        if rk is not None:
+                            retry_kind, retry_msg = rk, rm
+                            break
+                        if str(ev.get("type") or "") in _CONTENT_SSE_TYPES:
+                            has_content = True
+                            break
+                    if retry_kind is not None or has_content or len(sse_text_acc) > 16384:
+                        break
+
+                if retry_kind is not None:
+                    await up_resp.aclose()
+                    self._record_account_failure(cand, retry_kind, retry_msg)
+                    force_reason = f"sse_{retry_kind}"
+                    last_error_status = 429 if retry_kind == "quota" else (403 if retry_kind == "jail" else 401)
+                    last_error_body = {"error": {"message": retry_msg}}
+                    continue
+
+                async def _stream_sse(
+                    initial: list[bytes],
+                    rest_it: AsyncIterator[bytes],
+                    exhausted: bool,
+                    resp_ref: UpstreamResponse,
+                ) -> AsyncIterator[bytes]:
+                    try:
+                        for c in initial:
+                            yield c
+                        if not exhausted:
+                            async for c in rest_it:
+                                yield c
+                    finally:
+                        await resp_ref.aclose()
+
+                resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
+                resp_hdrs["X-CodexMgr-Account"] = cand.alias
+                return StreamingResponse(
+                    _stream_sse(pre_chunks, it, stream_exhausted, up_resp),
+                    status_code=status_code,
+                    headers=resp_hdrs,
+                    media_type="text/event-stream",
+                )
+
+            # Standard non-SSE response (or usage/models/settings GET)
+            if is_usage:
+                buf = bytearray()
+                try:
+                    async for ch in up_resp.chunks:
+                        buf.extend(ch)
+                finally:
+                    await up_resp.aclose()
+                raw_resp = bytes(buf)
+                if status_code == 200:
+                    self._update_quota_from_usage_body(cand, raw_resp)
+                resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
+                resp_hdrs["X-CodexMgr-Account"] = cand.alias
+                return Response(content=raw_resp, status_code=status_code, headers=resp_hdrs)
+
+            # Stream other non-SSE/SSE responses directly
+            resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
+            resp_hdrs["X-CodexMgr-Account"] = cand.alias
+            return StreamingResponse(
+                up_resp.chunks,
+                status_code=status_code,
+                headers=resp_hdrs,
+                media_type=up_resp.headers.get("content-type"),
+            )
+
+        return JSONResponse(last_error_body, status_code=last_error_status)
+
+
+def create_gateway_app(engine: CodexGatewayEngine) -> FastAPI:
+    gw = FastAPI(title="CodexManager L7 Gateway", version="1.0.0")
+
+    @gw.get("/health")
+    async def gw_health() -> dict[str, Any]:
+        return {"ok": True, **engine.status()}
+
+    @gw.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    async def gw_proxy(request: Request, full_path: str) -> Response:
+        return await engine.handle_request(request, full_path)
+
+    return gw
+
+
+class GatewayServerManager:
+    """Lifecycle wrapper running FastAPI gateway on 127.0.0.1:<port> inside existing asyncio loop."""
+
+    def __init__(self, engine: CodexGatewayEngine, host: str = "127.0.0.1") -> None:
+        self.engine = engine
+        self.host = host
+        self._port: int = DEFAULT_GATEWAY_PORT
+        self._server: uvicorn.Server | None = None
+        self._task: asyncio.Task[Any] | None = None
+        self._started_at: str | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None and bool(self._server.started) and self._task is not None and not self._task.done()
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    async def start(self, port: int) -> None:
+        port = int(port)
+        if self.is_running and self._port == port:
+            return
+        if self.is_running:
+            await self.stop()
+
+        gw_app = create_gateway_app(self.engine)
+        config = uvicorn.Config(
+            gw_app,
+            host=self.host,
+            port=port,
+            log_level="warning",
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        # Do not override parent process signal handlers
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self._port = port
+        self._server = server
+        self._task = asyncio.create_task(server.serve())
+
+        deadline = time.monotonic() + 5.0
+        while not server.started and not self._task.done() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+        if self._task.done() or not server.started:
+            exc = self._task.exception() if self._task.done() and not self._task.cancelled() else None
+            self._server = None
+            self._task = None
+            if exc is not None:
+                raise exc
+            raise OSError(f"Failed to start L7 gateway on {self.host}:{port}")
+
+        self._started_at = _utc_now_iso()
+
+    async def stop(self) -> None:
+        server = self._server
+        task = self._task
+        self._server = None
+        self._task = None
+        if server is not None:
+            server.should_exit = True
+        if task is not None:
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except Exception:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+        self._started_at = None
+
+    async def rebind(self, new_port: int) -> int:
+        await self.stop()
+        await self.start(new_port)
+        return self._port
+
+    def status(self) -> dict[str, Any]:
+        st = self.engine.status()
+        st["running"] = self.is_running
+        st["host"] = self.host
+        st["bound_port"] = self._port if self.is_running else None
+        st["started_at"] = self._started_at
+        return st

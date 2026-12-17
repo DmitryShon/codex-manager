@@ -303,10 +303,30 @@ export const api = {
     ok: boolean;
     settings: AppSettings;
     router: RouterStatus | null;
+    gateway?: import('./types').GatewayStatus | null;
   }> {
     return request('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    });
+  },
+
+  applyGatewayConfig(): Promise<{
+    ok: boolean;
+    message: string;
+    gateway: import('./types').GatewayStatus | null;
+  }> {
+    return request('/api/gateway/apply-config', { method: 'POST' });
+  },
+
+  revertGatewayConfig(disableGateway = true): Promise<{
+    ok: boolean;
+    message: string;
+    gateway: import('./types').GatewayStatus | null;
+  }> {
+    return request('/api/gateway/revert-config', {
+      method: 'POST',
+      body: JSON.stringify({ disable_gateway: disableGateway }),
     });
   },
 

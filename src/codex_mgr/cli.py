@@ -51,6 +51,11 @@ from codex_mgr.flows.login import run_login_flow
 from codex_mgr.flows.passkey import run_bind_passkey_flow, run_clear_passkeys_flow
 from codex_mgr.flows.phone import run_bind_phone_flow
 from codex_mgr.flows.rotate_2fa import run_rotate_2fa_flow
+from codex_mgr.gateway import (
+    apply_gateway_to_codex_config,
+    inspect_codex_gateway_config,
+    revert_gateway_from_codex_config,
+)
 from codex_mgr.herosms import HeroSMSClient, HeroSMSError
 from codex_mgr.passkey import has_passkey
 from codex_mgr.oauth import (
@@ -70,11 +75,13 @@ acc_app = typer.Typer(help="Управление аккаунтами OpenAI/Cod
 backup_app = typer.Typer(help="Полный экспорт и импорт аккаунтов, проксей, токенов и настроек в один JSON.")
 skill_app = typer.Typer(help="Установка глобального CLI и универсального скилла для AI-агентов (Antigravity, Codex).")
 update_app = typer.Typer(help="Проверка и установка обновлений CodexManager и SKILL.md с GitHub Releases.")
+gateway_app = typer.Typer(help="L7-диспетчер автопереключения аккаунтов Codex (1:1:1 прокси + sticky sessions).")
 app.add_typer(proxy_app, name="proxy")
 app.add_typer(acc_app, name="acc")
 app.add_typer(backup_app, name="backup")
 app.add_typer(skill_app, name="skill")
 app.add_typer(update_app, name="update")
+app.add_typer(gateway_app, name="gateway")
 
 console = Console()
 
@@ -2747,3 +2754,115 @@ def update_app_cmd(
         _emit_json(res)
     else:
         console.print(f"[green]{res['message']}[/green]")
+
+
+@gateway_app.command("status")
+def gateway_status_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    import httpx
+    from codex_mgr.settings_store import SettingsStore
+
+    live_data: dict[str, Any] | None = None
+    try:
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            r = client.get("http://127.0.0.1:8787/api/gateway/status")
+            if r.status_code == 200:
+                live_data = r.json()
+    except Exception:
+        live_data = None
+
+    if live_data and live_data.get("ok"):
+        payload = live_data
+    else:
+        settings = load_settings()
+        cfg = SettingsStore(settings.resolved_app_settings_path()).load()
+        payload = {
+            "ok": True,
+            "gateway": {
+                "enabled": cfg.gateway_enabled,
+                "running": False,
+                "port": cfg.gateway_port,
+                "new_chat_threshold_pct": cfg.gateway_new_chat_threshold_pct,
+                "failover_threshold_pct": cfg.gateway_failover_threshold_pct,
+                "codex_config": inspect_codex_gateway_config(),
+            },
+        }
+    if as_json:
+        _emit_json(payload)
+        return
+    gw = payload.get("gateway") or {}
+    console.print(
+        f"L7-диспетчер: enabled={gw.get('enabled')} running={gw.get('running')} "
+        f"port={gw.get('port')} config_applied={(gw.get('codex_config') or {}).get('applied')}"
+    )
+
+
+@gateway_app.command("enable")
+def gateway_enable_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    import httpx
+    from codex_mgr.settings_store import SettingsStore
+
+    try:
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            r = client.post("http://127.0.0.1:8787/api/gateway/apply-config")
+            if r.status_code == 200:
+                data = r.json()
+                if as_json:
+                    _emit_json(data)
+                else:
+                    console.print(f"[green]{data.get('message', 'Диспетчер включён.')}[/green]")
+                return
+    except Exception:
+        pass
+
+    settings = load_settings()
+    store = SettingsStore(settings.resolved_app_settings_path())
+    cfg = store.update(gateway_enabled=True)
+    codex_cfg = apply_gateway_to_codex_config(cfg.gateway_port)
+    payload = {
+        "ok": True,
+        "codex_config": codex_cfg,
+        "port": cfg.gateway_port,
+        "message": f"Диспетчер включён (порт {cfg.gateway_port}) и прописан в config.toml. Запустите CodexManager.",
+    }
+    if as_json:
+        _emit_json(payload)
+    else:
+        console.print(f"[green]{payload['message']}[/green]")
+
+
+@gateway_app.command("disable")
+def gateway_disable_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машиночитаемый JSON-вывод"),
+) -> None:
+    import httpx
+    from codex_mgr.settings_store import SettingsStore
+
+    try:
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            r = client.post("http://127.0.0.1:8787/api/gateway/revert-config", json={"disable_gateway": True})
+            if r.status_code == 200:
+                data = r.json()
+                if as_json:
+                    _emit_json(data)
+                else:
+                    console.print(f"[green]{data.get('message', 'Диспетчер выключен.')}[/green]")
+                return
+    except Exception:
+        pass
+
+    settings = load_settings()
+    SettingsStore(settings.resolved_app_settings_path()).update(gateway_enabled=False)
+    codex_cfg = revert_gateway_from_codex_config()
+    payload = {
+        "ok": True,
+        "codex_config": codex_cfg,
+        "message": "Диспетчер выключен, блок удалён из config.toml.",
+    }
+    if as_json:
+        _emit_json(payload)
+    else:
+        console.print(f"[green]{payload['message']}[/green]")

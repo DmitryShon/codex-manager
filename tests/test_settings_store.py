@@ -17,6 +17,10 @@ def test_settings_store_defaults_update_and_permissions(tmp_path):
         auto_check_interval_min=3,
         auto_jail_check_enabled=True,
         auto_jail_check_interval_hours=6,
+        gateway_enabled=False,
+        gateway_port=18089,
+        gateway_new_chat_threshold_pct=85,
+        gateway_failover_threshold_pct=98,
         active_alias=None,
     )
 

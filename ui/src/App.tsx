@@ -809,6 +809,7 @@ export function App() {
                 <SettingsView
                   settings={overview?.settings ?? null}
                   router={overview?.router ?? null}
+                  gateway={overview?.gateway ?? null}
                   herosms={overview?.herosms ?? null}
                   aliasmode={overview?.aliasmode ?? null}
                   updateInfo={updateInfo}

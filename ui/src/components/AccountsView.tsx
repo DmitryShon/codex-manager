@@ -533,6 +533,18 @@ export function AccountsView({
           })}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          {overview?.gateway?.running && (
+            <span
+              title={`L7 Авто-диспетчер активен на 127.0.0.1:${overview.gateway.bound_port ?? overview.gateway.port} · Готовых аккаунтов: ${overview.gateway.healthy_candidates} · Автопереключений: ${overview.gateway.stats?.failovers ?? 0}`}
+              className="h-7 px-2 rounded-lg border text-[11px] font-mono-num inline-flex items-center gap-1.5 bg-[#22c58b]/10 border-[#22c58b]/30 text-[#34d399]"
+            >
+              <ArrowRightLeft className="w-3 h-3" />
+              <span>
+                Gateway :{overview.gateway.bound_port ?? overview.gateway.port} ({overview.gateway.healthy_candidates})
+              </span>
+            </span>
+          )}
+
           {overview?.settings && (
             <button
               type="button"

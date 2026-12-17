@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRightLeft,
   ArrowUpCircle,
   CheckCircle2,
   Download,
@@ -18,6 +19,7 @@ import type {
   AliasModeInfo,
   AppSettings,
   BackupImportResult,
+  GatewayStatus,
   HeroSmsInfo,
   JobRecord,
   RouterStatus,
@@ -28,6 +30,7 @@ import type {
 interface Props {
   settings: AppSettings | null;
   router: RouterStatus | null;
+  gateway: GatewayStatus | null;
   herosms: HeroSmsInfo | null;
   aliasmode: AliasModeInfo | null;
   updateInfo: UpdateCheckResponse | null;
@@ -44,6 +47,7 @@ interface Props {
 export function SettingsView({
   settings,
   router,
+  gateway,
   herosms,
   aliasmode,
   updateInfo,
@@ -58,6 +62,10 @@ export function SettingsView({
 }: Props) {
   const [selectedPort, setSelectedPort] = useState<number>(settings?.router_port ?? 18088);
   const [intervalMin, setIntervalMin] = useState<number>(settings?.auto_check_interval_min ?? 3);
+  const [gwPort, setGwPort] = useState<number>(settings?.gateway_port ?? 18089);
+  const [gwNewPct, setGwNewPct] = useState<number>(settings?.gateway_new_chat_threshold_pct ?? 85);
+  const [gwFailPct, setGwFailPct] = useState<number>(settings?.gateway_failover_threshold_pct ?? 98);
+  const [gwBusy, setGwBusy] = useState<boolean>(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
   // Backup state
@@ -77,8 +85,49 @@ export function SettingsView({
     if (settings) {
       setSelectedPort(settings.router_port);
       setIntervalMin(settings.auto_check_interval_min);
+      if (settings.gateway_port != null) setGwPort(settings.gateway_port);
+      if (settings.gateway_new_chat_threshold_pct != null) {
+        setGwNewPct(settings.gateway_new_chat_threshold_pct);
+      }
+      if (settings.gateway_failover_threshold_pct != null) {
+        setGwFailPct(settings.gateway_failover_threshold_pct);
+      }
     }
   }, [settings]);
+
+  const handleApplyGateway = async () => {
+    setGwBusy(true);
+    try {
+      const res = await api.applyGatewayConfig();
+      onNotify('success', 'Авто-диспетчер включён', res.message);
+      onSettingsUpdated();
+    } catch (err) {
+      onNotify(
+        'error',
+        'Не удалось включить Авто-диспетчер',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setGwBusy(false);
+    }
+  };
+
+  const handleRevertGateway = async () => {
+    setGwBusy(true);
+    try {
+      const res = await api.revertGatewayConfig(true);
+      onNotify('info', 'Авто-диспетчер отключён', res.message);
+      onSettingsUpdated();
+    } catch (err) {
+      onNotify(
+        'error',
+        'Не удалось отключить Авто-диспетчер',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setGwBusy(false);
+    }
+  };
 
   const loadSetupStatus = async (refreshAliasMode = false) => {
     if (refreshAliasMode) setCheckingAliasMode(true);
@@ -343,6 +392,259 @@ export function SettingsView({
             )}
           </div>
         )}
+      </section>
+
+      {/* Section 0A: Seamless Auto-Switch L7 Gateway */}
+      <section className="rounded-xl bg-[#111318] border border-white/[0.07] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#171a21] border border-white/[0.08] flex items-center justify-center">
+              <ArrowRightLeft
+                className={`w-3.5 h-3.5 ${
+                  gateway?.running ? 'text-[#34d399]' : 'text-[#8aa8c9]'
+                }`}
+              />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-[13.5px] font-semibold text-[#edf0f4]">
+                  Авто-диспетчер Codex (L7 Gateway)
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border ${
+                    gateway?.running && gateway?.codex_config?.applied
+                      ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/30'
+                      : gateway?.running
+                        ? 'bg-[#e5a03b]/12 text-[#f0b454] border-[#e5a03b]/30'
+                        : 'bg-white/[0.05] text-[#8a93a2] border-white/[0.08]'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      gateway?.running && gateway?.codex_config?.applied
+                        ? 'bg-[#22c58b] animate-pulse'
+                        : gateway?.running
+                          ? 'bg-[#e5a03b]'
+                          : 'bg-[#626b7a]'
+                    }`}
+                  />
+                  {gateway?.running && gateway?.codex_config?.applied
+                    ? `Активен · :${gateway.bound_port ?? gateway.port}`
+                    : gateway?.running
+                      ? `Запущен :${gateway.bound_port ?? gateway.port} (не в config.toml)`
+                      : 'Выключен'}
+                </span>
+              </div>
+              <p className="text-[11.5px] text-[#7c8594]">
+                Бесшовное переключение аккаунтов при 429/лимитах без перезапуска Codex · строгие прокси 1:1:1 + авто-чистка encrypted_content и installation_id
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {gateway?.codex_config?.applied || gateway?.running ? (
+              <button
+                type="button"
+                disabled={gwBusy}
+                onClick={() => void handleRevertGateway()}
+                className="h-8 px-3.5 rounded-lg bg-[#e55b5b]/14 hover:bg-[#e55b5b]/22 border border-[#e55b5b]/35 text-[12px] font-medium text-[#f07575] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+              >
+                <span>{gwBusy ? 'Отключаю...' : 'Отключить и вернуть config.toml'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={gwBusy}
+                onClick={() => void handleApplyGateway()}
+                className="h-8 px-3.5 rounded-lg bg-[#22c58b]/15 hover:bg-[#22c58b]/25 border border-[#22c58b]/35 text-[12px] font-medium text-[#34d399] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                <span>{gwBusy ? 'Подключаю...' : 'Включить и подключить к Codex'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3 py-2">
+              <div className="text-[10px] uppercase tracking-[0.06em] text-[#7c8594]">
+                Готовых в пуле
+              </div>
+              <div className="mt-1 text-[14px] font-mono-num font-semibold text-[#edf0f4]">
+                {gateway?.healthy_candidates ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3 py-2">
+              <div className="text-[10px] uppercase tracking-[0.06em] text-[#7c8594]">
+                Привязано чатов
+              </div>
+              <div className="mt-1 text-[14px] font-mono-num font-semibold text-[#edf0f4]">
+                {gateway?.sticky_sessions?.length ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3 py-2">
+              <div className="text-[10px] uppercase tracking-[0.06em] text-[#7c8594]">
+                Автопереключений
+              </div>
+              <div className="mt-1 text-[14px] font-mono-num font-semibold text-[#34d399]">
+                {gateway?.stats?.failovers ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3 py-2">
+              <div className="text-[10px] uppercase tracking-[0.06em] text-[#7c8594]">
+                Запросов / Блок 403
+              </div>
+              <div className="mt-1 text-[14px] font-mono-num font-semibold text-[#edf0f4]">
+                {gateway?.stats?.responses_requests ?? 0}{' '}
+                <span className="text-[11px] text-[#7c8594]">
+                  / {gateway?.stats?.circuit_breaks ?? 0}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="rounded-lg bg-[#0b0c0f]/70 border border-white/[0.06] p-3">
+              <div className="text-[11.5px] font-medium text-[#dce0e8]">Порт Диспетчера</div>
+              <div className="text-[10.5px] text-[#7c8594] mt-0.5">
+                Локальный адрес `127.0.0.1`
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  value={gwPort}
+                  onChange={(e) => setGwPort(Number(e.target.value))}
+                  className="w-24 h-7 px-2 rounded bg-[#14171f] border border-white/[0.1] text-[12px] font-mono-num text-[#edf0f4]"
+                />
+                <button
+                  type="button"
+                  disabled={savingKey === 'gateway_port' || gwPort === settings?.gateway_port}
+                  onClick={() =>
+                    void patchSetting(
+                      'gateway_port',
+                      { gateway_port: gwPort },
+                      `Порт Диспетчера: ${gwPort}`
+                    )
+                  }
+                  className="h-7 px-2.5 rounded bg-[#1b202b] hover:bg-[#232938] border border-white/[0.1] text-[11px] text-[#dce0e8] disabled:opacity-40"
+                >
+                  Сохранить
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-[#0b0c0f]/70 border border-white/[0.06] p-3">
+              <div className="text-[11.5px] font-medium text-[#dce0e8]">Порог новых чатов (%)</div>
+              <div className="text-[10.5px] text-[#7c8594] mt-0.5">
+                Новые чаты уходят на более свежий акк
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="number"
+                  min={50}
+                  max={100}
+                  value={gwNewPct}
+                  onChange={(e) => setGwNewPct(Number(e.target.value))}
+                  className="w-20 h-7 px-2 rounded bg-[#14171f] border border-white/[0.1] text-[12px] font-mono-num text-[#edf0f4]"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    savingKey === 'gateway_new_chat_threshold_pct' ||
+                    gwNewPct === settings?.gateway_new_chat_threshold_pct
+                  }
+                  onClick={() =>
+                    void patchSetting(
+                      'gateway_new_chat_threshold_pct',
+                      { gateway_new_chat_threshold_pct: gwNewPct },
+                      `Порог новых чатов: ${gwNewPct}%`
+                    )
+                  }
+                  className="h-7 px-2.5 rounded bg-[#1b202b] hover:bg-[#232938] border border-white/[0.1] text-[11px] text-[#dce0e8] disabled:opacity-40"
+                >
+                  Сохранить
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-[#0b0c0f]/70 border border-white/[0.06] p-3">
+              <div className="text-[11.5px] font-medium text-[#dce0e8]">Порог живого чата (%)</div>
+              <div className="text-[10.5px] text-[#7c8594] mt-0.5">
+                Автоперевод чата до удара в 100%
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="number"
+                  min={60}
+                  max={100}
+                  value={gwFailPct}
+                  onChange={(e) => setGwFailPct(Number(e.target.value))}
+                  className="w-20 h-7 px-2 rounded bg-[#14171f] border border-white/[0.1] text-[12px] font-mono-num text-[#edf0f4]"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    savingKey === 'gateway_failover_threshold_pct' ||
+                    gwFailPct === settings?.gateway_failover_threshold_pct
+                  }
+                  onClick={() =>
+                    void patchSetting(
+                      'gateway_failover_threshold_pct',
+                      { gateway_failover_threshold_pct: gwFailPct },
+                      `Порог живого чата: ${gwFailPct}%`
+                    )
+                  }
+                  className="h-7 px-2.5 rounded bg-[#1b202b] hover:bg-[#232938] border border-white/[0.1] text-[11px] text-[#dce0e8] disabled:opacity-40"
+                >
+                  Сохранить
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="text-[11px] text-[#7c8594] flex items-center justify-between gap-2 flex-wrap">
+            <span>
+              Конфиг Codex:{' '}
+              <span className="font-mono-num text-[#aeb6c4]">
+                {gateway?.codex_config?.config_path ?? '~/.codex/config.toml'}
+              </span>{' '}
+              ({gateway?.codex_config?.applied ? 'подключён' : 'оригинал'}
+              {gateway?.codex_config?.backup_exists ? ' · бэкап сохранён' : ''})
+            </span>
+            {gateway?.codex_config?.applied && (
+              <span className="text-[#93c5fd]">
+                После первого включения перезапустите Codex / T3 Code один раз
+              </span>
+            )}
+          </div>
+
+          {gateway?.recent_failovers && gateway.recent_failovers.length > 0 && (
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] p-3 space-y-1.5">
+              <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+                Последние автопереключения
+              </div>
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                {gateway.recent_failovers.slice(0, 6).map((item, idx) => (
+                  <div
+                    key={`${item.timestamp}-${idx}`}
+                    className="flex items-center justify-between gap-2 text-[11px] font-mono-num"
+                  >
+                    <span className="text-[#dce0e8]">
+                      {item.from_alias ?? '—'} → <span className="text-[#34d399]">{item.to_alias}</span>
+                    </span>
+                    <span className="text-[#7c8594] truncate">{item.reason}</span>
+                    <span className="text-[#626b7a] shrink-0">
+                      {formatDateTimeShort(item.timestamp)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Section 0: Backup & Migration (JSON) */}

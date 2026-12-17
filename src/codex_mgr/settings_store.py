@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ROUTER_PORT = 18088
+DEFAULT_GATEWAY_PORT = 18089
+DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT = 85
+DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT = 98
 DEFAULT_AUTO_CHECK_INTERVAL_MIN = 3
 DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS = 6
 
@@ -20,6 +23,10 @@ class AppSettings:
     auto_check_interval_min: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN
     auto_jail_check_enabled: bool = True
     auto_jail_check_interval_hours: int = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
+    gateway_enabled: bool = False
+    gateway_port: int = DEFAULT_GATEWAY_PORT
+    gateway_new_chat_threshold_pct: int = DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT
+    gateway_failover_threshold_pct: int = DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT
     active_alias: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -35,6 +42,10 @@ ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(
         "auto_check_interval_min",
         "auto_jail_check_enabled",
         "auto_jail_check_interval_hours",
+        "gateway_enabled",
+        "gateway_port",
+        "gateway_new_chat_threshold_pct",
+        "gateway_failover_threshold_pct",
         "active_alias",
     }
 )
@@ -86,6 +97,16 @@ def _validate_jail_interval_hours(
     return hours
 
 
+def _validate_threshold_pct(value: Any, name: str, min_val: int = 50, max_val: int = 100) -> int:
+    try:
+        pct = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid {name}: {value!r}") from None
+    if not (min_val <= pct <= max_val):
+        raise ValueError(f"{name} must be between {min_val} and {max_val}, got {pct}")
+    return pct
+
+
 class SettingsStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -133,6 +154,31 @@ class SettingsStore:
             auto_check_enabled = True
             interval = DEFAULT_AUTO_CHECK_INTERVAL_MIN
 
+        try:
+            gateway_port = _validate_port(raw.get("gateway_port", DEFAULT_GATEWAY_PORT))
+        except ValueError:
+            gateway_port = DEFAULT_GATEWAY_PORT
+
+        try:
+            gw_new_pct = _validate_threshold_pct(
+                raw.get("gateway_new_chat_threshold_pct", DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT),
+                "gateway_new_chat_threshold_pct",
+                min_val=50,
+                max_val=100,
+            )
+        except ValueError:
+            gw_new_pct = DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT
+
+        try:
+            gw_fail_pct = _validate_threshold_pct(
+                raw.get("gateway_failover_threshold_pct", DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT),
+                "gateway_failover_threshold_pct",
+                min_val=60,
+                max_val=100,
+            )
+        except ValueError:
+            gw_fail_pct = DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT
+
         loaded = AppSettings(
             router_port=router_port,
             headless_default=_coerce_bool(raw.get("headless_default"), False),
@@ -141,6 +187,10 @@ class SettingsStore:
             auto_check_interval_min=interval,
             auto_jail_check_enabled=_coerce_bool(raw.get("auto_jail_check_enabled"), True),
             auto_jail_check_interval_hours=jail_interval_hours,
+            gateway_enabled=_coerce_bool(raw.get("gateway_enabled"), False),
+            gateway_port=gateway_port,
+            gateway_new_chat_threshold_pct=gw_new_pct,
+            gateway_failover_threshold_pct=gw_fail_pct,
             active_alias=active_alias,
         )
         if legacy_autocheck_default:
@@ -167,17 +217,22 @@ class SettingsStore:
         current = self.load()
         data = current.to_dict()
         for key, value in changes.items():
-            if key == "router_port":
+            if key in ("router_port", "gateway_port"):
                 data[key] = _validate_port(value)
             elif key == "auto_check_interval_min":
                 data[key] = _validate_interval(value)
             elif key == "auto_jail_check_interval_hours":
                 data[key] = _validate_jail_interval_hours(value)
+            elif key == "gateway_new_chat_threshold_pct":
+                data[key] = _validate_threshold_pct(value, key, min_val=50, max_val=100)
+            elif key == "gateway_failover_threshold_pct":
+                data[key] = _validate_threshold_pct(value, key, min_val=60, max_val=100)
             elif key in (
                 "headless_default",
                 "isolate_installation_id",
                 "auto_check_enabled",
                 "auto_jail_check_enabled",
+                "gateway_enabled",
             ):
                 data[key] = _coerce_bool(value, bool(data[key]))
             elif key == "active_alias":

@@ -108,6 +108,47 @@ export interface ProxySummary {
   unchecked: number;
 }
 
+export interface GatewayCodexConfigStatus {
+  applied: boolean;
+  port: number | null;
+  config_path: string;
+  backup_exists: boolean;
+  backup_path: string;
+}
+
+export interface GatewayStickySession {
+  chat_key: string;
+  alias: string;
+  switch_count: number;
+  created_at: string;
+}
+
+export interface GatewayFailoverItem {
+  timestamp: string;
+  from_alias: string | null;
+  to_alias: string;
+  reason: string;
+  chat_key: string;
+}
+
+export interface GatewayStatus {
+  enabled: boolean;
+  running: boolean;
+  host?: string;
+  port: number;
+  bound_port?: number | null;
+  started_at?: string | null;
+  new_chat_threshold_pct: number;
+  failover_threshold_pct: number;
+  healthy_candidates: number;
+  candidate_aliases: string[];
+  temp_blocked_aliases: string[];
+  sticky_sessions: GatewayStickySession[];
+  recent_failovers: GatewayFailoverItem[];
+  stats: Record<string, number>;
+  codex_config: GatewayCodexConfigStatus;
+}
+
 export interface AppSettings {
   router_port: number;
   headless_default: boolean;
@@ -116,6 +157,10 @@ export interface AppSettings {
   auto_check_interval_min: number;
   auto_jail_check_enabled: boolean;
   auto_jail_check_interval_hours: number;
+  gateway_enabled?: boolean;
+  gateway_port?: number;
+  gateway_new_chat_threshold_pct?: number;
+  gateway_failover_threshold_pct?: number;
   active_alias: string | null;
 }
 
@@ -190,6 +235,7 @@ export interface OverviewResponse {
   active_alias: string | null;
   accounts: AccountItem[];
   router: RouterStatus;
+  gateway?: GatewayStatus | null;
   proxy_summary: ProxySummary;
   settings: AppSettings;
   herosms: HeroSmsInfo;
