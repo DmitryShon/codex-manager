@@ -63,7 +63,7 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [accountFilter, setAccountFilter] = useState<AccountFilter>('all');
+  const [accountFilter, setAccountFilter] = useState<AccountFilter>('live');
 
   const [switchingAlias, setSwitchingAlias] = useState<string | null>(null);
   const [launchingAlias, setLaunchingAlias] = useState<string | null>(null);

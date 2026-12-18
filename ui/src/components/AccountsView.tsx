@@ -40,7 +40,7 @@ import {
 } from '../api';
 import type { AccountItem, OverviewResponse } from '../types';
 
-export type AccountFilter = 'all' | 'ready' | 'cooldown_jail' | 'new' | 'deactivated';
+export type AccountFilter = 'live' | 'cooldown_jail' | 'new' | 'deactivated' | 'all';
 
 interface Props {
   overview: OverviewResponse | null;
@@ -335,31 +335,65 @@ export function AccountsView({
   const herosms = overview?.herosms;
   const router = overview?.router;
 
+  const isJailOrCooldown = (a: AccountItem) =>
+    a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown;
+  const isLiveAccount = (a: AccountItem) =>
+    a.status !== 'jailed_403' &&
+    a.status !== 'cooldown' &&
+    a.status !== 'deactivated' &&
+    !a.in_cooldown;
+
+  const jailRecoverableCount = useMemo(
+    () =>
+      accounts.filter((a) => {
+        if (!isJailOrCooldown(a) || a.in_cooldown) return false;
+        const cdRem = a.cooldown_until ? secondsUntilIso(a.cooldown_until, nowMs) : 0;
+        return cdRem <= 0;
+      }).length,
+    [accounts, nowMs]
+  );
+
   const filterCounts = useMemo(() => {
     return {
-      all: accounts.length,
-      ready: accounts.filter((a) => a.status === 'codex_ready').length,
-      cooldown_jail: accounts.filter(
-        (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown
-      ).length,
+      live: accounts.filter(isLiveAccount).length,
+      cooldown_jail: accounts.filter(isJailOrCooldown).length,
       new: accounts.filter((a) => a.status === 'new' || a.status === 'logged_in').length,
       deactivated: accounts.filter(
         (a) => a.status === 'deactivated' || a.status === 'session_expired'
       ).length,
+      all: accounts.length,
     };
   }, [accounts]);
+
+  const matchesSearch = (a: AccountItem, q: string) => {
+    if (!q) return true;
+    const country = a.proxy_info?.country?.toLowerCase() ?? '';
+    const host = a.proxy_info?.host?.toLowerCase() ?? '';
+    const purchase = a.purchase_info?.toLowerCase() ?? '';
+    const note = a.notes?.toLowerCase() ?? '';
+    return (
+      a.alias.toLowerCase().includes(q) ||
+      a.email.toLowerCase().includes(q) ||
+      country.includes(q) ||
+      host.includes(q) ||
+      purchase.includes(q) ||
+      note.includes(q) ||
+      (a.status?.toLowerCase().includes(q) ?? false)
+    );
+  };
+
+  const totalSearchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return 0;
+    return accounts.filter((a) => matchesSearch(a, q)).length;
+  }, [accounts, searchQuery]);
 
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return accounts
       .filter((a) => {
-        if (filter === 'ready' && a.status !== 'codex_ready') return false;
-        if (
-          filter === 'cooldown_jail' &&
-          !(a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown)
-        ) {
-          return false;
-        }
+        if (filter === 'live' && !isLiveAccount(a)) return false;
+        if (filter === 'cooldown_jail' && !isJailOrCooldown(a)) return false;
         if (filter === 'new' && a.status !== 'new' && a.status !== 'logged_in') return false;
         if (
           filter === 'deactivated' &&
@@ -368,23 +402,13 @@ export function AccountsView({
         ) {
           return false;
         }
-        if (!q) return true;
-        const country = a.proxy_info?.country?.toLowerCase() ?? '';
-        const host = a.proxy_info?.host?.toLowerCase() ?? '';
-        const purchase = a.purchase_info?.toLowerCase() ?? '';
-        const note = a.notes?.toLowerCase() ?? '';
-        return (
-          a.alias.toLowerCase().includes(q) ||
-          a.email.toLowerCase().includes(q) ||
-          country.includes(q) ||
-          host.includes(q) ||
-          purchase.includes(q) ||
-          note.includes(q) ||
-          (a.status?.toLowerCase().includes(q) ?? false)
-        );
+        return matchesSearch(a, q);
       })
       .sort((a, b) => {
         if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
+        if (filter === 'live' && Boolean(a.post_jail) !== Boolean(b.post_jail)) {
+          return a.post_jail ? 1 : -1;
+        }
         return a.alias.localeCompare(b.alias, undefined, { numeric: true });
       });
   }, [accounts, filter, searchQuery]);
@@ -425,12 +449,32 @@ export function AccountsView({
     return latestIso;
   }, [accounts]);
 
-  const filterPills: Array<{ id: AccountFilter; label: string; count: number }> = [
-    { id: 'all', label: 'Все', count: filterCounts.all },
-    { id: 'ready', label: 'Готовы', count: filterCounts.ready },
-    { id: 'cooldown_jail', label: 'Отлёга / Jail', count: filterCounts.cooldown_jail },
+  const filterPills: Array<{
+    id: AccountFilter;
+    label: string;
+    count: number;
+    hint?: string;
+    alertDot?: boolean;
+  }> = [
+    {
+      id: 'live',
+      label: 'Живые',
+      count: filterCounts.live,
+      hint: 'Рабочие аккаунты без Jail, отлёги и удалённых (аккаунты «После джейла» внизу списка)',
+    },
+    {
+      id: 'cooldown_jail',
+      label: 'Jail / Отлёга',
+      count: filterCounts.cooldown_jail,
+      hint:
+        jailRecoverableCount > 0
+          ? `В отлёге / Jail: ${filterCounts.cooldown_jail} (готовы к проверке: ${jailRecoverableCount})`
+          : 'Замороженные аккаунты в Jail и на отлёге',
+      alertDot: jailRecoverableCount > 0,
+    },
     { id: 'new', label: 'Новые', count: filterCounts.new },
     { id: 'deactivated', label: 'Деактивированы', count: filterCounts.deactivated },
+    { id: 'all', label: 'Все', count: filterCounts.all, hint: 'Показать абсолютно все аккаунты включая Jail и удалённые' },
   ];
 
   return (
@@ -588,6 +632,7 @@ export function AccountsView({
               <button
                 key={pill.id}
                 type="button"
+                title={pill.hint}
                 onClick={() => onFilterChange(pill.id)}
                 className={`h-7 px-2.5 rounded-lg text-[12px] font-medium flex items-center gap-1.5 border transition-colors ${
                   active
@@ -595,6 +640,9 @@ export function AccountsView({
                     : 'bg-transparent border-white/[0.06] text-[#8a93a2] hover:text-[#dce0e8] hover:bg-white/[0.03]'
                 }`}
               >
+                {pill.alertDot && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#22c58b] shrink-0" />
+                )}
                 <span>{pill.label}</span>
                 <span
                   className={`font-mono-num text-[10.5px] px-1 rounded ${
@@ -610,7 +658,7 @@ export function AccountsView({
         <div className="flex items-center gap-2 flex-wrap">
           {accounts.length > 0 && (
             <div
-              title={`Пул автопереключения (L7 Gateway): выбрано галочками ${poolSelectedCount} из ${accounts.length} (готовых к работе: ${poolReadyCount})`}
+              title={`Пул автопереключения (L7 Gateway): выбрано галочками ${poolSelectedCount} из ${poolEligibleAccounts.length} здоровых (готовых к работе: ${poolReadyCount}; скрыто в Jail/удалённых: ${accounts.length - filterCounts.live})`}
               className="h-7 px-2 rounded-lg border border-white/[0.08] bg-[#14171f] text-[11px] inline-flex items-center gap-1.5"
             >
               <span className="font-mono-num text-[#c7cdd8]">
@@ -618,7 +666,7 @@ export function AccountsView({
                 <span className={poolSelectedCount > 0 ? 'text-[#34d399]' : 'text-[#f0b454]'}>
                   {poolSelectedCount}
                 </span>
-                <span className="text-[#626b7a]">/{accounts.length}</span>
+                <span className="text-[#626b7a]">/{Math.max(poolEligibleAccounts.length, poolSelectedCount)}</span>
               </span>
               <span className="w-px h-3 bg-white/[0.08]" />
               <button
@@ -762,7 +810,7 @@ export function AccountsView({
               ? 'Добавьте первый аккаунт вручную или загрузите пачкой с привязкой otpauth://.'
               : 'Попробуйте сбросить фильтр статуса или поисковый запрос.'}
           </p>
-          {accounts.length === 0 && (
+          {accounts.length === 0 ? (
             <button
               type="button"
               onClick={onOpenAddModal}
@@ -771,7 +819,28 @@ export function AccountsView({
               <Plus className="w-3.5 h-3.5" />
               <span>Добавить аккаунт</span>
             </button>
-          )}
+          ) : filter !== 'all' && (totalSearchMatches > 0 || filterCounts.cooldown_jail > 0) ? (
+            <div className="mt-4 flex items-center justify-center gap-2 flex-wrap">
+              {totalSearchMatches > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onFilterChange('all')}
+                  className="h-8 px-3.5 rounded-lg bg-[#1c2632] hover:bg-[#243140] border border-[#6e8eb2]/40 text-[12px] font-medium text-[#edf2f8] inline-flex items-center gap-1.5"
+                >
+                  <span>Показать совпадения во всех ({totalSearchMatches})</span>
+                </button>
+              )}
+              {!searchQuery.trim() && filter === 'live' && filterCounts.cooldown_jail > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onFilterChange('cooldown_jail')}
+                  className="h-8 px-3.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.1] text-[12px] font-medium text-[#dce0e8] inline-flex items-center gap-1.5"
+                >
+                  <span>Открыть Jail / Отлёга ({filterCounts.cooldown_jail})</span>
+                </button>
+              )}
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="space-y-2">
