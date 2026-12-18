@@ -61,7 +61,7 @@ def _seed_two_accounts(settings: Settings) -> VaultDB:
     p2 = db.upsert_proxy("http://u2:pw2@10.0.0.2:8002", "10.0.0.2", 8002, "u2", "pw2", verdict="good", verdict_reason="ok")
 
     db.create_account("acc01", "a1@example.com", "pw1", proxy_id=p1)
-    db.update_account("acc01", status="codex_ready", quota_5h_used_pct=15.0, quota_weekly_used_pct=20.0)
+    db.update_account("acc01", status="codex_ready", quota_5h_used_pct=25.0, quota_weekly_used_pct=20.0)
     d1 = account_dir(settings, "acc01")
     save_codex_auth_files(
         d1,
@@ -75,7 +75,7 @@ def _seed_two_accounts(settings: Settings) -> VaultDB:
     (d1 / "codex_home" / "installation_id").write_text("inst-uuid-acc01\n", encoding="utf-8")
 
     db.create_account("acc02", "a2@example.com", "pw2", proxy_id=p2)
-    db.update_account("acc02", status="codex_ready", quota_5h_used_pct=25.0, quota_weekly_used_pct=30.0)
+    db.update_account("acc02", status="codex_ready", quota_5h_used_pct=15.0, quota_weekly_used_pct=30.0)
     d2 = account_dir(settings, "acc02")
     save_codex_auth_files(
         d2,
@@ -592,7 +592,7 @@ def test_gateway_protects_window_account_and_caps_at_reserve(tmp_path: Path) -> 
     assert r1.status_code == 200
     assert r1.headers["x-codexmgr-account"] == "acc02"
 
-    # 2. If acc02 is exhausted (100%) and window acc01 is below 85% (e.g. 50%), fall back to acc01
+    # 2. If acc02 is exhausted (100%) and window acc01 is below 95% (e.g. 50%), fall back to acc01
     db.update_account("acc02", quota_5h_used_pct=100.0)
     db.update_account("acc01", quota_5h_used_pct=50.0)
     r2 = client.post(
@@ -603,25 +603,45 @@ def test_gateway_protects_window_account_and_caps_at_reserve(tmp_path: Path) -> 
     assert r2.status_code == 200
     assert r2.headers["x-codexmgr-account"] == "acc01"
 
-    # 3. As soon as acc02 resets (0%), sticky chat on window acc01 MUST move back off the window account!
+    # 3. Even if acc02 resets (0%), the existing live sticky chat on acc01 (50%) MUST stay pinned (no premature jump!)
+    # while a brand-new chat routes to non-window acc02.
     db.update_account("acc02", quota_5h_used_pct=0.0)
     r3 = client.post(
         "/backend-api/codex/responses",
         headers={"session-id": "chat-win-1"},
-        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "move"}]},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "stay"}]},
     )
     assert r3.status_code == 200
-    assert r3.headers["x-codexmgr-account"] == "acc02"
+    assert r3.headers["x-codexmgr-account"] == "acc01"
 
-    # 4. If acc02 is exhausted again and window acc01 hits 85% reserve cap -> STOP (503), never burn window to 100%!
+    r3_new = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-win-new"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "new"}]},
+    )
+    assert r3_new.status_code == 200
+    assert r3_new.headers["x-codexmgr-account"] == "acc02"
+
+    # 3b. Once window acc01 reaches 95%, live chat switches to acc02!
+    db.update_account("acc01", quota_5h_used_pct=95.0)
+    r3_switch = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-win-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "over95"}]},
+    )
+    assert r3_switch.status_code == 200
+    assert r3_switch.headers["x-codexmgr-account"] == "acc02"
+
+    # 4. If acc02 is exhausted again and window acc01 is at 95% reserve cap -> STOP with 429 (NOT 503 reconnect loop!)
     db.update_account("acc02", quota_5h_used_pct=100.0)
-    db.update_account("acc01", quota_5h_used_pct=85.0)
+    db.update_account("acc01", quota_5h_used_pct=95.0)
     r4 = client.post(
         "/backend-api/codex/responses",
         headers={"session-id": "chat-win-1"},
         json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "cap"}]},
     )
-    assert r4.status_code == 503
+    assert r4.status_code == 429
+    assert r4.json()["error"]["code"] == "usage_limit_reached"
 
     # 5. Status reports window_account locked_by_quota when window hits 100% while another healthy account exists
     db.update_account("acc01", quota_5h_used_pct=100.0)
@@ -692,8 +712,8 @@ def test_gateway_masks_exhausted_response_quota_headers_when_pool_has_spare(tmp_
     """Do not forward 100% x-codex-primary-used-percent to app-server when another pool account is free."""
     settings = _make_settings(tmp_path)
     db = _seed_two_accounts(settings)
-    db.update_account("acc01", quota_5h_used_pct=10.0, quota_weekly_used_pct=15.0)
-    db.update_account("acc02", quota_5h_used_pct=20.0, quota_weekly_used_pct=25.0)
+    db.update_account("acc01", quota_5h_used_pct=20.0, quota_weekly_used_pct=15.0)
+    db.update_account("acc02", quota_5h_used_pct=10.0, quota_weekly_used_pct=25.0)
     store = SettingsStore(settings.resolved_app_settings_path())
     codex_dir = tmp_path / "codex_home"
     codex_dir.mkdir(parents=True)
@@ -725,8 +745,8 @@ def test_gateway_masks_exhausted_response_quota_headers_when_pool_has_spare(tmp_
     assert r.headers["x-codexmgr-account"] == "acc01"
     # DB gets the true 100% for acc01
     assert db.get_account("acc01")["quota_5h_used_pct"] == 100.0
-    # Client receives masked pool quota (acc02's 20%) so ChatGPT.app does NOT lock input
-    assert int(float(r.headers["x-codex-primary-used-percent"])) == 20
+    # Client receives masked pool quota (acc02's 10%) so ChatGPT.app does NOT lock input
+    assert int(float(r.headers["x-codex-primary-used-percent"])) == 10
 
 
 def test_gateway_websocket_bridge_routes_old_openai_threads_with_failover_and_incremental_input(tmp_path: Path) -> None:
@@ -862,6 +882,60 @@ def test_gateway_websocket_bridge_routes_old_openai_threads_with_failover_and_in
     assert st["stats"]["responses_requests"] == 2
     assert st["stats"]["failovers"] == 1
     assert st["recent_requests"][0]["kind"] == "responses_ws"
+
+
+def test_gateway_pack_to_threshold_and_elapsed_reset_at_recovery(tmp_path: Path) -> None:
+    """New chats finish a started account (< new_chat_threshold) before touching a fresh 0% account,
+    and an elapsed quota_5h_reset_at immediately unlocks a 100% account without waiting for background checks."""
+    from datetime import datetime, timedelta, timezone
+
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    db.update_account("acc01", quota_5h_used_pct=40.0, quota_weekly_used_pct=10.0)
+    db.update_account("acc02", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    store.update(gateway_new_chat_threshold_pct=80, gateway_failover_threshold_pct=97)
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        return _make_upstream_resp(200, [b'data: {"type":"response.completed","response":{"id":"r1"}}\n\n'])
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    # 1. Started acc01 (40% < 80%) MUST be chosen before clean acc02 (0%)
+    r1 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "pack-chat-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r1.status_code == 200
+    assert r1.headers["x-codexmgr-account"] == "acc01"
+
+    # 2. Once acc01 reaches 80% (new_chat_threshold), a NEW chat moves to clean acc02 (0%)
+    db.update_account("acc01", quota_5h_used_pct=80.0)
+    r2 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "pack-chat-2"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi2"}]},
+    )
+    assert r2.status_code == 200
+    assert r2.headers["x-codexmgr-account"] == "acc02"
+
+    # 3. If both show 100% in DB, but acc01's quota_5h_reset_at is already in the past -> acc01 is treated as 0% immediately!
+    past_iso = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    future_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    db.update_account("acc01", quota_5h_used_pct=100.0, quota_5h_reset_at=past_iso)
+    db.update_account("acc02", quota_5h_used_pct=100.0, quota_5h_reset_at=future_iso)
+    r3 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "pack-chat-3"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi3"}]},
+    )
+    assert r3.status_code == 200
+    assert r3.headers["x-codexmgr-account"] == "acc01"
+
 
 
 
