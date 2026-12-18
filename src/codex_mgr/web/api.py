@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
@@ -627,6 +628,10 @@ class AppRuntime:
     check_account_fn: Callable[..., CheckResult] | None = None
     warmup_account_fn: Callable[..., CheckResult] | None = None
     scheduler_task: asyncio.Task[Any] | None = None
+    quota_refresh_lock: threading.Lock = field(default_factory=threading.Lock)
+    quota_refresh_in_flight: bool = False
+    last_quota_refresh_wall: float = 0.0
+    last_active_refresh_wall: float = 0.0
 
 
 def _sync_router_to_active(rt: AppRuntime) -> str | None:
@@ -744,55 +749,103 @@ def _sync_active_tokens_if_needed(rt: AppRuntime, alias: str | None = None) -> N
         pass
 
 
+def _total_proxy_and_gateway_requests(rt: AppRuntime) -> int:
+    total = 0
+    if rt.router is not None:
+        try:
+            total += int(rt.router.status().get("stats", {}).get("total_requests", 0))
+        except Exception:
+            pass
+    if rt.gateway is not None:
+        try:
+            gstats = rt.gateway.status().get("stats", {})
+            total += int(gstats.get("total_requests", 0)) + int(gstats.get("responses_requests", 0))
+        except Exception:
+            pass
+    return total
+
+
+def _recent_gateway_aliases(rt: AppRuntime) -> set[str]:
+    aliases: set[str] = set()
+    if rt.gateway is None:
+        return aliases
+    try:
+        st = rt.gateway.status()
+        for sess in st.get("sticky_sessions") or []:
+            if isinstance(sess, dict) and sess.get("alias"):
+                aliases.add(str(sess["alias"]))
+        for req in (st.get("recent_requests") or [])[:5]:
+            if isinstance(req, dict) and req.get("alias"):
+                aliases.add(str(req["alias"]))
+    except Exception:
+        pass
+    return aliases
+
+
 def _run_read_only_auto_check_once(
     rt: AppRuntime,
     *,
     only_aliases: set[str] | None = None,
 ) -> int:
-    active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
-    if active_alias and (only_aliases is None or active_alias in only_aliases):
-        _sync_active_tokens_if_needed(rt, active_alias)
+    with rt.quota_refresh_lock:
+        if rt.quota_refresh_in_flight:
+            return 0
+        rt.quota_refresh_in_flight = True
+    try:
+        active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+        if active_alias and (only_aliases is None or active_alias in only_aliases):
+            _sync_active_tokens_if_needed(rt, active_alias)
 
-    targets, _ = _select_accounts_for_bulk(rt, include_cooldown=False)
-    if only_aliases is not None:
-        targets = [item for item in targets if item[0]["alias"] in only_aliases]
-    if not targets:
-        return 0
+        targets, _ = _select_accounts_for_bulk(rt, include_cooldown=False)
+        if only_aliases is not None:
+            targets = [item for item in targets if item[0]["alias"] in only_aliases]
+        if not targets:
+            return 0
 
-    checker_fn = rt.check_account_fn or check_account_http
+        checker_fn = rt.check_account_fn or check_account_http
 
-    def _check_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> bool:
-        acc, proxy_row, tokens = item
-        acc_path = rt.settings.accounts_dir / acc["alias"]
-        try:
-            res = checker_fn(
-                tokens,
-                proxy_row["raw_url"],
-                probe_jail=False,
-                account_dir=acc_path,
-                codex_cli_bin=rt.settings.codex_cli_bin,
-                proxy_timezone=proxy_row.get("timezone"),
-            )
-            updates = _quota_updates_from_result(res)
-            if res.status == "session_expired":
-                updates["status"] = "session_expired"
-            if updates:
-                rt.db.update_account(acc["alias"], **updates)
-            return True
-        except Exception:
-            return False
+        def _check_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> bool:
+            acc, proxy_row, tokens = item
+            acc_path = rt.settings.accounts_dir / acc["alias"]
+            try:
+                res = checker_fn(
+                    tokens,
+                    proxy_row["raw_url"],
+                    probe_jail=False,
+                    account_dir=acc_path,
+                    codex_cli_bin=rt.settings.codex_cli_bin,
+                    proxy_timezone=proxy_row.get("timezone"),
+                )
+                updates = _quota_updates_from_result(res)
+                if res.status == "session_expired":
+                    updates["status"] = "session_expired"
+                if updates:
+                    rt.db.update_account(acc["alias"], **updates)
+                return True
+            except Exception:
+                return False
 
-    checked = 0
-    workers = max(1, min(5, len(targets)))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-autocheck") as pool:
-        futs = [pool.submit(_check_one, item) for item in targets]
-        for fut in as_completed(futs):
-            if fut.result():
-                checked += 1
+        checked = 0
+        workers = max(1, min(5, len(targets)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-autocheck") as pool:
+            futs = [pool.submit(_check_one, item) for item in targets]
+            for fut in as_completed(futs):
+                if fut.result():
+                    checked += 1
 
-    if checked > 0:
-        rt.jobs.broadcast("overview_changed", {"source": "auto_check", "checked": checked})
-    return checked
+        now_wall = time.time()
+        if only_aliases is None:
+            rt.last_quota_refresh_wall = now_wall
+            rt.last_active_refresh_wall = now_wall
+        else:
+            rt.last_active_refresh_wall = now_wall
+
+        if checked > 0:
+            rt.jobs.broadcast("overview_changed", {"source": "auto_check", "checked": checked})
+        return checked
+    finally:
+        with rt.quota_refresh_lock:
+            rt.quota_refresh_in_flight = False
 
 
 def _find_reset_expired_aliases(rt: AppRuntime, now_utc: datetime | None = None) -> set[str]:
@@ -841,8 +894,10 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
         return
 
     last_run_monotonic = 0.0
+    last_run_wall = 0.0
     last_active_run_monotonic = 0.0
-    last_router_requests = 0
+    last_active_run_wall = 0.0
+    last_traffic_requests = 0
     last_reset_recheck_by_alias: dict[str, float] = {}
     last_jail_run_monotonic = 0.0
     last_probation_run_monotonic = 0.0
@@ -850,53 +905,65 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
         cfg = rt.settings_store.load()
         interval_sec = max(60, int(cfg.auto_check_interval_min) * 60)
         now_m = time.monotonic()
+        now_wall = time.time()
+        # On macOS time.monotonic() pauses while the laptop sleeps, so also track
+        # wall-clock elapsed time to trigger an immediate refresh right after wake.
+        full_elapsed = max(
+            now_m - last_run_monotonic if last_run_monotonic > 0 else float(interval_sec),
+            now_wall - max(last_run_wall, rt.last_quota_refresh_wall),
+        )
         did_full_refresh = False
-        if cfg.auto_check_enabled and (last_run_monotonic == 0.0 or (now_m - last_run_monotonic) >= interval_sec):
+        if cfg.auto_check_enabled and (last_run_monotonic == 0.0 or full_elapsed >= interval_sec):
             last_run_monotonic = now_m
+            last_run_wall = now_wall
             last_active_run_monotonic = now_m
+            last_active_run_wall = now_wall
             did_full_refresh = True
             try:
                 await asyncio.to_thread(_run_read_only_auto_check_once, rt)
             except Exception:
                 pass
-            if rt.router is not None:
-                try:
-                    last_router_requests = int(rt.router.status().get("stats", {}).get("total_requests", 0))
-                except Exception:
-                    pass
+            last_traffic_requests = _total_proxy_and_gateway_requests(rt)
 
         if cfg.auto_check_enabled and not did_full_refresh:
             # 1) Immediate recheck for any non-cooldown account whose 5h/weekly reset_at has passed
             due_reset = _find_reset_expired_aliases(rt)
             ready_reset = {
-                a for a in due_reset if (now_m - last_reset_recheck_by_alias.get(a, 0.0)) >= RESET_RECHECK_COOLDOWN_SEC
+                a for a in due_reset if (now_wall - last_reset_recheck_by_alias.get(a, 0.0)) >= RESET_RECHECK_COOLDOWN_SEC
             }
             if ready_reset:
                 for a in ready_reset:
-                    last_reset_recheck_by_alias[a] = now_m
+                    last_reset_recheck_by_alias[a] = now_wall
                 try:
                     await asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases=ready_reset)
                 except Exception:
                     pass
 
-            # 2) Faster read-only quota refresh for the currently active account (45s idle / 15s on traffic)
+            # 2) Faster read-only quota refresh for active & gateway-used accounts (45s idle / 15s on traffic)
             active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
-            if active_alias and active_alias not in ready_reset:
-                cur_reqs = last_router_requests
-                if rt.router is not None:
-                    try:
-                        cur_reqs = int(rt.router.status().get("stats", {}).get("total_requests", 0))
-                    except Exception:
-                        pass
-                had_traffic = cur_reqs > last_router_requests
+            cur_reqs = _total_proxy_and_gateway_requests(rt)
+            had_traffic = cur_reqs > last_traffic_requests
+            fast_aliases: set[str] = set()
+            if active_alias:
+                fast_aliases.add(active_alias)
+            if had_traffic:
+                fast_aliases.update(_recent_gateway_aliases(rt))
+            fast_aliases -= ready_reset
+
+            if fast_aliases:
                 active_interval = (
                     ACTIVE_QUOTA_REFRESH_TRAFFIC_SEC if had_traffic else ACTIVE_QUOTA_REFRESH_IDLE_SEC
                 )
-                if (now_m - last_active_run_monotonic) >= active_interval:
+                active_elapsed = max(
+                    now_m - last_active_run_monotonic,
+                    now_wall - max(last_active_run_wall, rt.last_active_refresh_wall),
+                )
+                if active_elapsed >= active_interval:
                     last_active_run_monotonic = now_m
-                    last_router_requests = cur_reqs
+                    last_active_run_wall = now_wall
+                    last_traffic_requests = cur_reqs
                     try:
-                        await asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases={active_alias})
+                        await asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases=fast_aliases)
                     except Exception:
                         pass
 
@@ -2383,6 +2450,16 @@ def create_app(
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def _no_cache_api_responses(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/") and "cache-control" not in {
+            k.lower() for k in response.headers.keys()
+        }:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     # ---- Health & Overview ----
 
     @app.get("/api/health")
@@ -2640,6 +2717,34 @@ def create_app(
         except JobConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         return {"ok": True, "job": job}
+
+    @app.post("/api/accounts/refresh-quotas-now")
+    async def api_refresh_quotas_now(
+        min_age_sec: float = Query(default=15.0, ge=0.0, le=3600.0),
+        active_only: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """Lightweight, deduplicated read-only quota refresh (triggered on window focus/wake/tray)."""
+        now_wall = time.time()
+        last_wall = rt.last_active_refresh_wall if active_only else rt.last_quota_refresh_wall
+        if rt.quota_refresh_in_flight:
+            return {"ok": True, "triggered": False, "reason": "in_flight"}
+        if min_age_sec > 0 and last_wall > 0 and (now_wall - last_wall) < min_age_sec:
+            return {
+                "ok": True,
+                "triggered": False,
+                "reason": "fresh",
+                "age_sec": round(now_wall - last_wall, 1),
+            }
+        only_aliases: set[str] | None = None
+        if active_only:
+            active_alias = detect_active_alias(
+                rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir
+            )
+            if not active_alias:
+                return {"ok": True, "triggered": False, "reason": "no_active_account"}
+            only_aliases = {active_alias}
+        asyncio.create_task(asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases=only_aliases))
+        return {"ok": True, "triggered": True, "active_only": active_only}
 
     @app.post("/api/accounts/warmup-all")
     def api_warmup_all(req: BulkWarmupRequest | None = None) -> dict[str, Any]:
@@ -3430,7 +3535,7 @@ def create_app(
                         evt = await asyncio.to_thread(sub_q.get, True, 15.0)
                         yield f"data: {json.dumps(strip_secrets(evt), ensure_ascii=False)}\n\n"
                     except queue.Empty:
-                        yield ": keepalive\n\n"
+                        yield f"data: {json.dumps({'type': 'ping', 'ts': utc_now_iso()}, ensure_ascii=False)}\n\n"
             finally:
                 rt.jobs.unsubscribe(sub_q)
 

@@ -1141,7 +1141,7 @@ def acc_onboard(
                 console.print(f"[red]{msg}[/red]")
             raise typer.Exit(code=1)
 
-        bl = db.get_blacklisted_email(email)
+        bl = db.get_blacklist_entry(email)
         if bl is not None:
             msg = f"Email '{bl['email']}' находится в чёрном списке (причина: {bl.get('reason') or 'blacklisted'})."
             if as_json:

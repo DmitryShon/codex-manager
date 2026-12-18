@@ -483,6 +483,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         setupStatusBar()
         setupWindow()
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+
         loadLoadingPlaceholder("Запуск CodexManager...")
 
         backend.startIfNeeded(
@@ -504,8 +511,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         refreshTimer?.invalidate()
         backend.stop()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        notifyWebViewActivated()
+        fetchOverview()
+    }
+
+    @objc private func handleSystemWake() {
+        notifyWebViewActivated()
+        fetchOverview()
+    }
+
+    private func notifyWebViewActivated() {
+        triggerLiveQuotaRefresh(activeOnly: false, minAgeSec: 15)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(
+                "window.dispatchEvent(new Event('codex-app-activated'));",
+                completionHandler: nil
+            )
+        }
+    }
+
+    private func triggerLiveQuotaRefresh(activeOnly: Bool, minAgeSec: Int) {
+        var comps = URLComponents(
+            url: backend.baseURL.appendingPathComponent("api/accounts/refresh-quotas-now"),
+            resolvingAgainstBaseURL: false
+        )
+        comps?.queryItems = [
+            URLQueryItem(name: "min_age_sec", value: String(minAgeSec)),
+            URLQueryItem(name: "active_only", value: activeOnly ? "true" : "false"),
+        ]
+        guard let url = comps?.url else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.0
+        BackendController.directSession.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                self?.fetchOverview()
+            }
+        }.resume()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -552,6 +600,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             window.orderFront(nil)
         }
         NSApp.activate(ignoringOtherApps: true)
+        notifyWebViewActivated()
+        fetchOverview()
     }
 
     @objc private func reloadWebView() {
@@ -825,6 +875,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        triggerLiveQuotaRefresh(activeOnly: false, minAgeSec: 20)
         fetchOverview()
     }
 

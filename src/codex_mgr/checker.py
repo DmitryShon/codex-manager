@@ -23,8 +23,16 @@ from codex_mgr.oauth import (
 
 WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
+CHATGPT_ORIGIN = "https://chatgpt.com"
 DEFAULT_PROBE_MODEL = "gpt-6.3-astra"
 DEFAULT_PROBE_USER_AGENT = "codex_cli_rs/0.177.4 (Mac OS 15.0; arm64)"
+USAGE_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/136.0.0.0 Safari/537.36"
+)
+SESSION_WINDOW_SECONDS = 5 * 60 * 60
+WEEKLY_WINDOW_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_PROBE_COUNT = 3
 DEFAULT_DEEP_CLI_PROBE_COUNT = 2
 DEFAULT_PROBE_DELAY_SEC = 1.5
@@ -241,6 +249,51 @@ class CheckResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _window_seconds(window: dict[str, Any] | None) -> int | None:
+    if not isinstance(window, dict):
+        return None
+    raw = window.get("limit_window_seconds")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_rate_limit_windows(
+    rate_limit: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Normalize (primary_window, secondary_window) into semantic (5h_session, weekly) slots.
+
+    OpenAI occasionally omits the 5-hour window and promotes the 7-day weekly window
+    into `primary_window` (or swaps their order). Checking `limit_window_seconds`
+    prevents weekly usage from overwriting the 5h slot.
+    """
+    if not isinstance(rate_limit, dict):
+        return None, None
+    raw_primary = rate_limit.get("primary_window")
+    raw_secondary = rate_limit.get("secondary_window")
+    primary = raw_primary if isinstance(raw_primary, dict) else None
+    secondary = raw_secondary if isinstance(raw_secondary, dict) else None
+
+    p_sec = _window_seconds(primary)
+    s_sec = _window_seconds(secondary)
+
+    if primary is not None and secondary is None and p_sec == WEEKLY_WINDOW_SECONDS:
+        return None, primary
+    if primary is None and secondary is not None and s_sec == SESSION_WINDOW_SECONDS:
+        return secondary, None
+    if (
+        primary is not None
+        and secondary is not None
+        and p_sec == WEEKLY_WINDOW_SECONDS
+        and s_sec == SESSION_WINDOW_SECONDS
+    ):
+        return secondary, primary
+    return primary, secondary
 
 
 def quota_updates_from_result(
@@ -956,10 +1009,26 @@ def check_account_http(
     if account_id:
         headers["ChatGPT-Account-Id"] = str(account_id)
 
+    # Use browser-like headers for GET wham/usage (matching curl_cffi chrome136 TLS)
+    # to avoid Cloudflare bot challenges that trigger on codex_cli_rs UA.
+    usage_headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": USAGE_BROWSER_USER_AGENT,
+        "Origin": CHATGPT_ORIGIN,
+        "Referer": CHATGPT_ORIGIN,
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    }
+    if account_id:
+        usage_headers["ChatGPT-Account-Id"] = str(account_id)
+
     caller = http_call or _default_http_call
 
     try:
-        u_status, u_headers, u_body = caller("GET", WHAM_USAGE_URL, headers, None, proxy_url, timeout)
+        u_status, u_headers, u_body = caller("GET", WHAM_USAGE_URL, usage_headers, None, proxy_url, timeout)
     except Exception as exc:
         return CheckResult(
             status="error",
@@ -1003,8 +1072,7 @@ def check_account_http(
     plan_type = u_body.get("plan_type")
     rate_limit = u_body.get("rate_limit")
     rate_limit_dict = rate_limit if isinstance(rate_limit, dict) else {}
-    raw_primary = rate_limit_dict.get("primary_window")
-    raw_secondary = rate_limit_dict.get("secondary_window")
+    raw_primary, raw_secondary = extract_rate_limit_windows(rate_limit_dict)
     primary = raw_primary if isinstance(raw_primary, dict) else {}
     secondary = raw_secondary if isinstance(raw_secondary, dict) else {}
     q5h = _as_float(primary.get("used_percent"))

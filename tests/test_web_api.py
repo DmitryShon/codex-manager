@@ -1246,6 +1246,68 @@ def test_account_meta_patch_pool_bulk_and_backup_roundtrip(tmp_path):
     assert int(r_vip["auto_switch_enabled"]) == 0
 
 
+def test_api_no_store_cache_header_and_refresh_quotas_now_dedup(tmp_path):
+    settings = _make_settings(tmp_path)
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+    p1 = db.upsert_proxy("http://1.1.1.1:8080", "1.1.1.1", 8080, None, None)
+    db.set_proxy_verdict(p1, "good", "ok")
+    db.create_account("acc01", "a1@example.com", "pw", proxy_id=p1)
+    db.update_account("acc01", status="codex_ready", quota_5h_used_pct=12.0, quota_weekly_used_pct=5.0)
+    save_codex_auth_files(settings.accounts_dir / "acc01", {"access_token": "tok1", "refresh_token": "r1"})
+
+    calls = 0
+
+    def fake_check(tokens, proxy_url, **kwargs):
+        nonlocal calls
+        calls += 1
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=55.0,
+            quota_weekly_used_pct=18.0,
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_home",
+        enable_router=False,
+        enable_gateway=False,
+        enable_scheduler=False,
+        check_account_fn=fake_check,
+    )
+    with TestClient(app) as client:
+        ov = client.get("/api/overview")
+        assert ov.status_code == 200
+        assert "no-store" in (ov.headers.get("cache-control") or "").lower()
+
+        r1 = client.post("/api/accounts/refresh-quotas-now?min_age_sec=30")
+        assert r1.status_code == 200
+        assert r1.json()["triggered"] is True
+
+        # Wait briefly for background thread to complete
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            acc = db.get_account("acc01")
+            if acc and acc.get("quota_5h_used_pct") == 55.0:
+                break
+            time.sleep(0.05)
+
+        acc = db.get_account("acc01")
+        assert acc is not None
+        assert acc["quota_5h_used_pct"] == 55.0
+        assert acc["quota_weekly_used_pct"] == 18.0
+        assert calls == 1
+
+        # Second call within min_age_sec must be deduplicated
+        r2 = client.post("/api/accounts/refresh-quotas-now?min_age_sec=30")
+        assert r2.status_code == 200
+        assert r2.json()["triggered"] is False
+        assert r2.json()["reason"] == "fresh"
+        assert calls == 1
+
+
+
 
 
 

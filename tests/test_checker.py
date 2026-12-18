@@ -585,3 +585,68 @@ def test_check_account_resets_null_primary_window_and_past_zero_reset():
     assert upd["quota_weekly_used_pct"] == 17.0
     assert upd["quota_checked_at"] == "2026-12-17T20:00:00+00:00"
 
+
+def test_check_account_normalizes_promoted_and_swapped_weekly_windows_and_browser_headers():
+    from codex_mgr.checker import SESSION_WINDOW_SECONDS, WEEKLY_WINDOW_SECONDS
+
+    tokens = {"access_token": _jwt_in(1.0), "account_id": "acc-win-norm"}
+    seen_headers: dict[str, str] = {}
+
+    def fake_promoted_weekly(method, url, headers, body, proxy_url, timeout):
+        seen_headers.update(headers)
+        return (
+            200,
+            {},
+            {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    # OpenAI omitted 5h window and promoted 7d weekly into primary_window
+                    "primary_window": {
+                        "used_percent": 35,
+                        "limit_window_seconds": WEEKLY_WINDOW_SECONDS,
+                        "reset_at": 1893456000,
+                    },
+                    "secondary_window": None,
+                },
+            },
+        )
+
+    res = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=False, http_call=fake_promoted_weekly)
+    assert res.status == "healthy"
+    assert res.quota_5h_used_pct == 0.0
+    assert res.quota_5h_reset_at is None
+    assert res.quota_weekly_used_pct == 35.0
+    assert res.quota_weekly_reset_at is not None
+    assert "Chrome/136" in seen_headers.get("User-Agent", "")
+    assert seen_headers.get("Origin") == "https://chatgpt.com"
+
+    def fake_swapped(method, url, headers, body, proxy_url, timeout):
+        return (
+            200,
+            {},
+            {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {
+                        "used_percent": 82,
+                        "limit_window_seconds": WEEKLY_WINDOW_SECONDS,
+                        "reset_at": 1893456000,
+                    },
+                    "secondary_window": {
+                        "used_percent": 27,
+                        "limit_window_seconds": SESSION_WINDOW_SECONDS,
+                        "reset_at": 1893400000,
+                    },
+                },
+            },
+        )
+
+    res2 = check_account_http(tokens, "http://1.2.3.4:8080", probe_jail=False, http_call=fake_swapped)
+    assert res2.quota_5h_used_pct == 27.0
+    assert res2.quota_weekly_used_pct == 82.0
+
+

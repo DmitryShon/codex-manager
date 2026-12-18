@@ -30,9 +30,11 @@ export class ApiError extends Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    cache: 'no-store',
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-cache',
       ...(init?.headers ?? {}),
     },
   });
@@ -69,6 +71,14 @@ export const api = {
   getOverview(refreshBalance = false): Promise<OverviewResponse> {
     const qs = refreshBalance ? '?refresh_balance=true' : '';
     return request<OverviewResponse>(`/api/overview${qs}`);
+  },
+
+  refreshQuotasNow(
+    minAgeSec = 20,
+    activeOnly = false
+  ): Promise<{ ok: boolean; triggered: boolean; reason?: string; age_sec?: number }> {
+    const qs = `?min_age_sec=${encodeURIComponent(String(minAgeSec))}&active_only=${activeOnly ? 'true' : 'false'}`;
+    return request(`/api/accounts/refresh-quotas-now${qs}`, { method: 'POST' });
   },
 
   createAccount(payload: {

@@ -154,9 +154,10 @@ export function App() {
     [loadOverview, loadProxies, loadJobs, loadBlacklist, loadEvents, notify]
   );
 
-  // Initial load
+  // Initial load + trigger fresh quota check if stale
   useEffect(() => {
     void refreshAll(false);
+    void api.refreshQuotasNow(20, false).catch(() => {});
   }, [refreshAll]);
 
   const handleCheckUpdates = useCallback(
@@ -206,7 +207,7 @@ export function App() {
     void loadEvents(eventsAliasFilter).catch(() => {});
   }, [eventsAliasFilter, loadEvents]);
 
-  // Fallback polling every 30s + immediate refresh on window focus/wake
+  // Fallback polling every 30s + immediate refresh & live quota trigger on window focus/wake
   useEffect(() => {
     const id = window.setInterval(() => {
       void loadOverview(false).catch(() => {});
@@ -216,34 +217,52 @@ export function App() {
     const onVisible = () => {
       if (!document.hidden) {
         void loadOverview(false).catch(() => {});
+        void api.refreshQuotasNow(20, false).catch(() => {});
       }
+    };
+    const onAppActivated = () => {
+      void loadOverview(false).catch(() => {});
+      void api.refreshQuotasNow(15, false).catch(() => {});
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
+    window.addEventListener('pageshow', onVisible);
+    window.addEventListener('codex-app-activated', onAppActivated);
     return () => {
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
+      window.removeEventListener('pageshow', onVisible);
+      window.removeEventListener('codex-app-activated', onAppActivated);
     };
   }, [loadOverview, loadJobs, loadProxies, section]);
 
-  // SSE /api/stream with auto-reconnect
+  // SSE /api/stream with auto-reconnect & stale-connection watchdog (survives macOS sleep/wake)
   useEffect(() => {
     let es: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let closed = false;
     let attempt = 0;
+    let lastActivityAt = Date.now();
 
     const connect = () => {
       if (closed) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      es?.close();
       es = new EventSource('/api/stream');
+      lastActivityAt = Date.now();
 
       es.onopen = () => {
         attempt = 0;
+        lastActivityAt = Date.now();
         setSseConnected(true);
       };
 
       es.onmessage = (evt) => {
+        lastActivityAt = Date.now();
         if (!evt.data) return;
         let msg: StreamEvent;
         try {
@@ -252,7 +271,7 @@ export function App() {
           return;
         }
 
-        if (msg.type === 'connected') {
+        if (msg.type === 'connected' || msg.type === 'ping') {
           setSseConnected(true);
           return;
         }
@@ -314,8 +333,27 @@ export function App() {
     };
 
     connect();
+    const watchdog = window.setInterval(() => {
+      if (closed) return;
+      const stale = Date.now() - lastActivityAt > 45000;
+      const dead = !es || es.readyState === EventSource.CLOSED;
+      if (stale || dead) {
+        setSseConnected(false);
+        connect();
+        void loadOverview(false).catch(() => {});
+      }
+    }, 15000);
+    const onAppActivated = () => {
+      if (closed) return;
+      if (!es || es.readyState !== EventSource.OPEN || Date.now() - lastActivityAt > 25000) {
+        connect();
+      }
+    };
+    window.addEventListener('codex-app-activated', onAppActivated);
     return () => {
       closed = true;
+      window.clearInterval(watchdog);
+      window.removeEventListener('codex-app-activated', onAppActivated);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       es?.close();
     };
