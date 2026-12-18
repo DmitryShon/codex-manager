@@ -65,6 +65,9 @@ export function SettingsView({
   const [gwPort, setGwPort] = useState<number>(settings?.gateway_port ?? 18089);
   const [gwNewPct, setGwNewPct] = useState<number>(settings?.gateway_new_chat_threshold_pct ?? 85);
   const [gwFailPct, setGwFailPct] = useState<number>(settings?.gateway_failover_threshold_pct ?? 98);
+  const [jailStepsInput, setJailStepsInput] = useState<string>(
+    (settings?.jail_cooldown_steps_hours ?? [12, 24, 48, 96]).join(', ')
+  );
   const [gwBusy, setGwBusy] = useState<boolean>(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
@@ -91,6 +94,9 @@ export function SettingsView({
       }
       if (settings.gateway_failover_threshold_pct != null) {
         setGwFailPct(settings.gateway_failover_threshold_pct);
+      }
+      if (settings.jail_cooldown_steps_hours && settings.jail_cooldown_steps_hours.length > 0) {
+        setJailStepsInput(settings.jail_cooldown_steps_hours.join(', '));
       }
     }
   }, [settings]);
@@ -1068,7 +1074,7 @@ export function SettingsView({
                   Периодическая проверка на Capacity Jail
                 </div>
                 <p className="text-[11.5px] text-[#7c8594] leading-relaxed">
-                  Раз в несколько часов проверяет готовые аккаунты (пропуская отлёгу/jail и 100% лимиты) и автоматически переводит зашейленные аккаунты в отлёгу 24ч.
+                  Раз в несколько часов проверяет готовые аккаунты (пропуская отлёгу/jail и 100% лимиты) с базлайн-сравнением против 2 здоровых акков пула.
                 </p>
               </div>
               <SwitchControl
@@ -1118,6 +1124,81 @@ export function SettingsView({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-white/[0.06] space-y-2">
+              <div className="space-y-0.5">
+                <div className="text-[12px] font-medium text-[#dce0e8]">
+                  Шаги отлёги при подтверждённом Jail (часы)
+                </div>
+                <p className="text-[11px] text-[#7c8594] leading-relaxed">
+                  Общий лаг OpenAI (по базлайну пула) даёт паузу 30 мин без джейла; мягкий троттлинг (200 OK) — 6ч без эскалации. При подтверждённом джейле шаги растут по списку ниже:
+                </p>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {[
+                  { label: '6 → 12 → 24 → 48ч', steps: [6, 12, 24, 48] },
+                  { label: '12 → 24 → 48 → 96ч', steps: [12, 24, 48, 96] },
+                  { label: '24 → 48 → 96 → 168ч', steps: [24, 48, 96, 168] },
+                ].map((preset) => {
+                  const cur = (settings?.jail_cooldown_steps_hours ?? [12, 24, 48, 96]).join(',');
+                  const active = cur === preset.steps.join(',');
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      disabled={savingKey === 'jail_cooldown_steps_hours'}
+                      onClick={() => {
+                        setJailStepsInput(preset.steps.join(', '));
+                        void patchSetting(
+                          'jail_cooldown_steps_hours',
+                          { jail_cooldown_steps_hours: preset.steps },
+                          `Шаги отлёги Jail: ${preset.label}`
+                        );
+                      }}
+                      className={`h-8 px-2.5 rounded-lg border font-mono-num text-[11px] transition-colors ${
+                        active
+                          ? 'bg-[#22c58b]/16 border-[#22c58b]/40 text-[#34d399]'
+                          : 'bg-[#0b0c0f] hover:bg-[#171a21] border-white/[0.09] text-[#98a0ae] hover:text-[#e6e8ec]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={jailStepsInput}
+                    onChange={(e) => setJailStepsInput(e.target.value)}
+                    placeholder="12, 24, 48, 96"
+                    className="h-8 w-[140px] px-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] font-mono-num text-[11.5px] text-[#e6e8ec]"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingKey === 'jail_cooldown_steps_hours'}
+                    onClick={() => {
+                      const parsed = jailStepsInput
+                        .split(/[,\s;]+/)
+                        .map((s) => Number(s.trim()))
+                        .filter((n) => Number.isFinite(n) && n >= 1 && n <= 720)
+                        .map((n) => Math.round(n));
+                      if (parsed.length === 0) {
+                        onNotify('error', 'Укажите от 1 до 6 чисел от 1 до 720 через запятую');
+                        return;
+                      }
+                      void patchSetting(
+                        'jail_cooldown_steps_hours',
+                        { jail_cooldown_steps_hours: parsed },
+                        `Шаги отлёги Jail: ${parsed.join(' → ')}ч`
+                      );
+                    }}
+                    className="h-8 px-2.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.1] text-[11.5px] text-[#dce0e8] transition-colors disabled:opacity-45"
+                  >
+                    Применить
+                  </button>
+                </div>
               </div>
             </div>
           </div>

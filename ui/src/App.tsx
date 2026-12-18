@@ -703,13 +703,18 @@ export function App() {
           if (!prev) return prev;
           return {
             ...prev,
-            accounts: prev.accounts.map((a) => ({ ...a, auto_switch_enabled: enabled })),
+            accounts: prev.accounts.map((a) =>
+              enabled && a.post_jail ? a : { ...a, auto_switch_enabled: enabled }
+            ),
             gateway: res.gateway !== undefined ? res.gateway : prev.gateway,
           };
         });
         notify(
           'info',
-          enabled ? 'Все аккаунты добавлены в авто-пул' : 'Все аккаунты сняты с авто-пула'
+          enabled
+            ? 'Здоровые аккаунты добавлены в авто-пул'
+            : 'Все аккаунты сняты с авто-пула',
+          enabled ? 'Аккаунты с меткой «После джейла» не включены автоматически' : undefined
         );
       } catch (err) {
         notify(

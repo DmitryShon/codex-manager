@@ -51,7 +51,7 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
 | «Переключи активный аккаунт Codex» | `codex-mgr acc switch acc02 [--force] [--restart-codex] --json` (sync-back `refresh_token`, hot-swap прокси, `installation_id` по умолчанию ВКЛ) |
 | «Открой Codex под нужным аккаунтом и его прокси» | `codex-mgr acc launch [acc02] [--force] --json` (переключает акк + роутер и запускает `Codex.app`/`ChatGPT.app` с `--proxy-server` и `TZ` прокси) |
 | «Проверь квоты / подписку» | `codex-mgr acc check acc01 --json` (только `wham/usage`, не тратит генерацию) |
-| «Проверь capacity jail / живой ли акк» | `codex-mgr acc check acc01 --probe-jail --json` (Deep Probe `gpt-6.3-astra`: 3 heavy SSE с кодом+tools + 2 `codex-cli` WebSocket, замер `queue_wait_ms`, fail-fast; в тихие часы после джейла ставит `probation` до пика 16:00–05:00 МСК) |
+| «Проверь capacity jail / живой ли акк» | `codex-mgr acc check acc01 --probe-jail --json` (Deep Probe `gpt-6.3-astra` + сравнение с 2 здоровыми акками пула + резервная прокси; при общем лаге OpenAI пауза 30м, при мягком троттлинге 6ч, при подтверждённом джейле метка `post_jail` и снятие из авто-пула) |
 | «Просканируй прокси / проверь пул прокси» | `codex-mgr proxy scan data/proxies.txt --concurrency 10 --json` |
 | «Отсей медленные прокси и оставь топ-25» | `codex-mgr proxy scan data/proxies.txt --max-latency-ms 2500 --top 25 --prune-bad --json` |
 | «Покажи свободные прокси» | `codex-mgr proxy list --free-only --json` |
@@ -196,17 +196,19 @@ description: Управление пулом аккаунтов OpenAI / ChatGPT
    - `codex-mgr acc check <alias> --probe-jail --json` — проверяет capacity jail в режиме **Deep Probe** (`--via deep`, модель `gpt-6.3-astra`):
      - Фаза 1: 3 реалистичных heavy SSE-запроса (~4KB кода + `tools` + `reasoning=medium`) с замером чистого времени серверной очереди `queue_wait_ms` (порог `>=4000ms` x2 или `>=5000ms` total) — **fail-fast Circuit Breaker** без ретраев.
      - Фаза 2: 2 прогона реального `codex-cli exec` (`responses_websocket` + постоянный `CODEX_HOME`).
-     - Если аккаунт выходит из джейла/отлёжки в **тихие часы OpenAI (02:00–13:00 UTC / 05:00–16:00 МСК)** — получает статус **`probation` («Ждёт пик»)** и НЕ переводится в `codex_ready` до контрольной пиковой проверки (13:00–02:00 UTC / 16:00–05:00 МСК).
+     - При ошибке или троттлинге в Web UI дополнительно запускается **базлайн-сравнение с 2 здоровыми аккаунтами пула** (1 лёгкий HTTP-запрос через их 1:1:1 прокси):
+       - `diagnosis="openai_global_overload"` → штормит сам OpenAI, короткая пауза **30 мин** без джейла и без метки `post_jail`.
+       - `diagnosis="throttled_mild"` → `200 OK` с умеренным замедлением, мягкая пауза **6ч** без эскалации и без `post_jail`.
    - Если `wham/usage` показал `limit_reached=True` (0% квоты), запрос к модели пропускается (`skipped_quota_exhausted`).
 2. **Разделение «сдох прокси» vs «джейл аккаунта» (`--verify-reserve`):**
    - При сбое/таймауте прогоняй `codex-mgr acc check <alias> --probe-jail --verify-reserve 1 --json` (можно с `--auto-swap-proxy`):
      - `diagnosis="proxy_issue"` → аккаунт **живой** (cooldown не ставится), перевесь прокси через `acc set-proxy`;
-     - `diagnosis="account_capacity_jail"` → подтверждён джейл аккаунта, ставится эскалированная отлёга **`48ч → 96ч → 168ч → 336ч`** — **не ретраить**.
+     - `diagnosis="account_capacity_jail"` → подтверждён джейл аккаунта: ставится настраиваемая отлёга (по умолчанию **`12ч → 24ч → 48ч → 96ч`**), метка **`post_jail = true`** («После джейла», 2-й приоритет в L7 Gateway) и автоматически снимается `auto_switch_enabled = false`.
 3. **Режимы `--via`:**
    - По умолчанию `--via deep` (HTTP heavy + `codex-cli` WebSocket). Для быстрой массовой проверки можно `--via http` (heavy SSE); `--via cli` — только CLI.
 4. **OAuth-токены и рефреш:**
    - `access_token` живёт ~10 дней и продлевается фоновым POST-запросом через `refresh_token` (`acc check <alias> --refresh`) — **браузер не нужен**. `refresh_token` одноразовый: никогда не рефрешить во временной папке без сохранения новой пары обратно.
-5. **Протокол отлёжки после `account_capacity_jail`:**
-   1. Сбросить сессии (`acc logout-all <alias> --cooldown-hours 48 --force` или `change-password --logout-all` + `rotate-2fa` для покупных акков).
-   2. Отлёжка **минимум 48ч** (при повторе — автоэскалация **96ч → 168ч → 336ч**) — полная тишина.
-   3. После отлёжки: `recover` (релогин + Deep Probe `gpt-6.3-astra` + `codex-cli`). Статус `codex_ready` выдаётся **только после чистого Deep Probe в пиковое окно OpenAI (16:00–05:00 МСК)**.
+5. **Протокол отлёжки и восстановления после `account_capacity_jail`:**
+   1. Отлёжка по настраиваемым шагам (`12ч → 24ч → 48ч → 96ч` по умолчанию; задаётся в Настройках `jail_cooldown_steps_hours`) — не дёргать до окончания таймера.
+   2. После отлёжки: `recover` (если `access_token` ещё жив — сразу проверяет API без открытия AliasMode; браузер и OAuth запускаются только если токен истёк или отклонён сервером).
+   3. При чистой пробе аккаунт сразу становится `codex_ready`, сохраняя метку **`post_jail`** и выключенную галочку автопереключения (снять/вернуть вручную: `codex-mgr acc edit <alias> --clear-post-jail` / `--post-jail`).

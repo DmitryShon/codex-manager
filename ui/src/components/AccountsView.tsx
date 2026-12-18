@@ -97,22 +97,22 @@ const STATUS_META: Record<
     hint: 'Доступна смена email',
   },
   probation: {
-    label: 'Ждёт пик',
+    label: 'На проверке',
     badge: 'bg-[#6e8eb2]/16 text-[#93c5fd] border-[#6e8eb2]/35',
     dot: 'bg-[#60a5fa]',
-    hint: 'Прошёл тест в тихие часы (off-peak). Не заходите в аккаунт — контрольный Deep Probe запустится в прайм-тайм (16:00–05:00 МСК).',
+    hint: 'Устаревший статус проверки. Нажмите «Проверить» или «Jail», чтобы сразу перевести аккаунт в рабочий статус.',
   },
   cooldown: {
     label: 'Пауза',
     badge: 'bg-[#e5a03b]/14 text-[#f0b454] border-[#e5a03b]/30',
     dot: 'bg-[#e5a03b]',
-    hint: 'Ручная отлёга / пауза: аккаунт временно исключён из автопроверок и ротации до конца таймера',
+    hint: 'Отлёга / короткая пауза (общий лаг OpenAI 30 мин, мягкий троттлинг 6ч или ручная пауза). Исключён из автопроверок и ротации до конца таймера.',
   },
   jailed_403: {
     label: 'Jail',
     badge: 'bg-[#e55b5b]/14 text-[#f07575] border-[#e55b5b]/30',
     dot: 'bg-[#e55b5b]',
-    hint: 'Поймал capacity jail от OpenAI (model at capacity / 403 / очередь >=4с). Автоотлёга с эскалацией 48ч → 96ч → 168ч → 336ч — не дёргать до конца таймера.',
+    hint: 'Подтверждённый capacity jail (сравнение с базлайном пула + резервная прокси). Шаги отлёги настраиваются в Настройках; автопереключение снято, после выхода останется метка «После джейла» (2-й приоритет).',
   },
   session_expired: {
     label: 'Токен истёк',
@@ -192,15 +192,24 @@ function formatProbeTooltip(acc: AccountItem): string | undefined {
   if (acc.last_cli_probe_status && acc.last_cli_probe_status !== 'skipped_cli_missing') {
     parts.push(`CLI: ${acc.last_cli_probe_status}`);
   }
+  if (acc.last_baseline_summary && acc.last_baseline_summary.baseline_available) {
+    const bs = acc.last_baseline_summary;
+    const medText = bs.median_ref_latency_ms != null ? formatLatencyMs(bs.median_ref_latency_ms) : '—';
+    parts.push(
+      `Базлайн пула: ${medText} (${bs.healthy_ref_count}/${bs.ref_count} здоровых)`
+    );
+  }
   if (acc.last_peak_window === false) {
-    parts.push('Окно: тихие часы (off-peak)');
+    parts.push('Время: тихие часы');
   } else if (acc.last_peak_window === true) {
-    parts.push('Окно: пик OpenAI');
+    parts.push('Время: пик OpenAI');
   }
   const jailStatus = acc.last_jail_status;
   const diagnosis = acc.last_diagnosis;
-  if (diagnosis === 'off_peak_probation') {
-    parts.push('Прошёл в тихие часы — ждёт контрольной проверки в прайм-тайм (16:00–05:00 МСК)');
+  if (diagnosis === 'openai_global_overload') {
+    parts.push('Общая перегрузка OpenAI (здоровые акки пула тоже лагали) — короткая пауза 30 мин без джейла');
+  } else if (diagnosis === 'throttled_mild') {
+    parts.push('Умеренный троттлинг без ошибки (200 OK) — мягкая пауза 6ч без эскалации');
   } else if (jailStatus === 'throttled_suspect' || diagnosis === 'suspected_capacity_throttle') {
     parts.push('Троттлинг / очередь >=4с — признак capacity jail OpenAI');
   } else if (jailStatus === 'jailed' || jailStatus === 'jailed_403' || jailStatus === 'jailed_timeout') {
@@ -212,7 +221,12 @@ function formatProbeTooltip(acc: AccountItem): string | undefined {
   } else if (jailStatus) {
     parts.push(`Статус пробы: ${jailStatus}`);
   }
-  if (diagnosis && diagnosis !== 'suspected_capacity_throttle' && diagnosis !== 'off_peak_probation') {
+  if (
+    diagnosis &&
+    diagnosis !== 'suspected_capacity_throttle' &&
+    diagnosis !== 'openai_global_overload' &&
+    diagnosis !== 'throttled_mild'
+  ) {
     parts.push(`Диагноз: ${diagnosis}`);
   }
   return parts.length > 0 ? parts.join(' · ') : undefined;
@@ -568,6 +582,7 @@ export function AccountsView({
                 type="button"
                 disabled={poolBulkBusy || poolSelectedCount === accounts.length}
                 onClick={() => onSetAutoSwitchPool(true)}
+                title="Включить все здоровые аккаунты в авто-пул (аккаунты с меткой «После джейла» пропускаются и включаются вручную)"
                 className="text-[10.5px] text-[#8aa8c9] hover:text-[#e6e8ec] disabled:opacity-35 transition-colors"
               >
                 Все
@@ -655,33 +670,11 @@ export function AccountsView({
             <span>{bulkWarmupRunning ? 'Запуск 5h...' : 'Старт 5h'}</span>
           </button>
 
-          {overview?.peak_window && (
-            <span
-              title={
-                overview.peak_window.is_peak
-                  ? 'Сейчас пиковое окно нагрузки OpenAI (16:00–05:00 МСК) — Deep Probe даёт окончательный вердикт'
-                  : `Сейчас тихие часы (05:00–16:00 МСК): capacity jail может прятаться. После отлёжки аккаунты получат статус «Ждёт пик» до ${formatDateTimeShort(overview.peak_window.next_peak_at)}`
-              }
-              className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-help ${
-                overview.peak_window.is_peak
-                  ? 'bg-[#22c58b]/10 border-[#22c58b]/25 text-[#34d399]'
-                  : 'bg-[#e5a03b]/10 border-[#e5a03b]/25 text-[#f0b454]'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  overview.peak_window.is_peak ? 'bg-[#22c58b]' : 'bg-[#e5a03b]'
-                }`}
-              />
-              <span>{overview.peak_window.is_peak ? 'Пик OpenAI' : 'Тихие часы'}</span>
-            </span>
-          )}
-
           <button
             type="button"
             disabled={bulkJailRunning || (readyCount === 0 && problemCount === 0)}
             onClick={onProbeJailAllAccounts}
-            title="Проверить аккаунты на capacity jail (gpt-6.3-astra + контекст + tools + резервная прокси; отлёга и 100% 5h пропускаются)"
+            title="Проверить аккаунты на capacity jail (сравнение с 2 здоровыми аккаунтами пула + резервная прокси; отлёга и 100% 5h пропускаются)"
             className="h-7 px-2.5 rounded-lg bg-[#171a21] hover:bg-[#1f242e] border border-white/[0.09] text-[11.5px] font-medium text-[#dce0e8] flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
             <ShieldCheck className={`w-3 h-3 text-[#8aa8c9] ${bulkJailRunning ? 'animate-pulse' : ''}`} />
@@ -693,7 +686,7 @@ export function AccountsView({
               type="button"
               disabled={bulkRecoverRunning || recoverableCount === 0}
               onClick={onRecoverExpiredAccounts}
-              title="Восстановить все аккаунты с вышедшей отлёгой или истёкшей сессией: релогин (OAuth) + Deep Probe (gpt-6.3-astra + codex-cli); при сохранении джейла отлёга удваивается (48ч → 96ч → 168ч → 336ч); в тихие часы ставит «Ждёт пик»."
+              title="Восстановить все аккаунты с вышедшей отлёгой или истёкшей сессией: при живом токене проверяет API без открытия браузера; при 401 делает OAuth + Deep Probe + сравнение с базлайном пула."
               className="h-7 px-2.5 rounded-lg bg-[#22c58b]/14 hover:bg-[#22c58b]/24 border border-[#22c58b]/40 text-[11.5px] font-medium text-[#5eead4] flex items-center gap-1.5 transition-colors disabled:opacity-50"
             >
               <RotateCcw className={`w-3 h-3 ${bulkRecoverRunning ? 'animate-spin' : ''}`} />
@@ -831,6 +824,16 @@ export function AccountsView({
                           <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
                           {st.label}
                         </span>
+                        {acc.post_jail && (
+                          <button
+                            type="button"
+                            onClick={() => onEditMeta(acc)}
+                            title="После джейла: галочка автопереключения снята автоматически; если включить вручную, L7 Gateway использует этот аккаунт строго 2-м приоритетом (после здоровых). Клик — изменить метку."
+                            className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#e5a03b]/12 hover:bg-[#e5a03b]/20 text-[#f0b454] border border-[#e5a03b]/30 shrink-0 transition-colors"
+                          >
+                            После джейла
+                          </button>
+                        )}
                         {acc.plan_type && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-[0.04em] bg-white/[0.06] text-[#c7cdd8] border border-white/[0.08] shrink-0">
                             {acc.plan_type}
@@ -882,7 +885,7 @@ export function AccountsView({
                           </span>
                         ) : isCooldownExpired ? (
                           <span
-                            title="Таймер отлёги истёк — нажмите «Восстановить» (релогин + проверка Jail; при сохранении джейла отлёга удвоится)"
+                            title="Таймер отлёги истёк — нажмите «Восстановить» (если токен жив, проверит API без браузера; сравнит с базлайном пула)"
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#5eead4] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap cursor-help"
                           >
                             Отлёга вышла
@@ -1135,7 +1138,7 @@ export function AccountsView({
                       <button
                         type="button"
                         onClick={() => onRunAction(acc.alias, 'recover')}
-                        title="Восстановить аккаунт в 1 клик: релогин (OAuth) → Deep Probe (gpt-6.3-astra + codex-cli). При сохранении джейла отлёга удваивается (48ч → 96ч → 168ч → 336ч); в тихие часы ставит «Ждёт пик»."
+                        title="Восстановить аккаунт в 1 клик: если токен активен, проверяет Jail сразу по API без браузера; при истёкшей сессии делает OAuth + Deep Probe + сравнение с 2 здоровыми акками пула."
                         className="h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 bg-[#22c58b]/14 hover:bg-[#22c58b]/24 border-[#22c58b]/40 text-[#5eead4]"
                       >
                         <RotateCcw className="w-3 h-3 shrink-0" />
@@ -1145,15 +1148,11 @@ export function AccountsView({
                       <button
                         type="button"
                         onClick={() => onRunAction(acc.alias, 'probe-jail', { via: 'deep' })}
-                        title={
-                          overview?.peak_window?.is_peak
-                            ? 'Сейчас пиковое окно OpenAI — запустить контрольный Deep Probe (gpt-6.3-astra + codex-cli) для окончательного подтверждения'
-                            : 'Аккаунт прошёл тест в тихие часы (off-peak). Дождитесь пика (16:00 МСК) для контрольной проверки.'
-                        }
+                        title="Запустить Deep Probe (со сравнением с базлайном пула) и перевести аккаунт в рабочий статус"
                         className="h-7 min-w-[116px] justify-center px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors shrink-0 bg-[#6e8eb2]/16 hover:bg-[#6e8eb2]/26 border-[#6e8eb2]/40 text-[#93c5fd]"
                       >
                         <ShieldCheck className="w-3 h-3 shrink-0" />
-                        <span>{overview?.peak_window?.is_peak ? 'Допроверить' : 'Ждёт пик'}</span>
+                        <span>Проверить</span>
                       </button>
                     ) : (
                       <button

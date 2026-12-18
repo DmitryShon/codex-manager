@@ -16,6 +16,7 @@ export function AccountMetaModal({ account, onClose, onSaved, onNotify }: Props)
   const [purchaseInfo, setPurchaseInfo] = useState('');
   const [notes, setNotes] = useState('');
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(true);
+  const [postJail, setPostJail] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -24,6 +25,7 @@ export function AccountMetaModal({ account, onClose, onSaved, onNotify }: Props)
     setPurchaseInfo(account.purchase_info ?? '');
     setNotes(account.notes ?? '');
     setAutoSwitchEnabled(account.auto_switch_enabled !== false);
+    setPostJail(Boolean(account.post_jail));
     setError(null);
   }, [account]);
 
@@ -58,6 +60,7 @@ export function AccountMetaModal({ account, onClose, onSaved, onNotify }: Props)
         purchase_info: purchaseInfo.trim() || null,
         notes: notes.trim() || null,
         auto_switch_enabled: autoSwitchEnabled,
+        post_jail: postJail,
       });
       onSaved(res.account);
       onNotify('success', `Сохранено для ${account.alias}`);
@@ -178,6 +181,30 @@ export function AccountMetaModal({ account, onClose, onSaved, onNotify }: Props)
               </div>
               <div className="text-[11px] text-[#7c8594]">
                 Снимите галочку, если хотите поберечь этот аккаунт от автоматики
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPostJail((v) => !v)}
+            className="w-full px-3 py-2 rounded-lg bg-[#0b0c0f]/80 hover:bg-[#141820] border border-white/[0.07] flex items-center gap-2.5 text-left transition-colors"
+          >
+            <span
+              className={`w-4 h-4 rounded-[4px] border flex items-center justify-center shrink-0 transition-colors ${
+                postJail
+                  ? 'bg-[#e5a03b]/20 border-[#e5a03b]/60 text-[#f0b454]'
+                  : 'bg-[#0b0c0f] border-white/[0.2] text-transparent'
+              }`}
+            >
+              <Check className="w-2.5 h-2.5 stroke-[2.75]" />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[12px] font-medium text-[#dce0e8]">
+                Метка «После джейла» (2-й приоритет)
+              </div>
+              <div className="text-[11px] text-[#7c8594]">
+                В L7 Gateway используется только после того, как здоровые аккаунты исчерпают квоту
               </div>
             </div>
           </button>

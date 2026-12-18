@@ -10,7 +10,8 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from statistics import median
+from typing import Any, Callable, Sequence
 
 from curl_cffi import requests as curl_requests
 
@@ -49,7 +50,12 @@ SEVERE_QUEUE_WAIT_MS = 5500
 CLI_THROTTLE_LATENCY_MS = 6500
 PEAK_WINDOW_START_UTC_HOUR = 13  # 13:00 UTC = 16:00 MSK = 08:00 EST
 PEAK_WINDOW_END_UTC_HOUR = 2  # 02:00 UTC = 05:00 MSK = 21:00 EST
-ESCALATION_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (48, 96, 168, 336)
+ESCALATION_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (12, 24, 48, 96)
+GLOBAL_OVERLOAD_COOLDOWN_MINUTES = 30
+MILD_THROTTLE_COOLDOWN_HOURS = 6
+BASELINE_RELATIVE_SLOW_RATIO = 2.2
+BASELINE_REF_SLOW_LATENCY_MS = 4000
+BASELINE_REF_SLOW_QUEUE_MS = 3000
 
 
 def is_openai_peak_window(now_utc: datetime | None = None) -> bool:
@@ -1476,8 +1482,8 @@ def _extract_event_payload(ev: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def is_peak_verified_event(ev: dict[str, Any]) -> bool:
-    """Return True if an event represents a clean jail probe confirmed during OpenAI peak hours."""
+def is_clean_jail_probe_event(ev: dict[str, Any]) -> bool:
+    """Return True if an event represents a clean, non-throttled jail probe."""
     if str(ev.get("event_type") or "") != "check":
         return False
     if str(ev.get("status") or "") != "healthy":
@@ -1485,14 +1491,20 @@ def is_peak_verified_event(ev: dict[str, Any]) -> bool:
     payload = _extract_event_payload(ev)
     if payload.get("jail_probe_status") != "ok":
         return False
-    if payload.get("diagnosis") == "off_peak_probation":
+    if payload.get("diagnosis") in ("off_peak_probation", "openai_global_overload", "throttled_mild"):
         return False
-    # Explicitly off-peak passes never count as peak-verified
+    return True
+
+
+def is_peak_verified_event(ev: dict[str, Any]) -> bool:
+    """Return True if an event represents a clean jail probe confirmed during OpenAI peak hours."""
+    if not is_clean_jail_probe_event(ev):
+        return False
+    payload = _extract_event_payload(ev)
     if payload.get("peak_window") is False:
         return False
     if payload.get("peak_window") is True:
         return True
-    # Legacy events (before peak_window field existed): only trust if created during peak hours
     created_raw = str(ev.get("created_at") or "").strip()
     if created_raw:
         try:
@@ -1504,7 +1516,7 @@ def is_peak_verified_event(ev: dict[str, Any]) -> bool:
 
 
 def account_needs_peak_verification(db: Any, acc: dict[str, Any]) -> bool:
-    """Return True if account is recovering from jail/cooldown and must pass a peak-window probe."""
+    """Legacy helper retained for compatibility; off-peak probation blocking is disabled."""
     status = str(acc.get("status") or "")
     if status in ("jailed_403", "cooldown", "probation"):
         return True
@@ -1523,33 +1535,141 @@ def account_needs_peak_verification(db: Any, acc: dict[str, Any]) -> bool:
     return False
 
 
+def evaluate_baseline_comparison(
+    target_res: AccountCheckResult,
+    ref_checks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare a troubled target probe against up to 2 healthy reference accounts from the pool.
+
+    Returns a structured verdict:
+      - ``global_overload``: all valid healthy reference accounts also hit capacity/403 or slow queue
+        (OpenAI-wide spike, not an individual account jail).
+      - ``confirmed_jail``: reference accounts are fast & healthy while target hit capacity/403 or
+        severe throttling (>= SEVERE_QUEUE_WAIT_MS or >= SEVERE_LATENCY_MS & >= 2.2x baseline).
+      - ``mild_throttle``: target returned 200 OK with moderate latency (no hard error).
+      - ``healthy``: target itself is healthy and not throttled.
+    """
+    valid_refs: list[dict[str, Any]] = []
+    healthy_refs: list[dict[str, Any]] = []
+    overloaded_refs: list[dict[str, Any]] = []
+
+    for r in ref_checks:
+        r_status = str(r.get("status") or "")
+        r_raw = r.get("raw_error")
+        r_jail = r.get("jail_probe_status")
+        r_lat = r.get("probe_latency_ms")
+        r_q = r.get("queue_wait_ms")
+        if r_q is None:
+            qlist = r.get("probe_queue_waits_ms")
+            if isinstance(qlist, list) and qlist:
+                r_q = max(int(x) for x in qlist if isinstance(x, (int, float)))
+
+        is_cap = r_status == "jailed_403" or is_capacity_overload_error(str(r_raw or ""))
+        if r_status not in ("healthy", "jailed_403") and not is_cap:
+            # Ignore ref errors like session_expired or proxy timeout — they don't indicate OpenAI load.
+            continue
+
+        valid_refs.append(r)
+        is_slow = (
+            r_jail == "throttled_suspect"
+            or (isinstance(r_lat, (int, float)) and r_lat >= BASELINE_REF_SLOW_LATENCY_MS)
+            or (isinstance(r_q, (int, float)) and r_q >= BASELINE_REF_SLOW_QUEUE_MS)
+        )
+        if is_cap or is_slow:
+            overloaded_refs.append(r)
+        else:
+            healthy_refs.append(r)
+
+    med_source = healthy_refs if healthy_refs else valid_refs
+    ref_lats = [int(r["probe_latency_ms"]) for r in med_source if isinstance(r.get("probe_latency_ms"), (int, float))]
+    ref_qs: list[int] = []
+    for r in med_source:
+        q = r.get("queue_wait_ms")
+        if q is None and isinstance(r.get("probe_queue_waits_ms"), list) and r["probe_queue_waits_ms"]:
+            q = max(int(x) for x in r["probe_queue_waits_ms"] if isinstance(x, (int, float)))
+        if isinstance(q, (int, float)):
+            ref_qs.append(int(q))
+
+    median_ref_lat: int | None = int(round(median(ref_lats))) if ref_lats else None
+    median_ref_q: int | None = int(round(median(ref_qs))) if ref_qs else None
+
+    target_lat = getattr(target_res, "probe_latency_ms", None)
+    target_qs = [int(q) for q in (getattr(target_res, "probe_queue_waits_ms", None) or []) if isinstance(q, (int, float))]
+    target_max_q = max(target_qs) if target_qs else None
+    ratio_lat: float | None = None
+    if target_lat is not None and median_ref_lat is not None:
+        ratio_lat = round(float(target_lat) / float(max(median_ref_lat, 500)), 2)
+
+    target_hard_fail = target_res.status == "jailed_403" or is_capacity_overload_error(
+        getattr(target_res, "raw_error", None)
+    )
+    target_throttled = getattr(target_res, "jail_probe_status", None) == "throttled_suspect"
+
+    baseline_available = len(valid_refs) > 0
+    if not target_hard_fail and not target_throttled:
+        verdict = "healthy"
+    elif baseline_available and len(healthy_refs) == 0 and len(overloaded_refs) >= 1:
+        verdict = "global_overload"
+    elif target_hard_fail:
+        verdict = "confirmed_jail"
+    else:
+        # Target returned 200 OK with throttled_suspect
+        severe_q = target_max_q is not None and target_max_q >= SEVERE_QUEUE_WAIT_MS
+        severe_lat = target_lat is not None and target_lat >= SEVERE_LATENCY_MS
+        rel_slow = ratio_lat is None or ratio_lat >= BASELINE_RELATIVE_SLOW_RATIO
+        if severe_q or (severe_lat and rel_slow):
+            verdict = "confirmed_jail"
+        else:
+            verdict = "mild_throttle"
+
+    return {
+        "verdict": verdict,
+        "baseline_available": baseline_available,
+        "ref_count": len(valid_refs),
+        "healthy_ref_count": len(healthy_refs),
+        "overloaded_ref_count": len(overloaded_refs),
+        "median_ref_latency_ms": median_ref_lat,
+        "median_ref_queue_ms": median_ref_q,
+        "ratio_latency": ratio_lat,
+    }
+
+
 def compute_escalated_cooldown_hours(
     db: Any,
     account_id: int,
-    base_hours: int = ESCALATION_COOLDOWN_STEPS_HOURS[0],
+    base_hours: int | None = None,
+    *,
+    steps: Sequence[int] | None = None,
 ) -> int:
-    """Compute next jail cooldown duration with escalation (48h -> 96h -> 168h -> 336h).
+    """Compute next jail cooldown duration with escalation (default: 12h -> 24h -> 48h -> 96h).
 
-    Scans recent events backwards until the last peak-verified clean jail probe.
-    Off-peak passes (or non-peak legacy passes) do NOT reset the jail streak.
+    Scans recent events backwards until the last clean jail probe (`status='healthy'`,
+    `jail_probe_status='ok'`). Global overload and mild throttle pauses do NOT escalate the streak.
     """
+    raw_steps = list(steps) if steps else list(ESCALATION_COOLDOWN_STEPS_HOURS)
+    resolved_steps = tuple(sorted({int(s) for s in raw_steps if int(s) > 0})) or ESCALATION_COOLDOWN_STEPS_HOURS
+    base = int(base_hours) if (base_hours is not None and base_hours > 0) else resolved_steps[0]
+
     events = db.list_events(account_id=account_id, limit=50)
     max_prev_hours = 0.0
     jail_streak = 0
     for ev in events:
-        if is_peak_verified_event(ev):
+        if is_clean_jail_probe_event(ev):
             break
         etype = str(ev.get("event_type") or "")
         estatus = str(ev.get("status") or "")
         payload = _extract_event_payload(ev)
 
-        if etype == "check" and estatus == "jailed_403":
+        if payload.get("diagnosis") in ("openai_global_overload", "throttled_mild"):
+            continue
+
+        if (etype in ("check", "gateway_circuit_breaker") and estatus == "jailed_403"):
             jail_streak += 1
             h = payload.get("cooldown_hours")
             if isinstance(h, (int, float)) and h > max_prev_hours:
                 max_prev_hours = float(h)
-            elif max_prev_hours < base_hours:
-                max_prev_hours = float(base_hours)
+            elif max_prev_hours < base:
+                max_prev_hours = float(base)
         elif etype in ("cooldown_set", "logout_all"):
             h = payload.get("cooldown_hours") or payload.get("hours")
             if isinstance(h, (int, float)) and h > 0:
@@ -1558,17 +1678,17 @@ def compute_escalated_cooldown_hours(
                     max_prev_hours = float(h)
             elif etype == "logout_all":
                 jail_streak += 1
-                if max_prev_hours < base_hours:
-                    max_prev_hours = float(base_hours)
+                if max_prev_hours < base:
+                    max_prev_hours = float(base)
 
     if max_prev_hours > 0:
-        for step in ESCALATION_COOLDOWN_STEPS_HOURS:
+        for step in resolved_steps:
             if step > max_prev_hours:
                 return step
-        return ESCALATION_COOLDOWN_STEPS_HOURS[-1]
+        return resolved_steps[-1]
     if jail_streak >= 1:
-        for step in ESCALATION_COOLDOWN_STEPS_HOURS:
-            if step > base_hours:
+        for step in resolved_steps:
+            if step > base:
                 return step
-        return ESCALATION_COOLDOWN_STEPS_HOURS[-1]
-    return base_hours
+        return resolved_steps[-1]
+    return base

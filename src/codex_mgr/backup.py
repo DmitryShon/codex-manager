@@ -282,6 +282,7 @@ def export_backup(
                 "auto_switch_enabled": int(
                     1 if acc.get("auto_switch_enabled") is None else acc.get("auto_switch_enabled")
                 ),
+                "post_jail": int(acc.get("post_jail") or 0),
                 "created_at": acc.get("created_at"),
                 "updated_at": acc.get("updated_at"),
                 "credential_history": history,
@@ -521,6 +522,7 @@ def import_backup(
                         if acc_in.get("auto_switch_enabled") is None
                         else (1 if acc_in.get("auto_switch_enabled") else 0)
                     ),
+                    "post_jail": int(1 if acc_in.get("post_jail") else 0),
                 }
                 # Double-check against ALLOWED_ACCOUNT_COLUMNS
                 cols = [k for k in update_fields if k in ALLOWED_ACCOUNT_COLUMNS]
@@ -540,10 +542,10 @@ def import_backup(
                         quota_5h_used_pct, quota_weekly_used_pct,
                         token_expires_at, first_login_at,
                         email_change_after, email_change_ready,
-                        cooldown_until, notes, purchase_info, auto_switch_enabled,
+                        cooldown_until, notes, purchase_info, auto_switch_enabled, post_jail,
                         created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         alias,
@@ -570,6 +572,7 @@ def import_backup(
                             if acc_in.get("auto_switch_enabled") is None
                             else (1 if acc_in.get("auto_switch_enabled") else 0)
                         ),
+                        int(1 if acc_in.get("post_jail") else 0),
                         acc_in.get("created_at") or now,
                         acc_in.get("updated_at") or now,
                     ),

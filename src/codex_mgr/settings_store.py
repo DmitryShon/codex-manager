@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,7 @@ DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT = 85
 DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT = 98
 DEFAULT_AUTO_CHECK_INTERVAL_MIN = 3
 DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS = 6
+DEFAULT_JAIL_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (12, 24, 48, 96)
 
 
 @dataclass
@@ -23,6 +24,9 @@ class AppSettings:
     auto_check_interval_min: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN
     auto_jail_check_enabled: bool = True
     auto_jail_check_interval_hours: int = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
+    jail_cooldown_steps_hours: list[int] = field(
+        default_factory=lambda: list(DEFAULT_JAIL_COOLDOWN_STEPS_HOURS)
+    )
     gateway_enabled: bool = False
     gateway_port: int = DEFAULT_GATEWAY_PORT
     gateway_new_chat_threshold_pct: int = DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT
@@ -42,6 +46,7 @@ ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(
         "auto_check_interval_min",
         "auto_jail_check_enabled",
         "auto_jail_check_interval_hours",
+        "jail_cooldown_steps_hours",
         "gateway_enabled",
         "gateway_port",
         "gateway_new_chat_threshold_pct",
@@ -105,6 +110,32 @@ def _validate_threshold_pct(value: Any, name: str, min_val: int = 50, max_val: i
     if not (min_val <= pct <= max_val):
         raise ValueError(f"{name} must be between {min_val} and {max_val}, got {pct}")
     return pct
+
+
+def _validate_jail_cooldown_steps(value: Any) -> list[int]:
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.replace(";", ",").split(",") if p.strip()]
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        raise ValueError(f"Invalid jail_cooldown_steps_hours: {value!r}")
+    if not parts:
+        raise ValueError("jail_cooldown_steps_hours must contain at least 1 step")
+    if len(parts) > 6:
+        raise ValueError("jail_cooldown_steps_hours supports at most 6 steps")
+    steps: list[int] = []
+    for p in parts:
+        try:
+            h = int(p)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid jail cooldown step: {p!r}") from None
+        if not (1 <= h <= 720):
+            raise ValueError(f"Each jail cooldown step must be between 1 and 720 hours, got {h}")
+        steps.append(h)
+    dedup_sorted = sorted(set(steps))
+    if not dedup_sorted:
+        raise ValueError("jail_cooldown_steps_hours must contain at least 1 step")
+    return dedup_sorted
 
 
 class SettingsStore:
@@ -179,6 +210,13 @@ class SettingsStore:
         except ValueError:
             gw_fail_pct = DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT
 
+        try:
+            jail_steps = _validate_jail_cooldown_steps(
+                raw.get("jail_cooldown_steps_hours", list(DEFAULT_JAIL_COOLDOWN_STEPS_HOURS))
+            )
+        except ValueError:
+            jail_steps = list(DEFAULT_JAIL_COOLDOWN_STEPS_HOURS)
+
         loaded = AppSettings(
             router_port=router_port,
             headless_default=_coerce_bool(raw.get("headless_default"), False),
@@ -187,6 +225,7 @@ class SettingsStore:
             auto_check_interval_min=interval,
             auto_jail_check_enabled=_coerce_bool(raw.get("auto_jail_check_enabled"), True),
             auto_jail_check_interval_hours=jail_interval_hours,
+            jail_cooldown_steps_hours=jail_steps,
             gateway_enabled=_coerce_bool(raw.get("gateway_enabled"), False),
             gateway_port=gateway_port,
             gateway_new_chat_threshold_pct=gw_new_pct,
@@ -223,6 +262,8 @@ class SettingsStore:
                 data[key] = _validate_interval(value)
             elif key == "auto_jail_check_interval_hours":
                 data[key] = _validate_jail_interval_hours(value)
+            elif key == "jail_cooldown_steps_hours":
+                data[key] = _validate_jail_cooldown_steps(value)
             elif key == "gateway_new_chat_threshold_pct":
                 data[key] = _validate_threshold_pct(value, key, min_val=50, max_val=100)
             elif key == "gateway_failover_threshold_pct":

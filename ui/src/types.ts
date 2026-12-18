@@ -15,6 +15,17 @@ export interface ProxyInfo {
   last_checked_at: string | null;
 }
 
+export interface BaselineSummary {
+  verdict: 'global_overload' | 'confirmed_jail' | 'mild_throttle' | 'healthy' | string;
+  baseline_available: boolean;
+  ref_count: number;
+  healthy_ref_count: number;
+  overloaded_ref_count: number;
+  median_ref_latency_ms: number | null;
+  median_ref_queue_ms: number | null;
+  ratio_latency: number | null;
+}
+
 export interface AccountItem {
   id: number;
   alias: string;
@@ -55,6 +66,7 @@ export interface AccountItem {
   notes: string | null;
   purchase_info: string | null;
   auto_switch_enabled: boolean;
+  post_jail?: boolean;
   created_at: string;
   updated_at: string;
   is_active: boolean;
@@ -69,6 +81,7 @@ export interface AccountItem {
   last_peak_window?: boolean | null;
   last_jail_status: string | null;
   last_diagnosis: string | null;
+  last_baseline_summary?: BaselineSummary | null;
   last_checked_at: string | null;
 }
 
@@ -162,6 +175,7 @@ export interface AppSettings {
   auto_check_interval_min: number;
   auto_jail_check_enabled: boolean;
   auto_jail_check_interval_hours: number;
+  jail_cooldown_steps_hours?: number[];
   gateway_enabled?: boolean;
   gateway_port?: number;
   gateway_new_chat_threshold_pct?: number;

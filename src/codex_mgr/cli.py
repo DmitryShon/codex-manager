@@ -23,9 +23,9 @@ from codex_mgr.installer import get_setup_status, install_cli_and_skills
 from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, update_skill_from_github
 from codex_mgr.checker import (
     DEFAULT_PROBE_MODEL,
+    MILD_THROTTLE_COOLDOWN_HOURS,
     THROTTLE_LATENCY_MS,
     THROTTLE_QUEUE_WAIT_MS,
-    account_needs_peak_verification,
     check_account_http,
     compute_escalated_cooldown_hours,
     is_capacity_overload_error,
@@ -34,6 +34,7 @@ from codex_mgr.checker import (
 )
 from codex_mgr.config import Settings, account_dir, ensure_data_dirs, load_settings
 from codex_mgr.db import VaultDB, utc_now_iso
+from codex_mgr.settings_store import SettingsStore
 from codex_mgr.flows.codex_oauth import run_codex_oauth_flow, run_manual_codex_oauth_flow
 from codex_mgr.flows.common import (
     FlowResult,
@@ -146,6 +147,7 @@ def _sanitize_account(acc: dict[str, Any], proxy_row: dict[str, Any] | None = No
         "auto_switch_enabled": bool(
             1 if acc.get("auto_switch_enabled") is None else acc.get("auto_switch_enabled")
         ),
+        "post_jail": bool(int(acc.get("post_jail") or 0)),
         "created_at": acc.get("created_at"),
         "updated_at": acc.get("updated_at"),
     }
@@ -710,6 +712,11 @@ def acc_edit(
         "--auto-switch/--no-auto-switch",
         help="Включить или исключить аккаунт из пула автопереключения L7 Gateway",
     ),
+    post_jail: bool | None = typer.Option(
+        None,
+        "--post-jail/--clear-post-jail",
+        help="Пометить аккаунт как «После джейла» (2-й приоритет в L7 Gateway) или снять метку",
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     _, db = _ctx()
@@ -721,6 +728,8 @@ def acc_edit(
         updates["notes"] = notes.strip() or None
     if auto_switch is not None:
         updates["auto_switch_enabled"] = 1 if auto_switch else 0
+    if post_jail is not None:
+        updates["post_jail"] = 1 if post_jail else 0
     if updates:
         db.update_account(alias, **updates)
     updated = db.get_account(alias)
@@ -2043,32 +2052,32 @@ def acc_check(
             diagnosis = "account_capacity_jail"
             effective_status = "jailed_403"
         else:
-            diagnosis = "suspected_capacity_throttle"
+            diagnosis = "throttled_mild"
+            effective_status = "cooldown"
 
     peak_val = getattr(res, "peak_window", None)
     peak_now = peak_val if peak_val is not None else is_openai_peak_window()
-    if (
-        probe_jail
-        and effective_status == "healthy"
-        and res.jail_probe_status == "ok"
-        and not peak_now
-        and account_needs_peak_verification(db, acc)
-    ):
-        effective_status = "probation"
-        diagnosis = "off_peak_probation"
 
+    app_cfg = SettingsStore(settings.resolved_app_settings_path()).load()
     applied_cooldown_hours: int | None = None
     if effective_status == "healthy":
         updates["status"] = "codex_ready"
         updates["cooldown_until"] = None
-    elif effective_status == "probation":
-        updates["status"] = "probation"
-        updates["cooldown_until"] = None
+    elif effective_status == "cooldown":
+        updates["status"] = "cooldown"
+        applied_cooldown_hours = MILD_THROTTLE_COOLDOWN_HOURS
+        updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=applied_cooldown_hours)).isoformat()
     elif effective_status == "session_expired":
         updates["status"] = "session_expired"
     elif effective_status == "jailed_403":
         updates["status"] = "jailed_403"
-        escalated_hours = compute_escalated_cooldown_hours(db, acc["id"])
+        updates["post_jail"] = 1
+        updates["auto_switch_enabled"] = 0
+        escalated_hours = compute_escalated_cooldown_hours(
+            db,
+            acc["id"],
+            steps=app_cfg.jail_cooldown_steps_hours,
+        )
         if diagnosis == "account_capacity_jail":
             cd_seconds = escalated_hours * 3600
         else:
@@ -2093,7 +2102,7 @@ def acc_check(
     }
     db.log_event(acc["id"], "check", effective_status, log_payload)
     payload: dict[str, Any] = {
-        "ok": effective_status in ("healthy", "probation"),
+        "ok": effective_status == "healthy",
         "account": alias,
         "refreshed": refreshed,
         **res.to_dict(),

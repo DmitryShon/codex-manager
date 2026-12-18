@@ -650,3 +650,86 @@ def test_check_account_normalizes_promoted_and_swapped_weekly_windows_and_browse
     assert res2.quota_weekly_used_pct == 82.0
 
 
+def test_evaluate_baseline_comparison_scenarios():
+    from codex_mgr.checker import CheckResult, evaluate_baseline_comparison
+
+    # 1. Both healthy reference accounts also hit capacity overload -> global_overload (no jail!)
+    target_cap = CheckResult(
+        status="jailed_403",
+        jail_probe_status="jailed",
+        probe_latency_ms=6800,
+        probe_queue_waits_ms=[5900],
+        raw_error="server_is_overloaded",
+    )
+    refs_overloaded = [
+        {"alias": "ref1", "status": "jailed_403", "jail_probe_status": "jailed", "probe_latency_ms": 6200, "raw_error": "server_is_overloaded"},
+        {"alias": "ref2", "status": "healthy", "jail_probe_status": "throttled_suspect", "probe_latency_ms": 5400, "raw_error": None},
+    ]
+    out_global = evaluate_baseline_comparison(target_cap, refs_overloaded)
+    assert out_global["verdict"] == "global_overload"
+    assert out_global["baseline_available"] is True
+    assert out_global["healthy_ref_count"] == 0
+    assert out_global["overloaded_ref_count"] == 2
+
+    # 2. Healthy fast references + target capacity overload -> confirmed_jail
+    refs_fast = [
+        {"alias": "ref1", "status": "healthy", "jail_probe_status": "ok", "probe_latency_ms": 1400, "probe_queue_waits_ms": [900], "raw_error": None},
+        {"alias": "ref2", "status": "healthy", "jail_probe_status": "ok", "probe_latency_ms": 1600, "probe_queue_waits_ms": [1100], "raw_error": None},
+    ]
+    out_jail = evaluate_baseline_comparison(target_cap, refs_fast)
+    assert out_jail["verdict"] == "confirmed_jail"
+    assert out_jail["healthy_ref_count"] == 2
+    assert out_jail["median_ref_latency_ms"] == 1500
+    assert out_jail["ratio_latency"] is not None and out_jail["ratio_latency"] > 4.0
+
+    # 3. Healthy fast references + target 200 OK moderate throttle -> mild_throttle (not harsh jail!)
+    target_mild = CheckResult(
+        status="healthy",
+        jail_probe_status="throttled_suspect",
+        probe_latency_ms=5400,
+        probe_queue_waits_ms=[4200, 4300],
+        raw_error=None,
+    )
+    out_mild = evaluate_baseline_comparison(target_mild, refs_fast)
+    assert out_mild["verdict"] == "mild_throttle"
+
+    # 4. Healthy fast references + target severe throttle (>=6.5s & >=2.2x) -> confirmed_jail
+    target_severe = CheckResult(
+        status="healthy",
+        jail_probe_status="throttled_suspect",
+        probe_latency_ms=7200,
+        probe_queue_waits_ms=[5800, 6000],
+        raw_error=None,
+    )
+    out_sev = evaluate_baseline_comparison(target_severe, refs_fast)
+    assert out_sev["verdict"] == "confirmed_jail"
+
+    # 5. Invalid ref errors (session_expired) are ignored and don't trigger false global_overload
+    refs_expired = [
+        {"alias": "ref1", "status": "session_expired", "jail_probe_status": "session_expired", "probe_latency_ms": None, "raw_error": "401"},
+    ]
+    out_no_base = evaluate_baseline_comparison(target_cap, refs_expired)
+    assert out_no_base["baseline_available"] is False
+    assert out_no_base["verdict"] == "confirmed_jail"
+
+
+def test_settings_store_jail_cooldown_steps_validation(tmp_path: Path):
+    import pytest
+    from codex_mgr.settings_store import SettingsStore
+
+    store = SettingsStore(tmp_path / "app_settings.json")
+    assert store.load().jail_cooldown_steps_hours == [12, 24, 48, 96]
+
+    updated = store.update(jail_cooldown_steps_hours="6, 24, 12, 48")
+    assert updated.jail_cooldown_steps_hours == [6, 12, 24, 48]
+    assert store.load().jail_cooldown_steps_hours == [6, 12, 24, 48]
+
+    with pytest.raises(ValueError):
+        store.update(jail_cooldown_steps_hours=[])
+    with pytest.raises(ValueError):
+        store.update(jail_cooldown_steps_hours=[0, 12])
+    with pytest.raises(ValueError):
+        store.update(jail_cooldown_steps_hours=[1, 2, 3, 4, 5, 6, 7])
+
+
+

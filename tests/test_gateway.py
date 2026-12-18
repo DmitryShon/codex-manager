@@ -492,3 +492,56 @@ def test_gateway_respects_auto_switch_enabled_pool(tmp_path):
     assert r_svc.status_code == 200
     assert r_svc.headers["x-codexmgr-account"] == "acc02"
 
+
+def test_gateway_post_jail_second_priority_and_circuit_breaker_marks_post_jail(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    # acc01 is post_jail ("fragile") with 0% quota and user manually enabled auto_switch_enabled=1
+    # acc02 is healthy (post_jail=0) with 90% quota (above new_chat 85% but below failover 98%)
+    db.update_account("acc01", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0, post_jail=1, auto_switch_enabled=1)
+    db.update_account("acc02", quota_5h_used_pct=90.0, quota_weekly_used_pct=10.0, post_jail=0, auto_switch_enabled=1)
+
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    calls: list[str] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        calls.append(proxy_url)
+        if proxy_url == "http://u2:pw2@10.0.0.2:8002" and len(calls) == 2:
+            return _make_upstream_resp(
+                200,
+                [b'data: {"type":"error","error":{"code":"server_is_overloaded","message":"Selected model is at capacity"}}\n\n'],
+            )
+        return _make_upstream_resp(200, [b'data: {"type":"response.completed"}\n\n'])
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    # 1. Healthy acc02 (90%) MUST be chosen over post_jail acc01 (0%) — strictly 2nd priority!
+    r1 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-prio-1"},
+        json={"model": "gpt-5.4", "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r1.status_code == 200
+    assert r1.headers["x-codexmgr-account"] == "acc02"
+
+    # 2. When acc02 hits capacity overload -> circuit breaker marks acc02 jailed_403 + post_jail=1 + auto_switch_enabled=0
+    # and seamlessly fails over to post_jail acc01 (now the only remaining candidate)
+    r2 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-prio-1"},
+        json={"model": "gpt-5.4", "input": [{"type": "message", "role": "user", "content": "next"}]},
+    )
+    assert r2.status_code == 200
+    assert r2.headers["x-codexmgr-account"] == "acc01"
+
+    acc02_after = db.get_account("acc02")
+    assert acc02_after is not None
+    assert acc02_after["status"] == "jailed_403"
+    assert int(acc02_after["post_jail"]) == 1
+    assert int(acc02_after["auto_switch_enabled"]) == 0
+
+

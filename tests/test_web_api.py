@@ -974,39 +974,41 @@ def test_escalated_cooldown_hours_doubles_and_resets_after_clean_healthy(tmp_pat
     assert acc is not None
     acc_id = acc["id"]
 
-    # First jail -> 48h
+    # Default steps: 12h -> 24h -> 48h -> 96h
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 12
+
+    # After 12h cooldown -> 24h
+    db.log_event(acc_id, "logout_all", "ok", {"cooldown_hours": 12})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 24
+
+    # Global overload / mild throttle pauses must NOT escalate the jail streak
+    db.log_event(acc_id, "check", "cooldown", {"diagnosis": "openai_global_overload", "cooldown_minutes": 30})
+    db.log_event(acc_id, "check", "cooldown", {"diagnosis": "throttled_mild", "cooldown_hours": 6})
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 24
+
+    # After 24h jail -> 48h
+    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 24})
     assert _compute_escalated_cooldown_hours(db, acc_id) == 48
 
-    # After 48h cooldown without peak-verified healthy -> 96h
-    db.log_event(acc_id, "logout_all", "ok", {"cooldown_hours": 48})
+    # After 48h jail -> 96h (cap)
+    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 48})
     assert _compute_escalated_cooldown_hours(db, acc_id) == 96
 
-    # Off-peak healthy pass must NOT reset escalation streak!
+    # Custom steps override works cleanly
+    assert _compute_escalated_cooldown_hours(db, acc_id, steps=[6, 12, 24, 72]) == 72
+
+    # Any clean healthy jail probe (regardless of peak_window) resets escalation back to step 0
     db.log_event(acc_id, "check", "healthy", {"jail_probe_status": "ok", "peak_window": False})
-    assert _compute_escalated_cooldown_hours(db, acc_id) == 96
-
-    # After 96h jail -> 168h
-    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 96})
-    assert _compute_escalated_cooldown_hours(db, acc_id) == 168
-
-    # After 168h jail -> 336h (cap)
-    db.log_event(acc_id, "check", "jailed_403", {"cooldown_hours": 168})
-    assert _compute_escalated_cooldown_hours(db, acc_id) == 336
-
-    # Peak-verified clean healthy jail probe resets escalation back to 48h
-    db.log_event(acc_id, "check", "healthy", {"jail_probe_status": "ok", "peak_window": True})
-    assert _compute_escalated_cooldown_hours(db, acc_id) == 48
+    assert _compute_escalated_cooldown_hours(db, acc_id) == 12
 
 
-def test_web_api_off_peak_probation_blocks_switch_and_peak_promotes_to_ready(tmp_path: Path):
+def test_web_api_off_peak_clean_probe_promotes_immediately_and_preserves_post_jail(tmp_path: Path):
     from codex_mgr.checker import CheckResult
 
     settings = _make_settings(tmp_path / "probation_flow")
     db = _seed_db(settings)
-    # Mark acc02 as recovering from jail (expired cooldown)
-    db.update_account("acc02", status="jailed_403", cooldown_until=None)
-
-    phase = {"peak": False}
+    # Mark acc02 as recovering from jail (expired cooldown, post_jail=1, auto_switch_enabled=0)
+    db.update_account("acc02", status="jailed_403", cooldown_until=None, post_jail=1, auto_switch_enabled=0)
 
     def _fake_check(tokens, proxy_url, **kwargs):
         return CheckResult(
@@ -1023,7 +1025,7 @@ def test_web_api_off_peak_probation_blocks_switch_and_peak_promotes_to_ready(tmp
             probe_model="gpt-6.3-astra",
             probe_mode="deep",
             cli_probe_status="ok",
-            peak_window=phase["peak"],
+            peak_window=False,
         )
 
     app = create_app(
@@ -1036,7 +1038,7 @@ def test_web_api_off_peak_probation_blocks_switch_and_peak_promotes_to_ready(tmp
         check_account_fn=_fake_check,
     )
     with TestClient(app) as client:
-        # 1. Off-peak probe on recovering account -> status becomes "probation" (NOT codex_ready!)
+        # 1. Even during off-peak hours, a clean probe immediately promotes to codex_ready (NO probation lock!)
         r1 = client.post("/api/accounts/acc02/action/probe-jail", json={"via": "deep"}).json()
         job_id = r1["job"]["id"]
         deadline = time.monotonic() + 5.0
@@ -1048,31 +1050,173 @@ def test_web_api_off_peak_probation_blocks_switch_and_peak_promotes_to_ready(tmp
                 break
             time.sleep(0.05)
         assert final1 is not None and final1["status"] == "ok"
-        assert final1["result"]["effective_status"] == "probation"
-        assert final1["result"]["diagnosis"] == "off_peak_probation"
-        assert db.get_account("acc02")["status"] == "probation"
+        assert final1["result"]["effective_status"] == "healthy"
+        acc02 = db.get_account("acc02")
+        assert acc02 is not None
+        assert acc02["status"] == "codex_ready"
+        # post_jail flag and disabled auto_switch MUST remain intact after recovery
+        assert int(acc02["post_jail"]) == 1
+        assert int(acc02["auto_switch_enabled"]) == 0
 
-        # 2. Switch without force must warn and block accidental entry into probation account
-        sw = client.post("/api/accounts/acc02/switch", json={"force": False}).json()
-        assert sw["ok"] is False
-        assert sw["status"] == "needs_confirm"
-        assert sw["warning_reason"] == "probation"
+        # 2. Bulk auto-switch enable skips post_jail accounts by default
+        pool_res = client.post("/api/accounts/auto-switch-pool", json={"enabled": True}).json()
+        assert pool_res["ok"] is True
+        assert int(db.get_account("acc01")["auto_switch_enabled"]) == 1
+        assert int(db.get_account("acc02")["auto_switch_enabled"]) == 0
 
-        # 3. Once peak window starts, Deep Probe promotes probation -> codex_ready
-        phase["peak"] = True
-        r2 = client.post("/api/accounts/acc02/action/probe-jail", json={"via": "deep"}).json()
-        job_id2 = r2["job"]["id"]
+        # 3. User can manually clear post_jail via PATCH /api/accounts/{alias}
+        patch_res = client.patch("/api/accounts/acc02", json={"post_jail": False}).json()
+        assert patch_res["ok"] is True
+        assert patch_res["account"]["post_jail"] is False
+        assert int(db.get_account("acc02")["post_jail"]) == 0
+
+
+def test_web_api_baseline_check_global_overload_vs_mild_throttle_and_smart_recover(tmp_path: Path, monkeypatch):
+    import codex_mgr.web.api as web_api_mod
+    from codex_mgr.checker import CheckResult
+
+    settings = _make_settings(tmp_path / "baseline_flow")
+    db = _seed_db(settings)
+    # Seed 2 additional healthy reference accounts (ref1, ref2) with their own proxies & fresh tokens
+    for idx, alias in enumerate(("ref1", "ref2"), start=3):
+        pid = db.upsert_proxy(
+            raw_url=f"http://u{idx}:PASS{idx}@10.0.0.{idx}:800{idx}",
+            host=f"10.0.0.{idx}",
+            port=8000 + idx,
+            username=f"u{idx}",
+            password=f"PASS{idx}",
+            country="DE",
+            verdict="good",
+            openai_latency_ms=120,
+        )
+        db.create_account(alias=alias, email=f"{alias}@example.com", password="pw", proxy_id=pid)
+        db.update_account(alias, status="codex_ready", quota_5h_used_pct=10.0, quota_weekly_used_pct=10.0)
+        d = settings.accounts_dir / alias
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "codex_auth.json").write_text(
+            json.dumps({"tokens": {"access_token": "tok_" + alias, "refresh_token": "rt_" + alias}}),
+            encoding="utf-8",
+        )
+
+    scenario = {"mode": "global_overload"}
+    seen_proxies: list[str] = []
+
+    def _fake_check(tokens, proxy_url, **kwargs):
+        seen_proxies.append(proxy_url)
+        is_target = proxy_url.endswith(":8000") or proxy_url.endswith(":8001")
+        if scenario["mode"] == "global_overload":
+            return CheckResult(
+                status="jailed_403",
+                jail_probe_status="jailed",
+                probe_latency_ms=6400,
+                probe_queue_waits_ms=[5200],
+                raw_error="server_is_overloaded",
+            )
+        if scenario["mode"] == "mild_throttle":
+            if is_target:
+                return CheckResult(
+                    status="healthy",
+                    jail_probe_status="throttled_suspect",
+                    probe_latency_ms=5300,
+                    probe_queue_waits_ms=[4200, 4300],
+                    raw_error=None,
+                )
+            return CheckResult(
+                status="healthy",
+                jail_probe_status="ok",
+                probe_latency_ms=1300,
+                probe_queue_waits_ms=[900],
+                raw_error=None,
+            )
+        # smart_recover_ok
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=5.0,
+            quota_weekly_used_pct=10.0,
+            jail_probe_status="ok",
+            probe_latency_ms=1400,
+            probe_queue_waits_ms=[950],
+            raw_error=None,
+        )
+
+    browser_opened = {"count": 0}
+
+    class _ForbidAliasMode:
+        def __init__(self, *a, **kw):
+            browser_opened["count"] += 1
+            raise AssertionError("AliasMode must NOT be opened when access_token is fresh!")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(web_api_mod, "AliasModeDriver", _ForbidAliasMode)
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+        aliasmode_health_fn=lambda: True,
+        check_account_fn=_fake_check,
+    )
+
+    def _wait_job(client: TestClient, job_id: str) -> dict:
         deadline = time.monotonic() + 5.0
-        final2 = None
         while time.monotonic() < deadline:
-            j = client.get(f"/api/jobs/{job_id2}").json()["job"]
+            j = client.get(f"/api/jobs/{job_id}").json()["job"]
             if j["status"] in ("ok", "error"):
-                final2 = j
-                break
+                return j
             time.sleep(0.05)
-        assert final2 is not None and final2["status"] == "ok"
-        assert final2["result"]["effective_status"] == "healthy"
-        assert db.get_account("acc02")["status"] == "codex_ready"
+        raise AssertionError("job timed out")
+
+    with TestClient(app) as client:
+        # 1. Global OpenAI overload (both ref1 & ref2 also fail) -> 30m cooldown, NO post_jail, NO auto_switch disable
+        r1 = client.post("/api/accounts/acc01/action/probe-jail", json={"verify_reserve": 0}).json()
+        j1 = _wait_job(client, r1["job"]["id"])
+        assert j1["result"]["diagnosis"] == "openai_global_overload"
+        assert j1["result"]["effective_status"] == "cooldown"
+        assert j1["result"]["cooldown_minutes"] == 30
+        acc01 = db.get_account("acc01")
+        assert acc01 is not None
+        assert acc01["status"] == "cooldown"
+        assert int(acc01["post_jail"]) == 0
+        assert int(acc01["auto_switch_enabled"]) == 1
+
+        # 2. Healthy refs + moderate 200 OK throttle -> throttled_mild, 6h cooldown, NO post_jail
+        scenario["mode"] = "mild_throttle"
+        db.update_account("acc01", status="codex_ready", cooldown_until=None)
+        r2 = client.post("/api/accounts/acc01/action/probe-jail", json={"verify_reserve": 0}).json()
+        j2 = _wait_job(client, r2["job"]["id"])
+        assert j2["result"]["diagnosis"] == "throttled_mild"
+        assert j2["result"]["effective_status"] == "cooldown"
+        assert j2["result"]["cooldown_hours"] == 6
+        acc01 = db.get_account("acc01")
+        assert acc01 is not None
+        assert int(acc01["post_jail"]) == 0
+
+        # 3. Smart recover with fresh local access_token skips AliasMode browser completely!
+        scenario["mode"] = "smart_recover_ok"
+        db.update_account("acc01", status="jailed_403", cooldown_until=None, post_jail=1, auto_switch_enabled=0)
+        r3 = client.post("/api/accounts/acc01/action/recover", json={"verify_reserve": 0}).json()
+        j3 = _wait_job(client, r3["job"]["id"])
+        assert j3["status"] == "ok"
+        assert j3["result"]["skipped_browser"] is True
+        assert browser_opened["count"] == 0
+        acc01 = db.get_account("acc01")
+        assert acc01 is not None
+        assert acc01["status"] == "codex_ready"
+        assert int(acc01["post_jail"]) == 1
+        assert int(acc01["auto_switch_enabled"]) == 0
+
+        # 4. PATCH /api/settings accepts custom jail_cooldown_steps_hours
+        s_resp = client.patch("/api/settings", json={"jail_cooldown_steps_hours": [6, 12, 24, 48]})
+        assert s_resp.status_code == 200
+        assert s_resp.json()["settings"]["jail_cooldown_steps_hours"] == [6, 12, 24, 48]
 
 
 def test_find_reset_expired_aliases_and_selective_auto_check(tmp_path):

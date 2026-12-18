@@ -32,6 +32,7 @@ ALLOWED_ACCOUNT_COLUMNS: frozenset[str] = frozenset(
         "notes",
         "purchase_info",
         "auto_switch_enabled",
+        "post_jail",
     }
 )
 
@@ -118,6 +119,7 @@ class VaultDB:
                     notes TEXT,
                     purchase_info TEXT,
                     auto_switch_enabled INTEGER NOT NULL DEFAULT 1,
+                    post_jail INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -161,6 +163,7 @@ class VaultDB:
                 ("quota_checked_at", "TEXT"),
                 ("purchase_info", "TEXT"),
                 ("auto_switch_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("post_jail", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE accounts ADD COLUMN {col_name} {col_type}")
@@ -346,6 +349,7 @@ class VaultDB:
         notes: str | None = None,
         purchase_info: str | None = None,
         auto_switch_enabled: bool = True,
+        post_jail: bool = False,
     ) -> int:
         now = utc_now_iso()
         with self._connect() as conn:
@@ -354,10 +358,10 @@ class VaultDB:
                 INSERT INTO accounts (
                     alias, email, password, totp_secret,
                     proxy_id, aliasmode_profile_id, status, notes,
-                    purchase_info, auto_switch_enabled,
+                    purchase_info, auto_switch_enabled, post_jail,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     alias,
@@ -369,6 +373,7 @@ class VaultDB:
                     notes,
                     purchase_info,
                     1 if auto_switch_enabled else 0,
+                    1 if post_jail else 0,
                     now,
                     now,
                 ),
@@ -415,6 +420,7 @@ class VaultDB:
         *,
         enabled: bool,
         aliases: list[str] | None = None,
+        include_post_jail: bool = False,
     ) -> int:
         val = 1 if enabled else 0
         now = utc_now_iso()
@@ -427,6 +433,11 @@ class VaultDB:
                 cur = conn.execute(
                     f"UPDATE accounts SET auto_switch_enabled = ?, updated_at = ? WHERE alias IN ({placeholders})",
                     [val, now, *cleaned],
+                )
+            elif enabled and not include_post_jail:
+                cur = conn.execute(
+                    "UPDATE accounts SET auto_switch_enabled = ?, updated_at = ? WHERE COALESCE(post_jail, 0) = 0",
+                    (val, now),
                 )
             else:
                 cur = conn.execute(

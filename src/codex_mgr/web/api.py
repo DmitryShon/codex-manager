@@ -33,12 +33,14 @@ from codex_mgr.updater import UpdateError, apply_dmg_update, check_for_updates, 
 from codex_mgr.checker import (
     DEFAULT_PROBE_MODEL,
     ESCALATION_COOLDOWN_STEPS_HOURS,
+    GLOBAL_OVERLOAD_COOLDOWN_MINUTES,
+    MILD_THROTTLE_COOLDOWN_HOURS,
     THROTTLE_LATENCY_MS,
     THROTTLE_QUEUE_WAIT_MS,
     CheckResult,
-    account_needs_peak_verification,
     check_account_http,
     compute_escalated_cooldown_hours,
+    evaluate_baseline_comparison,
     is_capacity_overload_error,
     is_openai_peak_window,
     next_peak_window_utc,
@@ -202,6 +204,7 @@ def _latest_check_metrics_by_account(db: VaultDB) -> dict[int, dict[str, Any]]:
             "last_peak_window": details.get("peak_window"),
             "last_jail_status": jail_st,
             "last_diagnosis": details.get("diagnosis"),
+            "last_baseline_summary": details.get("baseline_summary"),
             "last_checked_at": ev.get("created_at"),
         }
     return metrics
@@ -253,6 +256,7 @@ def _sanitize_account_rich(
         "auto_switch_enabled": bool(
             1 if acc.get("auto_switch_enabled") is None else acc.get("auto_switch_enabled")
         ),
+        "post_jail": bool(int(acc.get("post_jail") or 0)),
         "created_at": acc.get("created_at"),
         "updated_at": acc.get("updated_at"),
         "is_active": acc["alias"] == active_alias,
@@ -267,6 +271,7 @@ def _sanitize_account_rich(
         "last_peak_window": cm.get("last_peak_window"),
         "last_jail_status": cm.get("last_jail_status"),
         "last_diagnosis": cm.get("last_diagnosis"),
+        "last_baseline_summary": cm.get("last_baseline_summary"),
         "last_checked_at": cm.get("last_checked_at"),
     }
 
@@ -457,11 +462,13 @@ class UpdateAccountRequest(BaseModel):
     purchase_info: str | None = Field(default=None, max_length=120)
     notes: str | None = Field(default=None, max_length=1000)
     auto_switch_enabled: bool | None = None
+    post_jail: bool | None = None
 
 
 class AutoSwitchPoolRequest(BaseModel):
     enabled: bool
     aliases: list[str] | None = None
+    include_post_jail: bool = False
 
 
 class BatchPreviewRequest(BaseModel):
@@ -575,6 +582,7 @@ class SettingsPatchRequest(BaseModel):
     auto_check_interval_min: int | None = None
     auto_jail_check_enabled: bool | None = None
     auto_jail_check_interval_hours: int | None = None
+    jail_cooldown_steps_hours: list[int] | str | None = None
     gateway_enabled: bool | None = None
     gateway_port: int | None = None
     gateway_new_chat_threshold_pct: int | None = None
@@ -900,7 +908,6 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
     last_traffic_requests = 0
     last_reset_recheck_by_alias: dict[str, float] = {}
     last_jail_run_monotonic = 0.0
-    last_probation_run_monotonic = 0.0
     while True:
         cfg = rt.settings_store.load()
         interval_sec = max(60, int(cfg.auto_check_interval_min) * 60)
@@ -966,30 +973,6 @@ async def _auto_check_loop(rt: AppRuntime) -> None:
                         await asyncio.to_thread(_run_read_only_auto_check_once, rt, only_aliases=fast_aliases)
                     except Exception:
                         pass
-
-        # Auto-verify probation accounts as soon as OpenAI peak window starts (13:00-02:00 UTC)
-        if is_openai_peak_window() and (
-            last_probation_run_monotonic == 0.0 or (now_m - last_probation_run_monotonic) >= 3600.0
-        ):
-            probation_aliases = [
-                acc["alias"]
-                for acc in rt.db.list_accounts()
-                if acc.get("status") == "probation" and not rt.db.is_in_cooldown(acc)[0]
-            ]
-            if probation_aliases:
-                last_probation_run_monotonic = now_m
-                try:
-                    rt.jobs.submit(
-                        "verify-probation",
-                        "all",
-                        lambda ctx, aliases=probation_aliases: _execute_verify_probation_job(rt, aliases, ctx),
-                        initial_message=f"Пиковое окно OpenAI: контрольная Deep-проверка {len(probation_aliases)} акк. (probation)...",
-                        exclusive_target=True,
-                    )
-                except JobConflictError:
-                    pass
-                except Exception:
-                    pass
 
         # Periodic jail probe every N hours (persisted via latest DB probe event so restarts don't spam)
         if cfg.auto_jail_check_enabled:
@@ -1123,9 +1106,124 @@ def _create_account_record(
 def _compute_escalated_cooldown_hours(
     db: VaultDB,
     account_id: int,
-    base_hours: int = ESCALATION_COOLDOWN_STEPS_HOURS[0],
+    base_hours: int | None = None,
+    *,
+    steps: list[int] | tuple[int, ...] | None = None,
 ) -> int:
-    return compute_escalated_cooldown_hours(db, account_id, base_hours=base_hours)
+    return compute_escalated_cooldown_hours(db, account_id, base_hours=base_hours, steps=steps)
+
+
+def _has_fresh_access_token(acc: dict[str, Any], acc_path: Path, *, min_remaining_sec: int = 300) -> bool:
+    """Return True if account is not session_expired and has a locally stored unexpired access_token."""
+    if str(acc.get("status") or "") == "session_expired":
+        return False
+    auth_doc = load_codex_auth_file(acc_path)
+    if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+        return False
+    access_token = auth_doc["tokens"].get("access_token")
+    if not isinstance(access_token, str) or not access_token.strip():
+        return False
+    exp_dt = decode_jwt_exp(access_token)
+    if exp_dt is not None:
+        if exp_dt <= datetime.now(timezone.utc) + timedelta(seconds=min_remaining_sec):
+            return False
+    return True
+
+
+def _run_baseline_reference_checks(
+    rt: AppRuntime,
+    *,
+    exclude_alias: str,
+    model: str,
+    checker_fn: Any,
+    ctx: JobContext,
+    max_refs: int = 2,
+) -> list[dict[str, Any]]:
+    """Run 1 lightweight HTTP probe on up to 2 healthy non-post-jail pool accounts (1:1:1 proxies)."""
+    now_utc = datetime.now(timezone.utc)
+    proxies_by_id = {int(p["id"]): p for p in rt.db.list_proxies()}
+    candidates: list[tuple[tuple[float, float, str], dict[str, Any], dict[str, Any], dict[str, Any], Path]] = []
+
+    for other in rt.db.list_accounts():
+        other_alias = str(other["alias"])
+        if other_alias == exclude_alias:
+            continue
+        if str(other.get("status") or "") != "codex_ready":
+            continue
+        if int(other.get("post_jail") or 0):
+            continue
+        if rt.db.is_in_cooldown(other)[0]:
+            continue
+        pid = other.get("proxy_id")
+        if not pid:
+            continue
+        prow = proxies_by_id.get(int(pid))
+        if not prow or prow.get("verdict") in ("dead", "burned"):
+            continue
+        q5 = float(other.get("quota_5h_used_pct") or 0.0)
+        qw = float(other.get("quota_weekly_used_pct") or 0.0)
+        if q5 >= 90.0 or qw >= 95.0:
+            continue
+        ref_path = account_dir(rt.settings, other_alias)
+        auth_doc = load_codex_auth_file(ref_path)
+        if not auth_doc or not isinstance(auth_doc.get("tokens"), dict):
+            continue
+        toks = dict(auth_doc["tokens"])
+        access_tok = toks.get("access_token")
+        if not isinstance(access_tok, str) or not access_tok.strip():
+            continue
+        exp_dt = decode_jwt_exp(access_tok)
+        if exp_dt is not None and exp_dt <= now_utc + timedelta(seconds=60):
+            continue
+        candidates.append(((q5, qw, other_alias), other, prow, toks, ref_path))
+
+    candidates.sort(key=lambda item: item[0])
+    chosen = candidates[:max_refs]
+    if not chosen:
+        return []
+
+    ctx.set_progress(52, f"Сравнение с базлайном пула ({len(chosen)} здоровых акк.)...")
+    ref_results: list[dict[str, Any]] = []
+    for _, other, prow, toks, ref_path in chosen:
+        ref_alias = str(other["alias"])
+        try:
+            r_res = checker_fn(
+                toks,
+                prow["raw_url"],
+                probe_jail=True,
+                probe_via="http",
+                model=model,
+                reasoning="low",
+                probe_count=1,
+                account_dir=ref_path,
+                codex_cli_bin=rt.settings.codex_cli_bin,
+                proxy_timezone=prow.get("timezone"),
+            )
+            q_upd = _quota_updates_from_result(r_res)
+            if q_upd:
+                rt.db.update_account(ref_alias, **q_upd)
+            ref_results.append(
+                {
+                    "alias": ref_alias,
+                    "status": r_res.status,
+                    "jail_probe_status": r_res.jail_probe_status,
+                    "probe_latency_ms": r_res.probe_latency_ms,
+                    "probe_queue_waits_ms": list(getattr(r_res, "probe_queue_waits_ms", None) or []),
+                    "raw_error": r_res.raw_error,
+                }
+            )
+        except Exception as exc:
+            ref_results.append(
+                {
+                    "alias": ref_alias,
+                    "status": "error",
+                    "jail_probe_status": "error",
+                    "probe_latency_ms": None,
+                    "probe_queue_waits_ms": [],
+                    "raw_error": str(exc)[:200],
+                }
+            )
+    return ref_results
 
 
 def _execute_account_check_job(
@@ -1200,11 +1298,39 @@ def _execute_account_check_job(
     effective_retry_after = res.retry_after_sec
     diagnosis: str | None = None
     reserve_checks: list[dict[str, Any]] = []
+    baseline_checks: list[dict[str, Any]] = []
+    baseline_summary: dict[str, Any] | None = None
     swap_aliasmode_updated: bool | None = None
     swap_warning: str | None = None
 
-    if probe_jail and req.verify_reserve > 0 and (
-        res.status in ("jailed_403", "error") or res.jail_probe_status == "throttled_suspect"
+    has_capacity_or_throttle = (
+        res.status == "jailed_403"
+        or res.jail_probe_status == "throttled_suspect"
+        or is_capacity_overload_error(res.raw_error)
+    )
+    if probe_jail and has_capacity_or_throttle:
+        baseline_checks = _run_baseline_reference_checks(
+            rt,
+            exclude_alias=alias,
+            model=req.model,
+            checker_fn=checker_fn,
+            ctx=ctx,
+            max_refs=2,
+        )
+        baseline_summary = evaluate_baseline_comparison(res, baseline_checks)
+        if baseline_summary["verdict"] == "global_overload":
+            diagnosis = "openai_global_overload"
+            effective_status = "cooldown"
+            ctx.log(
+                f"Базлайн пула ({baseline_summary['overloaded_ref_count']}/{baseline_summary['ref_count']} "
+                f"здоровых акк. тоже перегружены): общий лаг OpenAI → пауза {GLOBAL_OVERLOAD_COOLDOWN_MINUTES} мин без джейла"
+            )
+
+    if (
+        probe_jail
+        and diagnosis != "openai_global_overload"
+        and req.verify_reserve > 0
+        and (res.status in ("jailed_403", "error") or res.jail_probe_status == "throttled_suspect")
     ):
         ctx.set_progress(65, "Проверка на резервном прокси (отделяем proxy_issue от джейла)...")
         latest_doc = load_codex_auth_file(acc_path)
@@ -1308,64 +1434,80 @@ def _execute_account_check_job(
                             exit_ip=new_prow.get("exit_ip"),
                             verdict=new_prow.get("verdict"),
                         )
-            elif any(c["status"] == "jailed_403" for c in reserve_checks) or (
-                throttled_reserve_hits
-                and (
-                    res.status == "jailed_403"
-                    or res.jail_probe_status == "throttled_suspect"
-                    or is_capacity_overload_error(res.raw_error)
-                )
-            ):
+            elif any(c["status"] == "jailed_403" for c in reserve_checks):
                 diagnosis = "account_capacity_jail"
                 effective_status = "jailed_403"
                 for c in reserve_checks:
                     if c.get("retry_after_sec") and not effective_retry_after:
                         effective_retry_after = c["retry_after_sec"]
+            elif throttled_reserve_hits and (
+                res.status == "jailed_403" or is_capacity_overload_error(res.raw_error)
+            ):
+                diagnosis = "account_capacity_jail"
+                effective_status = "jailed_403"
+            elif throttled_reserve_hits and res.jail_probe_status == "throttled_suspect":
+                if baseline_summary and baseline_summary["verdict"] == "mild_throttle":
+                    diagnosis = "throttled_mild"
+                    effective_status = "cooldown"
+                else:
+                    diagnosis = "account_capacity_jail"
+                    effective_status = "jailed_403"
             else:
                 diagnosis = "inconclusive_reserve_errors"
 
-    # If probes were heavily throttled (high server queue wait or >=5s on a fast proxy) and no reserve disproved it,
-    # treat it as capacity jail instead of leaving a broken account as codex_ready.
+    # Resolve throttled_suspect when no reserve proxy proved proxy_issue and OpenAI is not globally overloaded
     if (
         effective_status == "healthy"
         and res.jail_probe_status == "throttled_suspect"
         and diagnosis in (None, "no_free_reserve_proxies")
     ):
-        proxy_lat = proxy_row.get("openai_latency_ms")
-        qwaits = getattr(res, "probe_queue_waits_ms", None) or []
-        server_queue_throttled = any(q >= THROTTLE_QUEUE_WAIT_MS for q in qwaits)
-        if server_queue_throttled or (proxy_lat is not None and proxy_lat < 1500):
+        if baseline_summary and baseline_summary["verdict"] == "mild_throttle":
+            diagnosis = "throttled_mild"
+            effective_status = "cooldown"
+        elif baseline_summary and baseline_summary["verdict"] == "confirmed_jail":
             diagnosis = "account_capacity_jail"
             effective_status = "jailed_403"
         else:
-            diagnosis = "suspected_capacity_throttle"
+            proxy_lat = proxy_row.get("openai_latency_ms")
+            qwaits = getattr(res, "probe_queue_waits_ms", None) or []
+            server_queue_throttled = any(q >= THROTTLE_QUEUE_WAIT_MS for q in qwaits)
+            if server_queue_throttled or (proxy_lat is not None and proxy_lat < 1500):
+                diagnosis = "account_capacity_jail"
+                effective_status = "jailed_403"
+            else:
+                diagnosis = "throttled_mild"
+                effective_status = "cooldown"
 
-    # Off-peak trap protection: an account recovering from jail/cooldown that passes during off-peak
-    # hours (02:00-13:00 UTC) cannot be promoted to codex_ready until verified in peak hours.
+    # Peak window is recorded strictly as informational metadata (no off-peak probation blocking).
     peak_val = getattr(res, "peak_window", None)
     peak_now = peak_val if peak_val is not None else is_openai_peak_window()
-    if (
-        probe_jail
-        and effective_status == "healthy"
-        and res.jail_probe_status == "ok"
-        and not peak_now
-        and account_needs_peak_verification(rt.db, acc)
-    ):
-        effective_status = "probation"
-        diagnosis = "off_peak_probation"
 
+    cfg = rt.settings_store.load()
     applied_cooldown_hours: int | None = None
+    applied_cooldown_minutes: int | None = None
     if effective_status == "healthy":
         updates["status"] = "codex_ready"
         updates["cooldown_until"] = None
-    elif effective_status == "probation":
-        updates["status"] = "probation"
-        updates["cooldown_until"] = None
+    elif effective_status == "cooldown":
+        updates["status"] = "cooldown"
+        if diagnosis == "openai_global_overload":
+            applied_cooldown_minutes = GLOBAL_OVERLOAD_COOLDOWN_MINUTES
+            cd_seconds = GLOBAL_OVERLOAD_COOLDOWN_MINUTES * 60
+        else:
+            applied_cooldown_hours = MILD_THROTTLE_COOLDOWN_HOURS
+            cd_seconds = MILD_THROTTLE_COOLDOWN_HOURS * 3600
+        updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
     elif effective_status == "session_expired":
         updates["status"] = "session_expired"
     elif effective_status == "jailed_403":
         updates["status"] = "jailed_403"
-        escalated_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+        updates["post_jail"] = 1
+        updates["auto_switch_enabled"] = 0
+        escalated_hours = _compute_escalated_cooldown_hours(
+            rt.db,
+            acc["id"],
+            steps=cfg.jail_cooldown_steps_hours,
+        )
         cd_seconds = (
             escalated_hours * 3600
             if diagnosis == "account_capacity_jail"
@@ -1380,31 +1522,38 @@ def _execute_account_check_job(
     if updates:
         rt.db.update_account(alias, **updates)
 
-    probation_note = (
-        " → на проверке (off-peak, ждёт пик 16:00 МСК)"
-        if effective_status == "probation"
-        else ""
-    )
+    cooldown_note = ""
+    if applied_cooldown_minutes:
+        cooldown_note = f" → пауза {applied_cooldown_minutes}м (общий лаг OpenAI)"
+    elif applied_cooldown_hours:
+        cooldown_note = (
+            f" → пауза {applied_cooldown_hours}ч (мягкий троттлинг)"
+            if diagnosis == "throttled_mild"
+            else f" → отлёга {applied_cooldown_hours}ч"
+        )
+
     payload = strip_secrets(
         {
             **res.to_dict(),
-            "ok": effective_status in ("healthy", "probation"),
-            "status": "ok" if effective_status in ("healthy", "probation") else "error",
+            "ok": effective_status == "healthy",
+            "status": "ok" if effective_status == "healthy" else "error",
             "account": alias,
             "effective_status": effective_status,
             "peak_window": peak_now,
             "refreshed": refreshed,
             "diagnosis": diagnosis,
             "cooldown_hours": applied_cooldown_hours,
+            "cooldown_minutes": applied_cooldown_minutes,
             "reserve_checks": reserve_checks,
+            "baseline_checks": baseline_checks,
+            "baseline_summary": baseline_summary,
             "aliasmode_updated": swap_aliasmode_updated,
             "warning": swap_warning,
             "message": (
                 f"{alias}: {effective_status}, 5h={updates.get('quota_5h_used_pct', res.quota_5h_used_pct)}%, "
                 f"weekly={updates.get('quota_weekly_used_pct', res.quota_weekly_used_pct)}%, "
                 f"jail={res.jail_probe_status or '-'}"
-                + probation_note
-                + (f" → отлёга {applied_cooldown_hours}ч" if applied_cooldown_hours else "")
+                + cooldown_note
                 + (f" ({swap_warning})" if swap_warning else "")
             ),
         }
@@ -1418,6 +1567,8 @@ def _execute_account_check_job(
             "peak_window": peak_now,
             "diagnosis": diagnosis,
             "cooldown_hours": applied_cooldown_hours,
+            "cooldown_minutes": applied_cooldown_minutes,
+            "baseline_summary": baseline_summary,
             "aliasmode_updated": swap_aliasmode_updated,
             "warning": swap_warning,
         },
@@ -1466,20 +1617,24 @@ def _execute_account_warmup_job(
 
     updates = _quota_updates_from_result(res)
     warmup_effective_status = res.status
+    cfg = rt.settings_store.load()
     if res.status == "healthy" and res.jail_probe_status == "throttled_suspect":
         warmup_effective_status = "jailed_403"
         updates["status"] = "jailed_403"
-        cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+        updates["post_jail"] = 1
+        updates["auto_switch_enabled"] = 0
+        cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"], steps=cfg.jail_cooldown_steps_hours)
         updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=cd_hours)).isoformat()
     elif res.status == "healthy":
-        if acc.get("status") != "probation":
-            updates["status"] = "codex_ready"
+        updates["status"] = "codex_ready"
         updates["cooldown_until"] = None
     elif res.status == "session_expired":
         updates["status"] = "session_expired"
     elif res.status == "jailed_403":
         updates["status"] = "jailed_403"
-        cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+        updates["post_jail"] = 1
+        updates["auto_switch_enabled"] = 0
+        cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"], steps=cfg.jail_cooldown_steps_hours)
         cd_seconds = max(cd_hours * 3600, res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 0)
         updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_seconds)).isoformat()
 
@@ -1700,7 +1855,13 @@ def _execute_bulk_warmup_job(
                     eff_st = "jailed_403"
                     jailed_count += 1
                     updates["status"] = "jailed_403"
-                    cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+                    updates["post_jail"] = 1
+                    updates["auto_switch_enabled"] = 0
+                    cd_hours = _compute_escalated_cooldown_hours(
+                        rt.db,
+                        acc["id"],
+                        steps=rt.settings_store.load().jail_cooldown_steps_hours,
+                    )
                     updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(hours=cd_hours)).isoformat()
                     ctx.log(f"{alias}: троттлинг при прогреве ({res.probe_latency_ms}ms) — переведён в jail ({cd_hours}ч)")
                 elif res.status == "healthy":
@@ -1713,7 +1874,13 @@ def _execute_bulk_warmup_job(
                 elif res.status == "jailed_403":
                     jailed_count += 1
                     updates["status"] = "jailed_403"
-                    cd_hours = _compute_escalated_cooldown_hours(rt.db, acc["id"])
+                    updates["post_jail"] = 1
+                    updates["auto_switch_enabled"] = 0
+                    cd_hours = _compute_escalated_cooldown_hours(
+                        rt.db,
+                        acc["id"],
+                        steps=rt.settings_store.load().jail_cooldown_steps_hours,
+                    )
                     cd_sec = max(cd_hours * 3600, res.retry_after_sec if (res.retry_after_sec and res.retry_after_sec > 60) else 0)
                     updates["cooldown_until"] = (datetime.now(timezone.utc) + timedelta(seconds=cd_sec)).isoformat()
                     ctx.log(f"{alias}: jailed_403 ({res.raw_error}) — переведён в отлёгу {cd_hours}ч")
@@ -1839,7 +2006,7 @@ def _execute_bulk_jail_probe_job(
             return alias, {"ok": False, "effective_status": "error", "message": f"{type(exc).__name__}: {exc}"}
 
     healthy_count = 0
-    probation_count = 0
+    cooldown_count = 0
     jailed_count = 0
     expired_count = 0
     err_count = 0
@@ -1856,9 +2023,12 @@ def _execute_bulk_jail_probe_job(
             if eff == "healthy":
                 healthy_count += 1
                 ctx.log(f"{alias}: OK ({res.get('probe_latency_ms')}ms)")
-            elif eff == "probation":
-                probation_count += 1
-                ctx.log(f"{alias}: PROBATION ({res.get('probe_latency_ms')}ms — тихие часы, ждёт пик)")
+            elif eff == "cooldown":
+                cooldown_count += 1
+                cd_min = res.get("cooldown_minutes")
+                cd_h = res.get("cooldown_hours")
+                pause_lbl = f"{cd_min}м" if cd_min else (f"{cd_h}ч" if cd_h else "пауза")
+                ctx.log(f"{alias}: пауза {pause_lbl} ({res.get('diagnosis') or 'cooldown'})")
             elif eff == "jailed_403":
                 jailed_count += 1
                 cd_h = res.get("cooldown_hours") or ESCALATION_COOLDOWN_STEPS_HOURS[0]
@@ -1876,6 +2046,7 @@ def _execute_bulk_jail_probe_job(
                     "diagnosis": res.get("diagnosis"),
                     "probe_latency_ms": res.get("probe_latency_ms"),
                     "cooldown_hours": res.get("cooldown_hours"),
+                    "cooldown_minutes": res.get("cooldown_minutes"),
                 }
             )
             pct = int((done / total) * 90) + 5
@@ -1883,8 +2054,8 @@ def _execute_bulk_jail_probe_job(
 
     rt.jobs.broadcast("overview_changed", {"action": "probe-jail-all", "jailed": jailed_count})
     parts = [f"Живых: {healthy_count}/{total}"]
-    if probation_count:
-        parts.append(f"ждут пик: {probation_count}")
+    if cooldown_count:
+        parts.append(f"пауза: {cooldown_count}")
     if jailed_count:
         parts.append(f"в Jail: {jailed_count}")
     if expired_count:
@@ -1900,7 +2071,7 @@ def _execute_bulk_jail_probe_job(
         "status": "ok",
         "total": total,
         "healthy": healthy_count,
-        "probation": probation_count,
+        "cooldown": cooldown_count,
         "jailed": jailed_count,
         "expired": expired_count,
         "errors": err_count,
@@ -1983,6 +2154,41 @@ def _execute_browser_action_job(
     cfg = rt.settings_store.load()
     headless = False if action == "open" else (cfg.headless_default if req.headless is None else bool(req.headless))
     acc_path = account_dir(rt.settings, alias)
+
+    # Smart recover: if access_token is still fresh, skip opening AliasMode / OAuth login
+    # and run the jail probe directly. Only fall back to browser OAuth if token is rejected (401).
+    if action == "recover" and _has_fresh_access_token(acc, acc_path):
+        if acc.get("cooldown_until"):
+            rt.db.update_account(alias, cooldown_until=None)
+        ctx.set_progress(35, f"Токен {alias} активен — проверка Jail без открытия браузера...")
+        check_req = AccountActionRequest(
+            force=True,
+            probe_count=req.probe_count,
+            reasoning=req.reasoning,
+            verify_reserve=req.verify_reserve,
+            auto_swap_proxy=req.auto_swap_proxy,
+            via=req.via,
+            model=req.model,
+        )
+        check_out = _execute_account_check_job(rt, alias, check_req, probe_jail=True, ctx=ctx)
+        if check_out.get("effective_status") != "session_expired":
+            rt.db.log_event(
+                acc["id"],
+                "recover",
+                "ok" if check_out.get("ok") else str(check_out.get("effective_status") or "error"),
+                {
+                    "effective_status": check_out.get("effective_status"),
+                    "jail_probe_status": check_out.get("jail_probe_status"),
+                    "cooldown_hours": check_out.get("cooldown_hours"),
+                    "cooldown_minutes": check_out.get("cooldown_minutes"),
+                    "skipped_browser": True,
+                    "message": check_out.get("message"),
+                },
+            )
+            rt.jobs.broadcast("overview_changed", {"alias": alias, "action": action})
+            return {**check_out, "skipped_browser": True}
+        ctx.log(f"{alias}: токен отклонён сервером (401) — запускаю браузер для релогина + OAuth...")
+        acc = rt.db.get_account(alias) or acc
 
     def _run_core() -> dict[str, Any]:
         nonlocal profile_id
@@ -2084,7 +2290,7 @@ def _execute_browser_action_job(
                 return strip_secrets(res.to_dict())
 
             # Never promote to codex_ready before Deep Probe confirms no jail!
-            upd: dict[str, Any] = {"status": "probation", "cooldown_until": None}
+            upd: dict[str, Any] = {"cooldown_until": None}
             if res.data.get("token_expires_at"):
                 upd["token_expires_at"] = res.data["token_expires_at"]
             if res.data.get("phone"):
@@ -2252,11 +2458,14 @@ def _execute_bulk_recover_job(
         if in_cd:
             skipped_active_cooldown += 1
             continue
-        cooldown_expired = bool(acc.get("cooldown_until")) and status in ("cooldown", "jailed_403", "session_expired")
+        cooldown_expired = status in ("cooldown", "jailed_403", "probation") or (
+            bool(acc.get("cooldown_until")) and status == "session_expired"
+        )
         is_session_expired = req.include_session_expired and status == "session_expired"
         if not (cooldown_expired or is_session_expired):
             continue
-        if not acc.get("password"):
+        acc_path = account_dir(rt.settings, acc["alias"])
+        if not acc.get("password") and not _has_fresh_access_token(acc, acc_path):
             skipped_no_password += 1
             continue
         targets.append(acc)
@@ -2674,6 +2883,8 @@ def create_app(
             updates["notes"] = val or None
         if "auto_switch_enabled" in req.model_fields_set and req.auto_switch_enabled is not None:
             updates["auto_switch_enabled"] = 1 if req.auto_switch_enabled else 0
+        if "post_jail" in req.model_fields_set and req.post_jail is not None:
+            updates["post_jail"] = 1 if req.post_jail else 0
 
         if updates:
             rt.db.update_account(alias, **updates)
@@ -2691,7 +2902,11 @@ def create_app(
 
     @app.post("/api/accounts/auto-switch-pool")
     def api_set_auto_switch_pool(req: AutoSwitchPoolRequest) -> dict[str, Any]:
-        updated = rt.db.set_auto_switch_pool(enabled=req.enabled, aliases=req.aliases)
+        updated = rt.db.set_auto_switch_pool(
+            enabled=req.enabled,
+            aliases=req.aliases,
+            include_post_jail=req.include_post_jail,
+        )
         rt.jobs.broadcast(
             "overview_changed",
             {"action": "auto_switch_pool", "enabled": req.enabled, "updated": updated},

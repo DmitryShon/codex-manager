@@ -547,6 +547,7 @@ class CandidateAccount:
     quota_5h: float
     quota_weekly: float
     is_active: bool
+    post_jail: bool = False
 
 
 def _extract_error_from_json_bytes(raw: bytes) -> tuple[str, str]:
@@ -741,6 +742,7 @@ class CodexGatewayEngine:
             quota_5h=q5h,
             quota_weekly=qwk,
             is_active=(alias == active_alias),
+            post_jail=bool(int(acc.get("post_jail") or 0)),
         )
 
     def _find_service_candidate(
@@ -832,11 +834,16 @@ class CodexGatewayEngine:
         if not viable:
             return None
 
+        # Post-jail ("fragile") accounts are strictly 2nd priority: only picked when no healthy
+        # non-post-jail account remains below the failover threshold.
+        primary = [c for c in viable if not c.post_jail]
+        tier = primary if primary else viable
+
         if is_new_chat:
-            fresh = [c for c in viable if max(c.quota_5h, c.quota_weekly) < new_thresh]
-            pool = fresh if fresh else viable
+            fresh = [c for c in tier if max(c.quota_5h, c.quota_weekly) < new_thresh]
+            pool = fresh if fresh else tier
         else:
-            pool = viable
+            pool = tier
 
         # Prefer lowest 5h usage, then lowest weekly usage, then active account, then alias
         pool.sort(key=lambda c: (c.quota_5h, c.quota_weekly, 0 if c.is_active else 1, c.alias))
@@ -934,10 +941,21 @@ class CodexGatewayEngine:
     ) -> None:
         if kind == "jail":
             self._inc("circuit_breaks", 1)
-            cd_hours = compute_escalated_cooldown_hours(self.db, cand.account_id_db)
+            cfg = self.settings_store.load()
+            cd_hours = compute_escalated_cooldown_hours(
+                self.db,
+                cand.account_id_db,
+                steps=cfg.jail_cooldown_steps_hours,
+            )
             cd_sec = max(cd_hours * 3600, retry_after_sec if (retry_after_sec and retry_after_sec > 60) else 0)
             cd_until = (datetime.now(timezone.utc) + timedelta(seconds=cd_sec)).isoformat()
-            self.db.update_account(cand.alias, status="jailed_403", cooldown_until=cd_until)
+            self.db.update_account(
+                cand.alias,
+                status="jailed_403",
+                cooldown_until=cd_until,
+                post_jail=1,
+                auto_switch_enabled=0,
+            )
             self.db.log_event(
                 cand.account_id_db,
                 "gateway_circuit_breaker",

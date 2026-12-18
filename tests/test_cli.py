@@ -269,7 +269,7 @@ def test_cli_review_fixes_cooldown_24h_and_clear_on_healthy_and_swap_warning(tmp
     b = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
     save_codex_auth_files(account_dir(settings, "acc01"), {"access_token": f"h.{b}.s", "refresh_token": "rt", "account_id": "acct_1"})
 
-    # 1) Confirmed account_capacity_jail must set full ~24h cooldown (not 360s retry-after!)
+    # 1) Confirmed account_capacity_jail must set full first-step cooldown (~12h, not 360s retry-after!)
     monkeypatch.setattr(
         cli_mod,
         "check_account_http",
@@ -280,7 +280,9 @@ def test_cli_review_fixes_cooldown_24h_and_clear_on_healthy_and_swap_warning(tmp
     acc_after_jail = db.get_account("acc01")
     cd_dt = datetime.fromisoformat(acc_after_jail["cooldown_until"])
     remaining_hours = (cd_dt - datetime.now(timezone.utc)).total_seconds() / 3600.0
-    assert remaining_hours > 23.5
+    assert remaining_hours > 11.5
+    assert int(acc_after_jail["post_jail"]) == 1
+    assert int(acc_after_jail["auto_switch_enabled"]) == 0
 
     # 2) Subsequent acc check --force returning healthy must CLEAR cooldown_until!
     monkeypatch.setattr(

@@ -92,6 +92,7 @@ def test_backup_roundtrip_exports_everything_and_resets_aliasmode_profiles(tmp_p
         plan_type="plus",
         quota_5h_used_pct=12.5,
         quota_weekly_used_pct=40.0,
+        post_jail=1,
     )
     src_db.record_credential_backup(acc_id, "password", "old_pw0")
     src_db.add_blacklist("dead@example.com", "account_deactivated")
@@ -158,6 +159,7 @@ def test_backup_roundtrip_exports_everything_and_resets_aliasmode_profiles(tmp_p
     # Verify restored DB state
     dst_acc = dst_db.get_account("acc01")
     assert dst_acc is not None
+    assert int(dst_acc["post_jail"]) == 1
     assert dst_acc["email"] == "acc01@example.com"
     assert dst_acc["password"] == "pw1"
     assert dst_acc["totp_secret"] == "JBSWY3DPEHPK3PXP"

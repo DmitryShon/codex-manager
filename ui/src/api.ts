@@ -106,6 +106,7 @@ export const api = {
       purchase_info?: string | null;
       notes?: string | null;
       auto_switch_enabled?: boolean;
+      post_jail?: boolean;
     }
   ): Promise<{
     ok: boolean;
@@ -121,6 +122,7 @@ export const api = {
   setAutoSwitchPool(payload: {
     enabled: boolean;
     aliases?: string[] | null;
+    include_post_jail?: boolean;
   }): Promise<{
     ok: boolean;
     enabled: boolean;
