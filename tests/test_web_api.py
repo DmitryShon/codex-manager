@@ -1058,11 +1058,26 @@ def test_web_api_off_peak_clean_probe_promotes_immediately_and_preserves_post_ja
         assert int(acc02["post_jail"]) == 1
         assert int(acc02["auto_switch_enabled"]) == 0
 
-        # 2. Bulk auto-switch enable skips post_jail accounts by default
+        # 2. Bulk auto-switch enable skips post_jail AND jailed_403 / deactivated accounts by default
+        db.update_account("acc01", auto_switch_enabled=0)
         pool_res = client.post("/api/accounts/auto-switch-pool", json={"enabled": True}).json()
         assert pool_res["ok"] is True
         assert int(db.get_account("acc01")["auto_switch_enabled"]) == 1
         assert int(db.get_account("acc02")["auto_switch_enabled"]) == 0
+
+        # Even if a legacy jailed_403 account has post_jail=0, bulk enable MUST skip it
+        db.update_account("acc02", status="jailed_403", post_jail=0, auto_switch_enabled=0)
+        pool_res2 = client.post("/api/accounts/auto-switch-pool", json={"enabled": True}).json()
+        assert pool_res2["ok"] is True
+        assert int(db.get_account("acc02")["auto_switch_enabled"]) == 0
+
+        # Legacy jailed_403 backfill on init_schema marks post_jail=1 and disables auto_switch_enabled
+        db.update_account("acc02", status="jailed_403", post_jail=0, auto_switch_enabled=1)
+        db.init_schema()
+        migrated = db.get_account("acc02")
+        assert migrated is not None
+        assert int(migrated["post_jail"]) == 1
+        assert int(migrated["auto_switch_enabled"]) == 0
 
         # 3. User can manually clear post_jail via PATCH /api/accounts/{alias}
         patch_res = client.patch("/api/accounts/acc02", json={"post_jail": False}).json()

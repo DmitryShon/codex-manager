@@ -237,8 +237,18 @@ def run_bind_passkey_flow(
     cdp = None
     auth_id: str | None = None
     saved_creds: list[dict[str, Any]] | None = None
+    captured_events: list[dict[str, Any]] = []
+
+    def _on_added(evt: Any) -> None:
+        cred = evt.get("credential") if isinstance(evt, dict) else None
+        if isinstance(cred, dict) and cred.get("credentialId"):
+            captured_events.append(cred)
+            save_passkey_bundle(account_path, existing_creds + captured_events)
+
     try:
         cdp, auth_id = attach_virtual_authenticator(page, existing_bundle)
+        if hasattr(cdp, "on"):
+            cdp.on("WebAuthn.credentialAdded", _on_added)
 
         add_btn = find_first_visible(page, ADD_PASSKEY_BUTTON_SELECTORS, timeout_ms=6000)
         if add_btn is None:
@@ -299,29 +309,36 @@ def run_bind_passkey_flow(
             detach_virtual_authenticator(cdp, auth_id)
             cdp, auth_id = attach_virtual_authenticator(page, existing_bundle)
 
-            captured_events: list[dict[str, Any]] = []
-
-            def _on_added(evt: Any) -> None:
-                cred = evt.get("credential") if isinstance(evt, dict) else None
-                if isinstance(cred, dict) and cred.get("credentialId"):
-                    captured_events.append(cred)
-                    save_passkey_bundle(account_path, existing_creds + captured_events)
-
             if hasattr(cdp, "on"):
                 cdp.on("WebAuthn.credentialAdded", _on_added)
 
             if stepup == "passkey_enroll":
                 enroll_btn = find_first_visible(page, ['button[type="button"]', 'button'], timeout_ms=5000)
                 if enroll_btn is not None:
-                    enroll_btn.click()
-                    page.wait_for_timeout(3000)
+                    is_busy = (enroll_btn.get_attribute("aria-disabled") or "").lower() == "true" or (
+                        "busy" in (enroll_btn.get_attribute("data-dd-action-name") or "").lower()
+                    )
+                    if is_busy:
+                        # Page already started WebAuthn before virtual authenticator re-attached;
+                        # reload on the same origin so navigator.credentials.create uses the virtual authenticator.
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                        page.wait_for_timeout(2500)
+                        enroll_btn = find_first_visible(page, ['button[type="button"]', 'button'], timeout_ms=4000)
+                    if enroll_btn is not None:
+                        still_busy = (enroll_btn.get_attribute("aria-disabled") or "").lower() == "true" or (
+                            "busy" in (enroll_btn.get_attribute("data-dd-action-name") or "").lower()
+                        )
+                        if not still_busy:
+                            try:
+                                enroll_btn.click(timeout=5000)
+                                page.wait_for_timeout(3000)
+                            except Exception:
+                                pass
             else:
                 add_btn2 = find_first_visible(page, ADD_PASSKEY_BUTTON_SELECTORS, timeout_ms=4000)
                 if add_btn2 is not None:
                     add_btn2.click()
                     page.wait_for_timeout(2500)
-        else:
-            captured_events = []
 
         # Poll up to 15s for WebAuthn credential creation, handling optional confirmation/name dialog
         deadline = time.monotonic() + 15.0

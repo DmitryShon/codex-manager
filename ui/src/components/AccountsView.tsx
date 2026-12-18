@@ -304,6 +304,12 @@ export function AccountsView({
   const activeAccount = accounts.find((a) => a.is_active) ?? null;
   const readyCount = accounts.filter((a) => a.status === 'codex_ready').length;
   const poolSelectedCount = accounts.filter((a) => a.auto_switch_enabled !== false).length;
+  const poolEligibleAccounts = accounts.filter(
+    (a) => !a.post_jail && a.status !== 'jailed_403' && a.status !== 'deactivated'
+  );
+  const poolEligibleSelectedCount = poolEligibleAccounts.filter(
+    (a) => a.auto_switch_enabled !== false
+  ).length;
   const poolReadyCount = accounts.filter(
     (a) => a.status === 'codex_ready' && a.auto_switch_enabled !== false
   ).length;
@@ -580,9 +586,13 @@ export function AccountsView({
               <span className="w-px h-3 bg-white/[0.08]" />
               <button
                 type="button"
-                disabled={poolBulkBusy || poolSelectedCount === accounts.length}
+                disabled={
+                  poolBulkBusy ||
+                  poolEligibleAccounts.length === 0 ||
+                  poolEligibleSelectedCount === poolEligibleAccounts.length
+                }
                 onClick={() => onSetAutoSwitchPool(true)}
-                title="Включить все здоровые аккаунты в авто-пул (аккаунты с меткой «После джейла» пропускаются и включаются вручную)"
+                title="Включить все здоровые аккаунты в авто-пул (аккаунты в Jail, удалённые и с меткой «После джейла» пропускаются и включаются вручную)"
                 className="text-[10.5px] text-[#8aa8c9] hover:text-[#e6e8ec] disabled:opacity-35 transition-colors"
               >
                 Все

@@ -704,7 +704,9 @@ export function App() {
           return {
             ...prev,
             accounts: prev.accounts.map((a) =>
-              enabled && a.post_jail ? a : { ...a, auto_switch_enabled: enabled }
+              enabled && (a.post_jail || a.status === 'jailed_403' || a.status === 'deactivated')
+                ? a
+                : { ...a, auto_switch_enabled: enabled }
             ),
             gateway: res.gateway !== undefined ? res.gateway : prev.gateway,
           };
@@ -714,7 +716,7 @@ export function App() {
           enabled
             ? 'Здоровые аккаунты добавлены в авто-пул'
             : 'Все аккаунты сняты с авто-пула',
-          enabled ? 'Аккаунты с меткой «После джейла» не включены автоматически' : undefined
+          enabled ? 'Аккаунты в Jail, удалённые и с меткой «После джейла» пропущены' : undefined
         );
       } catch (err) {
         notify(

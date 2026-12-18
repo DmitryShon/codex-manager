@@ -167,6 +167,16 @@ class VaultDB:
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE accounts ADD COLUMN {col_name} {col_type}")
+            # Backfill legacy jailed accounts (created before post_jail existed):
+            # mark them post_jail=1 and remove them from the auto-switch pool by default.
+            conn.execute(
+                """
+                UPDATE accounts
+                SET post_jail = 1, auto_switch_enabled = 0, updated_at = ?
+                WHERE status = 'jailed_403' AND COALESCE(post_jail, 0) = 0
+                """,
+                (utc_now_iso(),),
+            )
         if self.db_path.exists():
             os.chmod(self.db_path, 0o600)
 
@@ -436,7 +446,12 @@ class VaultDB:
                 )
             elif enabled and not include_post_jail:
                 cur = conn.execute(
-                    "UPDATE accounts SET auto_switch_enabled = ?, updated_at = ? WHERE COALESCE(post_jail, 0) = 0",
+                    """
+                    UPDATE accounts
+                    SET auto_switch_enabled = ?, updated_at = ?
+                    WHERE COALESCE(post_jail, 0) = 0
+                      AND COALESCE(status, '') NOT IN ('jailed_403', 'deactivated')
+                    """,
                     (val, now),
                 )
             else:

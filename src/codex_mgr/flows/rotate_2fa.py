@@ -56,6 +56,15 @@ MFA_ENABLE_SELECTORS = [
 ]
 
 MANUAL_SECRET_TOGGLE_SELECTORS = [
+    '[role="dialog"] button:has-text("Sleutel")',
+    '[role="dialog"] button:has-text("Key")',
+    '[role="dialog"] button:has-text("Schlüssel")',
+    '[role="dialog"] button:has-text("Clé")',
+    '[role="dialog"] button:has-text("Klucz")',
+    '[role="dialog"] button:has-text("Clave")',
+    '[role="dialog"] button:has-text("Chiave")',
+    '[role="dialog"] button:has-text("Ключ")',
+    '[role="dialog"] [role="tab"]',
     'xpath=//*[@role="dialog" or @role="alertdialog"]//form//button[@type="button" and following::input[@autocomplete="one-time-code" or @inputmode="numeric"]]',
     'button:has-text("Trouble scanning")',
     'button:has-text("Can\'t scan")',
@@ -70,13 +79,29 @@ OTP_INPUT_SELECTORS = [
     'input[placeholder*="code" i]',
 ]
 
+INTRO_CONTINUE_SELECTORS = [
+    '[role="dialog"] button:has-text("Continue")',
+    '[role="dialog"] button:has-text("Doorgaan")',
+    '[role="dialog"] button:has-text("Weiter")',
+    '[role="dialog"] button:has-text("Continuer")',
+    '[role="dialog"] button:has-text("Kontynuuj")',
+    '[role="dialog"] button:has-text("Продолжить")',
+    '[role="dialog"] button:has-text("Continuar")',
+    '[role="dialog"] button:has-text("Continua")',
+]
+
 CONFIRM_BUTTON_SELECTORS = [
     '[role="dialog"] button[type="submit"]',
     '[role="alertdialog"] button[type="submit"]',
     'button[type="submit"]',
     'button:has-text("Continue")',
+    'button:has-text("Doorgaan")',
     'button:has-text("Verify")',
+    'button:has-text("Verifiëren")',
     'button:has-text("Confirm")',
+    'button:has-text("Bevestigen")',
+    'button:has-text("Weiter")',
+    'button:has-text("Продолжить")',
 ]
 
 BASE32_RE = re.compile(r"\b([A-Z2-7]{16,64})\b")
@@ -391,6 +416,13 @@ def _run_rotate_2fa_flow_inner(
             message="Обнаружена CAPTCHA при настройке новой 2FA.",
         )
 
+    # OpenAI may show an intermediate "Set up an authenticator app" intro modal (Apple Passwords / Google / Microsoft + Continue)
+    if find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=800) is None:
+        intro_continue = find_first_visible(page, INTRO_CONTINUE_SELECTORS, timeout_ms=2500)
+        if intro_continue is not None:
+            intro_continue.click()
+            page.wait_for_timeout(1500)
+
     toggle_manual = find_first_visible(page, MANUAL_SECRET_TOGGLE_SELECTORS, timeout_ms=3000)
     if toggle_manual is not None:
         toggle_manual.click()
@@ -407,7 +439,14 @@ def _run_rotate_2fa_flow_inner(
             screenshot_name="rotate_2fa_no_secret",
         )
 
-    otp_input2 = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=5000)
+    otp_input2 = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=2000)
+    if otp_input2 is None:
+        # New 3-step OpenAI modal: after viewing Key/QR, click Continue/Doorgaan to reach the 6-digit code input
+        next_step = find_first_visible(page, INTRO_CONTINUE_SELECTORS, timeout_ms=2500)
+        if next_step is not None:
+            next_step.click()
+            page.wait_for_timeout(1500)
+        otp_input2 = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=5000)
     if otp_input2 is None:
         return make_needs_agent(
             alias,
