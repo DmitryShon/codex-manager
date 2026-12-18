@@ -122,16 +122,28 @@ def test_codex_config_apply_backup_and_clean_revert(tmp_path):
     # Root keys must appear before [mcp_servers.mytool] and must NOT override chatgpt_base_url
     assert "chatgpt_base_url" not in applied_text
     assert applied_text.index('model_provider = "codex_mgr"') < applied_text.index("[mcp_servers.mytool]")
+    assert 'openai_base_url = "http://127.0.0.1:18089/backend-api/codex"' in applied_text
+    assert applied_text.index('openai_base_url = "http://127.0.0.1:18089/backend-api/codex"') < applied_text.index("[mcp_servers.mytool]")
     assert "[model_providers.codex_mgr]" in applied_text
     assert '# [codex-mgr-orig] model_provider = "openai"' in applied_text
     assert stat.S_IMODE(os.stat(codex_dir / "config.toml.codex-mgr.bak").st_mode) == 0o600
+    assert st["needs_upgrade"] is False
+
+    # Legacy v2.7.2-v2.9.2 config without openai_base_url must be flagged as needs_upgrade=True
+    legacy_text = applied_text.replace('openai_base_url = "http://127.0.0.1:18089/backend-api/codex"\n', "")
+    (codex_dir / "config.toml").write_text(legacy_text, encoding="utf-8")
+    assert inspect_codex_gateway_config(codex_dir)["needs_upgrade"] is True
+    apply_gateway_to_codex_config(18089, codex_dir=codex_dir)
+    assert inspect_codex_gateway_config(codex_dir)["needs_upgrade"] is False
 
     # User edits another table while gateway is active — revert must keep user edit & restore original provider
+    applied_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
     (codex_dir / "config.toml").write_text(applied_text + "\n[user_custom]\nfoo = 1\n", encoding="utf-8")
     rev = revert_gateway_from_codex_config(codex_dir=codex_dir)
     assert rev["applied"] is False
     reverted_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
     assert 'model_provider = "openai"' in reverted_text
+    assert "openai_base_url" not in reverted_text
     assert "codex_mgr" not in reverted_text
     assert "[mcp_servers.mytool]" in reverted_text
     assert "[user_custom]" in reverted_text
@@ -715,6 +727,142 @@ def test_gateway_masks_exhausted_response_quota_headers_when_pool_has_spare(tmp_
     assert db.get_account("acc01")["quota_5h_used_pct"] == 100.0
     # Client receives masked pool quota (acc02's 20%) so ChatGPT.app does NOT lock input
     assert int(float(r.headers["x-codex-primary-used-percent"])) == 20
+
+
+def test_gateway_websocket_bridge_routes_old_openai_threads_with_failover_and_incremental_input(tmp_path: Path) -> None:
+    """Old Codex threads (provider=openai) connect via WebSocket to /backend-api/codex/responses."""
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    # acc01 is window account (0%), acc02 is non-window (20%) -> WS MUST prefer acc02!
+    db.update_account("acc01", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0)
+    db.update_account("acc02", quota_5h_used_pct=20.0, quota_weekly_used_pct=10.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    store.update(active_alias="acc01")
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    upstream_calls: list[dict[str, Any]] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        parsed = json.loads(body.decode("utf-8")) if body else None
+        upstream_calls.append({"method": method, "url": url, "proxy": proxy_url, "headers": headers, "body": parsed})
+        # First turn on acc02 -> 200 OK SSE + live quota header update
+        if len(upstream_calls) == 1:
+            async def _gen1():
+                yield b'data: {"type":"response.created","response":{"id":"resp_a"}}\n\n'
+                yield b'data: {"type":"response.output_text.delta","delta":"hello ws"}\n\n'
+                yield b'data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello ws"}]}}\n\n'
+                yield b'data: {"type":"response.completed","response":{"id":"resp_a","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello ws"}]}]}}\n\n'
+
+            return UpstreamResponse(
+                status_code=200,
+                headers={
+                    "content-type": "text/event-stream",
+                    "x-codex-primary-used-percent": "25",
+                    "x-codex-secondary-used-percent": "12",
+                },
+                chunks=_gen1(),
+            )
+        # Second turn: acc02 hits 429 -> must failover seamlessly to acc01 (window reserve < 85%)
+        if len(upstream_calls) == 2:
+            return _make_upstream_resp(
+                429,
+                [b'{"error":{"code":"usage_limit_reached","message":"5h limit"}}'],
+                content_type="application/json",
+            )
+
+        async def _gen3():
+            yield b'data: {"type":"response.created","response":{"id":"resp_b"}}\n\n'
+            yield b'data: {"type":"response.output_text.delta","delta":"rescued ws"}\n\n'
+            yield b'data: {"type":"response.completed","response":{"id":"resp_b","output":[]}}\n\n'
+
+        return UpstreamResponse(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            chunks=_gen3(),
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    ws_headers = {
+        "session-id": "old-thread-1",
+        "thread-id": "old-thread-1",
+        "openai-beta": "responses_websockets=2026-02-06",
+    }
+
+    with client.websocket_connect("/backend-api/codex/responses", headers=ws_headers) as ws:
+        # 1. Prewarm (generate: false) must be answered locally with 0 upstream calls
+        ws.send_json(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "generate": False,
+                "input": [{"type": "message", "role": "developer", "content": "sys"}],
+            }
+        )
+        ev_pw1 = ws.receive_json()
+        ev_pw2 = ws.receive_json()
+        assert ev_pw1["type"] == "response.created"
+        assert ev_pw2["type"] == "response.completed"
+        prewarm_id = ev_pw2["response"]["id"]
+        assert len(upstream_calls) == 0
+
+        # 2. First real turn referencing prewarm_id (incremental input) -> stitched with sys + user
+        ws.send_json(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "previous_response_id": prewarm_id,
+                "input": [{"type": "message", "role": "user", "content": "first"}],
+                "client_metadata": {
+                    "x-codex-turn-metadata": json.dumps({"installation_id": "orig-inst", "session_id": "old-thread-1"}),
+                },
+            }
+        )
+        evs_t1 = []
+        while True:
+            e = ws.receive_json()
+            evs_t1.append(e)
+            if e.get("type") in ("response.completed", "response.failed", "error"):
+                break
+        assert any(e.get("delta") == "hello ws" for e in evs_t1)
+        assert len(upstream_calls) == 1
+        assert upstream_calls[0]["proxy"] == "http://u2:pw2@10.0.0.2:8002"
+        assert "type" not in upstream_calls[0]["body"]
+        assert "client_metadata" not in upstream_calls[0]["body"]
+        assert "previous_response_id" not in upstream_calls[0]["body"]
+        assert len(upstream_calls[0]["body"]["input"]) == 2
+        assert "openai-beta" not in {k.lower() for k in upstream_calls[0]["headers"]}
+        assert json.loads(upstream_calls[0]["headers"]["x-codex-turn-metadata"])["installation_id"] == "inst-uuid-acc02"
+        assert db.get_account("acc02")["quota_5h_used_pct"] == 25.0
+
+        # 3. Second turn with previous_response_id=resp_a -> acc02 gets 429 -> seamless failover to acc01!
+        ws.send_json(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "previous_response_id": "resp_a",
+                "input": [{"type": "message", "role": "user", "content": "second"}],
+            }
+        )
+        evs_t2 = []
+        while True:
+            e = ws.receive_json()
+            evs_t2.append(e)
+            if e.get("type") in ("response.completed", "response.failed", "error"):
+                break
+        assert any(e.get("delta") == "rescued ws" for e in evs_t2)
+        assert len(upstream_calls) == 3
+        assert upstream_calls[2]["proxy"] == "http://u1:pw1@10.0.0.1:8001"
+        # Full stitched context: developer + user("first") + assistant("hello ws") + user("second")
+        assert len(upstream_calls[2]["body"]["input"]) == 4
+
+    st = engine.status()
+    assert st["stats"]["responses_requests"] == 2
+    assert st["stats"]["failovers"] == 1
+    assert st["recent_requests"][0]["kind"] == "responses_ws"
+
 
 
 

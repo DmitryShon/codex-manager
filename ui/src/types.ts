@@ -146,6 +146,16 @@ export interface GatewayFailoverItem {
   chat_key: string;
 }
 
+export interface GatewayRequestTraceItem {
+  timestamp: string;
+  method: string;
+  path: string;
+  alias: string | null;
+  status: number;
+  latency_ms: number;
+  kind: string;
+}
+
 export interface GatewayWindowAccountInfo {
   alias: string;
   status: string | null;
@@ -176,6 +186,7 @@ export interface GatewayStatus {
   temp_blocked_aliases: string[];
   sticky_sessions: GatewayStickySession[];
   recent_failovers: GatewayFailoverItem[];
+  recent_requests?: GatewayRequestTraceItem[];
   stats: Record<string, number>;
   codex_config: GatewayCodexConfigStatus;
 }

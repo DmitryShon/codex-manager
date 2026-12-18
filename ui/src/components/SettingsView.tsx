@@ -448,7 +448,7 @@ export function SettingsView({
           </div>
 
           <div className="flex items-center gap-2">
-            {gateway?.codex_config?.applied || gateway?.running ? (
+            {gateway?.codex_config?.applied ? (
               <button
                 type="button"
                 disabled={gwBusy}
@@ -465,7 +465,13 @@ export function SettingsView({
                 className="h-8 px-3.5 rounded-lg bg-[#22c58b]/15 hover:bg-[#22c58b]/25 border border-[#22c58b]/35 text-[12px] font-medium text-[#34d399] flex items-center gap-1.5 disabled:opacity-40 transition-colors"
               >
                 <ArrowRightLeft className="w-3.5 h-3.5" />
-                <span>{gwBusy ? 'Подключаю...' : 'Включить и подключить к Codex'}</span>
+                <span>
+                  {gwBusy
+                    ? 'Подключаю...'
+                    : gateway?.running
+                      ? 'Подключить к config.toml'
+                      : 'Включить и подключить к Codex'}
+                </span>
               </button>
             )}
           </div>
@@ -668,6 +674,56 @@ export function SettingsView({
                     </span>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {gateway?.recent_requests && gateway.recent_requests.length > 0 && (
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] p-3 space-y-1.5">
+              <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#7c8594]">
+                Последние запросы через Диспетчер
+              </div>
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                {gateway.recent_requests.slice(0, 6).map((req, idx) => {
+                  const isModel = req.kind.startsWith('responses');
+                  const tag =
+                    req.kind === 'responses_ws'
+                      ? 'WS'
+                      : req.kind === 'responses_sse'
+                        ? 'SSE'
+                        : req.kind === 'responses_json'
+                          ? 'HTTP'
+                          : req.kind;
+                  return (
+                    <div
+                      key={`${req.timestamp}-${idx}`}
+                      className="flex items-center justify-between gap-2 text-[11px] font-mono-num"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[10px] border ${
+                            isModel
+                              ? 'bg-[#22c58b]/12 text-[#34d399] border-[#22c58b]/25'
+                              : 'bg-white/[0.04] text-[#8a93a2] border-white/[0.08]'
+                          }`}
+                        >
+                          {tag}
+                        </span>
+                        <span className={isModel ? 'text-[#edf0f4] font-medium' : 'text-[#9aa3b2]'}>
+                          {req.alias ?? '—'}
+                        </span>
+                        <span className="text-[#626b7a] truncate">{req.path}</span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className={req.status < 400 ? 'text-[#34d399]' : 'text-[#f07575]'}>
+                          {req.status}
+                        </span>
+                        <span className="text-[#7c8594]">{req.latency_ms}ms</span>
+                        <span className="text-[#626b7a]">{formatDateTimeShort(req.timestamp)}</span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

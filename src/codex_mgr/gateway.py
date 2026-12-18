@@ -17,7 +17,7 @@ from typing import Any, AsyncIterator, Callable
 
 import uvicorn
 from curl_cffi import requests as curl_requests
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from codex_mgr.checker import (
@@ -96,6 +96,44 @@ _CONTENT_SSE_TYPES = frozenset(
 )
 
 
+_WS_STRIP_HEADERS = frozenset(
+    {
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-extensions",
+        "sec-websocket-protocol",
+        "openai-beta",
+    }
+)
+
+
+def _pop_complete_sse_events(buffer: str) -> tuple[list[dict[str, Any]], str]:
+    """Extract complete SSE JSON event blocks terminated by a blank line; return (events, remainder)."""
+    norm = buffer.replace("\r\n", "\n")
+    if "\n\n" not in norm:
+        return [], norm
+    parts = norm.split("\n\n")
+    remainder = parts.pop()
+    events: list[dict[str, Any]] = []
+    for block in parts:
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if not data_lines:
+            continue
+        payload_str = "\n".join(data_lines).strip()
+        if not payload_str or payload_str == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload_str)
+            if isinstance(obj, dict):
+                events.append(obj)
+        except Exception:
+            continue
+    return events, remainder
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -147,7 +185,7 @@ def _split_toml_root_and_tables(text: str) -> tuple[str, str]:
 def _comment_conflicting_root_keys(root_text: str) -> str:
     out: list[str] = []
     for line in root_text.splitlines():
-        if re.match(r"^\s*model_provider\s*=", line):
+        if re.match(r"^\s*(?:model_provider|openai_base_url)\s*=", line):
             out.append(f"{ORIG_COMMENT_PREFIX}{line}")
         else:
             out.append(line)
@@ -162,18 +200,21 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
     applied = False
     configured_port: int | None = None
     has_legacy_chatgpt_base_url = False
+    missing_openai_base_url = False
     if cfg_path.exists():
         try:
             text = cfg_path.read_text(encoding="utf-8")
             applied = TOP_START_MARKER in text and PROVIDER_START_MARKER in text
             m = re.search(
-                r'(?:base_url|chatgpt_base_url)\s*=\s*"http://127\.0\.0\.1:(\d+)/backend-api',
+                r'(?:base_url|openai_base_url|chatgpt_base_url)\s*=\s*"http://127\.0\.0\.1:(\d+)/backend-api',
                 text,
             )
             if m:
                 configured_port = int(m.group(1))
-            if applied and "chatgpt_base_url = \"http://127.0.0.1:" in text:
+            if applied and 'chatgpt_base_url = "http://127.0.0.1:' in text:
                 has_legacy_chatgpt_base_url = True
+            if applied and 'openai_base_url = "http://127.0.0.1:' not in text:
+                missing_openai_base_url = True
         except OSError:
             pass
     return {
@@ -182,7 +223,7 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
         "config_path": str(cfg_path),
         "backup_exists": bak_path.exists(),
         "backup_path": str(bak_path),
-        "needs_upgrade": has_legacy_chatgpt_base_url,
+        "needs_upgrade": has_legacy_chatgpt_base_url or missing_openai_base_url,
     }
 
 
@@ -217,6 +258,7 @@ def apply_gateway_to_codex_config(
         [
             TOP_START_MARKER,
             'model_provider = "codex_mgr"',
+            f'openai_base_url = "http://{host}:{int(port)}/backend-api/codex"',
             TOP_END_MARKER,
         ]
     )
@@ -1662,6 +1704,330 @@ class CodexGatewayEngine:
 
         return JSONResponse(last_error_body, status_code=last_error_status)
 
+    async def handle_websocket(self, websocket: WebSocket, upstream_path: str = "/backend-api/codex/responses") -> None:
+        """WebSocket-to-HTTP SSE bridge for legacy/built-in `openai` threads routed via `openai_base_url`."""
+        await websocket.accept()
+        base_headers: dict[str, str] = {
+            k: v
+            for k, v in websocket.headers.items()
+            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() not in _WS_STRIP_HEADERS
+        }
+        base_headers["Accept"] = "text/event-stream"
+        base_headers["Content-Type"] = "application/json"
+
+        ws_history: dict[str, list[Any]] = {}
+        ws_history_order: deque[str] = deque()
+
+        def _remember_ws_history(resp_id: str, items: list[Any]) -> None:
+            if not resp_id:
+                return
+            if resp_id not in ws_history:
+                ws_history_order.append(resp_id)
+            ws_history[resp_id] = copy.deepcopy(items)
+            while len(ws_history_order) > 20:
+                old = ws_history_order.popleft()
+                ws_history.pop(old, None)
+
+        upstream_url = f"{UPSTREAM_CHATGPT_ORIGIN}/{upstream_path.lstrip('/')}"
+
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_text)
+                except Exception:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "error": {"message": "Invalid JSON in WebSocket request"}})
+                    )
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+
+                # Prewarm (`generate: false`): answer locally in 0ms and cache input for incremental next turn
+                if msg.get("generate") is False:
+                    pre_id = f"resp_pw_{uuid.uuid4().hex[:16]}"
+                    pre_inp = msg.get("input") if isinstance(msg.get("input"), list) else []
+                    _remember_ws_history(pre_id, pre_inp)
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "response.created", "response": {"id": pre_id, "status": "in_progress", "output": []}},
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                    )
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "response.completed", "response": {"id": pre_id, "status": "completed", "output": []}},
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                    )
+                    continue
+
+                t0 = time.monotonic()
+                self._inc("total_requests", 1)
+                self._inc("responses_requests", 1)
+
+                turn_headers = dict(base_headers)
+                client_meta = msg.get("client_metadata")
+                if isinstance(client_meta, dict):
+                    for mk, hk in (
+                        ("session_id", "session-id"),
+                        ("thread_id", "thread-id"),
+                        ("x-codex-window-id", "x-codex-window-id"),
+                        ("x-codex-turn-metadata", "x-codex-turn-metadata"),
+                        ("turn_id", "x-client-request-id"),
+                    ):
+                        val = client_meta.get(mk)
+                        if isinstance(val, str) and val.strip():
+                            turn_headers[hk] = val.strip()
+
+                # Build clean HTTP Responses payload from WS `response.create` envelope
+                http_payload: dict[str, Any] = {
+                    k: v
+                    for k, v in msg.items()
+                    if k not in ("type", "client_metadata", "generate")
+                }
+                http_payload["stream"] = True
+                http_payload["store"] = False
+
+                # Stitch incremental WebSocket input when referencing a previous_response_id on this socket
+                cur_input = http_payload.get("input")
+                cur_items: list[Any] = list(cur_input) if isinstance(cur_input, list) else []
+                prev_id = http_payload.pop("previous_response_id", None)
+                if isinstance(prev_id, str) and prev_id in ws_history:
+                    full_input = copy.deepcopy(ws_history[prev_id]) + cur_items
+                else:
+                    full_input = cur_items
+                http_payload["input"] = full_input
+
+                chat_key = self._extract_chat_key(turn_headers, http_payload)
+                tried_aliases: set[str] = set()
+                force_reason: str | None = None
+                last_error_msg = "CodexManager gateway: no healthy accounts with quota available."
+                last_error_type = "codex_mgr_no_accounts"
+                delivered = False
+
+                for _attempt in range(MAX_FAILOVER_ATTEMPTS):
+                    cand, sticky, switched = self._resolve_candidate_for_chat(
+                        chat_key,
+                        incoming_payload=http_payload,
+                        exclude=tried_aliases,
+                        force_switch_reason=force_reason,
+                    )
+                    if cand is None or sticky is None:
+                        self._inc("blocked_no_accounts", 1)
+                        if not tried_aliases:
+                            win_info = self.status().get("window_account")
+                            if (
+                                isinstance(win_info, dict)
+                                and win_info.get("protected")
+                                and win_info.get("alias")
+                                and max(
+                                    float(win_info.get("quota_5h") or 0.0),
+                                    float(win_info.get("quota_weekly") or 0.0),
+                                )
+                                >= WINDOW_ACCOUNT_RESERVE_PCT
+                            ):
+                                last_error_msg = (
+                                    f"CodexManager gateway: all other pool accounts are exhausted; "
+                                    f"window account '{win_info['alias']}' is held at "
+                                    f"{int(WINDOW_ACCOUNT_RESERVE_PCT)}% reserve to keep ChatGPT.app unlocked."
+                                )
+                                last_error_type = "codex_mgr_window_reserve"
+                        break
+
+                    tried_aliases.add(cand.alias)
+                    clean_payload, san_stats = sanitize_responses_payload(
+                        http_payload,
+                        mapped_cache_key=sticky.mapped_cache_key,
+                        strip_all_encrypted=switched,
+                        foreign_hashes=sticky.foreign_hashes,
+                        foreign_item_ids=sticky.foreign_item_ids,
+                    )
+                    if (
+                        san_stats["stripped_reasoning_encrypted"] > 0
+                        or san_stats["stripped_compaction"] > 0
+                        or san_stats["stripped_previous_response_id"] > 0
+                    ):
+                        self._inc("sanitized_requests", 1)
+                    if san_stats["stripped_compaction"] > 0:
+                        self._inc("compaction_stripped", san_stats["stripped_compaction"])
+
+                    send_body = json.dumps(clean_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    up_headers = build_upstream_headers(
+                        turn_headers,
+                        access_token=cand.access_token,
+                        account_id=cand.chatgpt_account_id,
+                        installation_id=cand.installation_id,
+                        mapped_session_id=sticky.mapped_session_id,
+                        mapped_thread_id=sticky.mapped_thread_id,
+                        switched=switched,
+                    )
+
+                    try:
+                        up_resp = await self._upstream_stream_fn(
+                            "POST",
+                            upstream_url,
+                            up_headers,
+                            send_body,
+                            cand.proxy_url,
+                            UPSTREAM_TIMEOUT_SEC,
+                        )
+                    except Exception as exc:
+                        self._inc("upstream_errors", 1)
+                        force_reason = f"proxy_error:{type(exc).__name__}"
+                        last_error_msg = f"CodexManager gateway upstream error on {cand.alias}: {type(exc).__name__}"
+                        last_error_type = "codex_mgr_upstream_error"
+                        continue
+
+                    status_code = up_resp.status_code
+                    if status_code in (401, 403, 429) or status_code >= 500:
+                        err_buf = bytearray()
+                        try:
+                            async for ch in up_resp.chunks:
+                                err_buf.extend(ch)
+                                if len(err_buf) > 32768:
+                                    break
+                        finally:
+                            await up_resp.aclose()
+
+                        _, msg_str = _extract_error_from_json_bytes(bytes(err_buf))
+                        retry_after_raw = up_resp.headers.get("retry-after")
+                        retry_after_sec = (
+                            int(retry_after_raw.strip())
+                            if retry_after_raw and retry_after_raw.strip().isdigit()
+                            else None
+                        )
+                        if status_code == 403 or "cf-mitigated" in up_resp.headers or is_capacity_overload_error(msg_str):
+                            self._record_account_failure(cand, "jail", msg_str or f"http_{status_code}", retry_after_sec)
+                            force_reason = f"jailed_{status_code}"
+                        elif status_code == 429:
+                            self._update_quota_from_response_headers(cand, up_resp.headers)
+                            self._record_account_failure(cand, "quota", msg_str or "http_429", retry_after_sec)
+                            force_reason = "quota_429"
+                        elif status_code == 401:
+                            self._record_account_failure(cand, "auth", msg_str or "http_401")
+                            force_reason = "session_expired_401"
+                        else:
+                            force_reason = f"http_{status_code}"
+                        last_error_msg = msg_str or f"HTTP {status_code}"
+                        last_error_type = f"http_{status_code}"
+                        continue
+
+                    if status_code == 200:
+                        self._update_quota_from_response_headers(cand, up_resp.headers)
+
+                    # Buffer initial SSE events until first content or retryable SSE error
+                    sse_buf = ""
+                    initial_events: list[dict[str, Any]] = []
+                    retry_kind: str | None = None
+                    retry_msg = ""
+                    stream_exhausted = False
+                    it = up_resp.chunks.__aiter__()
+
+                    while True:
+                        try:
+                            chunk = await it.__anext__()
+                        except StopAsyncIteration:
+                            stream_exhausted = True
+                            if sse_buf.strip():
+                                tail_evs, sse_buf = _pop_complete_sse_events(sse_buf + "\n\n")
+                                initial_events.extend(tail_evs)
+                            break
+                        sse_buf += chunk.decode("utf-8", errors="replace")
+                        new_evs, sse_buf = _pop_complete_sse_events(sse_buf)
+                        initial_events.extend(new_evs)
+                        has_content = False
+                        for ev in initial_events:
+                            rk, rm = _classify_sse_error_event(ev)
+                            if rk is not None:
+                                retry_kind, retry_msg = rk, rm
+                                break
+                            if str(ev.get("type") or "") in _CONTENT_SSE_TYPES:
+                                has_content = True
+                                break
+                        if retry_kind is not None or has_content or len(sse_buf) > 16384:
+                            break
+
+                    if retry_kind is not None:
+                        await up_resp.aclose()
+                        self._record_account_failure(cand, retry_kind, retry_msg)
+                        force_reason = f"sse_{retry_kind}"
+                        last_error_msg = retry_msg
+                        last_error_type = f"sse_{retry_kind}"
+                        continue
+
+                    # Stream all initial + subsequent SSE events over WebSocket
+                    completed_resp_id: str | None = None
+                    completed_output: list[Any] | None = None
+                    done_items: list[Any] = []
+
+                    async def _emit(ev_obj: dict[str, Any]) -> None:
+                        nonlocal completed_resp_id, completed_output
+                        et = str(ev_obj.get("type") or "")
+                        if et == "response.output_item.done" and isinstance(ev_obj.get("item"), dict):
+                            done_items.append(ev_obj["item"])
+                        elif et == "response.completed" and isinstance(ev_obj.get("response"), dict):
+                            r_obj = ev_obj["response"]
+                            if r_obj.get("id"):
+                                completed_resp_id = str(r_obj["id"])
+                            if isinstance(r_obj.get("output"), list) and r_obj["output"]:
+                                completed_output = list(r_obj["output"])
+                        await websocket.send_text(
+                            json.dumps(ev_obj, separators=(",", ":"), ensure_ascii=False)
+                        )
+
+                    try:
+                        for ev in initial_events:
+                            await _emit(ev)
+                        if not stream_exhausted:
+                            async for chunk in it:
+                                sse_buf += chunk.decode("utf-8", errors="replace")
+                                new_evs, sse_buf = _pop_complete_sse_events(sse_buf)
+                                for ev in new_evs:
+                                    await _emit(ev)
+                            if sse_buf.strip():
+                                tail_evs, _ = _pop_complete_sse_events(sse_buf + "\n\n")
+                                for ev in tail_evs:
+                                    await _emit(ev)
+                    finally:
+                        await up_resp.aclose()
+
+                    if completed_resp_id:
+                        out_items = completed_output if completed_output is not None else done_items
+                        _remember_ws_history(completed_resp_id, full_input + out_items)
+
+                    self._record_request_trace(
+                        method="WS",
+                        path=upstream_path,
+                        alias=cand.alias,
+                        status=status_code,
+                        latency_ms=int((time.monotonic() - t0) * 1000),
+                        kind="responses_ws",
+                    )
+                    delivered = True
+                    break
+
+                if not delivered:
+                    self._record_request_trace(
+                        method="WS",
+                        path=upstream_path,
+                        alias=None,
+                        status=503,
+                        latency_ms=int((time.monotonic() - t0) * 1000),
+                        kind="responses_ws_err",
+                    )
+                    await websocket.send_text(
+                        json.dumps(
+                            {"type": "error", "error": {"type": last_error_type, "message": last_error_msg}},
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                    )
+        except WebSocketDisconnect:
+            return
+
 
 def create_gateway_app(engine: CodexGatewayEngine) -> FastAPI:
     gw = FastAPI(title="CodexManager L7 Gateway", version="1.0.0")
@@ -1669,6 +2035,14 @@ def create_gateway_app(engine: CodexGatewayEngine) -> FastAPI:
     @gw.get("/health")
     async def gw_health() -> dict[str, Any]:
         return {"ok": True, **engine.status()}
+
+    @gw.websocket("/backend-api/codex/responses")
+    async def gw_ws_responses(websocket: WebSocket) -> None:
+        await engine.handle_websocket(websocket, "/backend-api/codex/responses")
+
+    @gw.websocket("/responses")
+    async def gw_ws_responses_short(websocket: WebSocket) -> None:
+        await engine.handle_websocket(websocket, "/backend-api/codex/responses")
 
     @gw.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def gw_proxy(request: Request, full_path: str) -> Response:
