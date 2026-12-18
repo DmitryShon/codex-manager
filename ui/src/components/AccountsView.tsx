@@ -542,6 +542,43 @@ export function AccountsView({
         </div>
       </div>
 
+      {/* Warning banner if active window account hit 100% while spare pool accounts exist */}
+      {(() => {
+        const win = overview?.gateway?.window_account;
+        if (!overview?.gateway?.running || !win?.locked_by_quota) return null;
+        const suggestedAcc = win.suggested_alias
+          ? accounts.find((a) => a.alias === win.suggested_alias) ?? null
+          : null;
+        return (
+          <div className="rounded-xl bg-[#f4b740]/[0.08] border border-[#f4b740]/30 px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-[#f4b740] shrink-0 mt-0.5" />
+              <div className="text-[12px] text-[#f3dfb2] leading-snug">
+                <span className="font-semibold text-[#fbcf72]">
+                  Окно ChatGPT.app заблокировано по квоте ({win.alias} = 100%).
+                </span>{' '}
+                ChatGPT.app сам проверяет лимит своего аккаунта мимо Диспетчера и вешает замок «You&apos;re out of usage». Переключите окно на свободный аккаунт — дальше Диспетчер будет держать оконный в резерве (≤ {win.reserve_pct}%).
+              </div>
+            </div>
+            {suggestedAcc && (
+              <button
+                type="button"
+                disabled={launchingAlias === suggestedAcc.alias}
+                onClick={() => onLaunchCodex(suggestedAcc)}
+                className="h-8 px-3.5 rounded-lg bg-[#22c58b]/18 hover:bg-[#22c58b]/28 border border-[#22c58b]/40 text-[12px] font-medium text-[#34d399] inline-flex items-center gap-1.5 shrink-0 disabled:opacity-40 transition-colors"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>
+                  {launchingAlias === suggestedAcc.alias
+                    ? 'Переключаю...'
+                    : `Переключить окно на ${suggestedAcc.alias} и открыть Codex`}
+                </span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Filter pills */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-1.5 flex-wrap">

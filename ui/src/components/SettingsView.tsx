@@ -628,7 +628,20 @@ export function SettingsView({
               ({gateway?.codex_config?.applied ? 'подключён' : 'оригинал'}
               {gateway?.codex_config?.backup_exists ? ' · бэкап сохранён' : ''})
             </span>
-            {gateway?.codex_config?.applied && (
+            {gateway?.window_account?.alias && (
+              <span
+                className={
+                  gateway.window_account.locked_by_quota
+                    ? 'text-[#f4b740] font-medium'
+                    : 'text-[#34d399]'
+                }
+              >
+                {gateway.window_account.locked_by_quota
+                  ? `Оконный ${gateway.window_account.alias} на 100% — переключите окно на ${gateway.window_account.suggested_alias ?? 'свободный акк'}`
+                  : `Защита окна: ${gateway.window_account.alias} в резерве (стоп ≤ ${gateway.window_account.reserve_pct}%)`}
+              </span>
+            )}
+            {gateway?.codex_config?.applied && !gateway?.window_account?.alias && (
               <span className="text-[#93c5fd]">
                 После первого включения перезапустите Codex / T3 Code один раз
               </span>

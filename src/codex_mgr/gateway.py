@@ -47,6 +47,7 @@ DEFAULT_429_BLOCK_SEC = 300.0
 MAX_FAILOVER_ATTEMPTS = 3
 MIN_TOKEN_TTL_SEC = 60.0
 UPSTREAM_TIMEOUT_SEC = 300.0
+WINDOW_ACCOUNT_RESERVE_PCT = 85.0
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -76,6 +77,8 @@ _RESP_SKIP_HEADERS = frozenset(
         "connection",
         "keep-alive",
         "set-cookie",
+        "date",
+        "server",
     }
 )
 
@@ -820,24 +823,63 @@ class CodexGatewayEngine:
                 out.append(cand)
         return out
 
+    def _has_other_pool_accounts(self, active_alias: str | None) -> bool:
+        """Return True if at least one non-deactivated account other than active_alias is in the auto-switch pool."""
+        if not active_alias:
+            return False
+        for acc in self.db.list_accounts():
+            alias = str(acc["alias"])
+            if alias == active_alias:
+                continue
+            if acc.get("status") == "deactivated":
+                continue
+            if acc.get("auto_switch_enabled") is not None and not int(acc.get("auto_switch_enabled")):
+                continue
+            return True
+        return False
+
+    def _window_reserve_cap(self, fail_thresh: float, *, protect_window: bool) -> float:
+        if not protect_window:
+            return fail_thresh
+        return min(fail_thresh, WINDOW_ACCOUNT_RESERVE_PCT)
+
     def _pick_best_candidate(
         self,
         candidates: list[CandidateAccount],
         *,
         is_new_chat: bool,
+        protect_window: bool | None = None,
     ) -> CandidateAccount | None:
         cfg = self.settings_store.load()
         new_thresh = float(cfg.gateway_new_chat_threshold_pct)
         fail_thresh = float(cfg.gateway_failover_threshold_pct)
 
-        viable = [c for c in candidates if max(c.quota_5h, c.quota_weekly) < fail_thresh]
-        if not viable:
-            return None
+        if protect_window is None:
+            active_cands = [c for c in candidates if c.is_active]
+            active_alias = active_cands[0].alias if active_cands else detect_active_alias(
+                self.settings, self.db, self.settings_store, codex_dir=self.codex_dir
+            )
+            protect_window = len(candidates) > 1 or self._has_other_pool_accounts(active_alias)
 
-        # Post-jail ("fragile") accounts are strictly 2nd priority: only picked when no healthy
-        # non-post-jail account remains below the failover threshold.
-        primary = [c for c in viable if not c.post_jail]
-        tier = primary if primary else viable
+        window_cap = self._window_reserve_cap(fail_thresh, protect_window=protect_window)
+
+        # Tier 1 & 2: non-window accounts (healthy first, post-jail strictly 2nd priority).
+        # Window account (is_active) is kept in reserve as Tier 3 and capped at WINDOW_ACCOUNT_RESERVE_PCT (85%)
+        # whenever other pool accounts exist, so ChatGPT.app never sees 100% and locks input.
+        non_window_viable = [
+            c for c in candidates if not c.is_active and max(c.quota_5h, c.quota_weekly) < fail_thresh
+        ]
+        window_viable = [
+            c for c in candidates if c.is_active and max(c.quota_5h, c.quota_weekly) < window_cap
+        ]
+
+        if non_window_viable:
+            primary = [c for c in non_window_viable if not c.post_jail]
+            tier = primary if primary else non_window_viable
+        elif window_viable:
+            tier = window_viable
+        else:
+            return None
 
         if is_new_chat:
             fresh = [c for c in tier if max(c.quota_5h, c.quota_weekly) < new_thresh]
@@ -845,8 +887,8 @@ class CodexGatewayEngine:
         else:
             pool = tier
 
-        # Prefer lowest 5h usage, then lowest weekly usage, then active account, then alias
-        pool.sort(key=lambda c: (c.quota_5h, c.quota_weekly, 0 if c.is_active else 1, c.alias))
+        # Prefer lowest 5h usage, then lowest weekly usage, then alias
+        pool.sort(key=lambda c: (c.quota_5h, c.quota_weekly, c.alias))
         return pool[0]
 
     def _resolve_candidate_for_chat(
@@ -862,23 +904,45 @@ class CodexGatewayEngine:
         by_alias = {c.alias: c for c in candidates}
         cfg = self.settings_store.load()
         fail_thresh = float(cfg.gateway_failover_threshold_pct)
+        active_alias = detect_active_alias(self.settings, self.db, self.settings_store, codex_dir=self.codex_dir)
+        protect_window = len(candidates) > 1 or self._has_other_pool_accounts(active_alias)
+        window_cap = self._window_reserve_cap(fail_thresh, protect_window=protect_window)
 
         with self._lock:
             existing = self._sticky.get(chat_key)
 
         if existing is not None and existing.alias in by_alias and force_switch_reason is None:
             cand = by_alias[existing.alias]
-            if max(cand.quota_5h, cand.quota_weekly) < fail_thresh:
+            max_q = max(cand.quota_5h, cand.quota_weekly)
+            if cand.is_active and protect_window:
+                has_other_viable = any(
+                    not c.is_active and max(c.quota_5h, c.quota_weekly) < fail_thresh
+                    for c in candidates
+                )
+                if has_other_viable:
+                    force_switch_reason = "window_account_protection"
+                    candidates = [c for c in candidates if c.alias != existing.alias]
+                elif max_q < window_cap:
+                    with self._lock:
+                        existing.last_used_monotonic = time.monotonic()
+                    return cand, existing, False
+                else:
+                    force_switch_reason = f"window_reserve_{int(max_q)}%"
+                    candidates = [c for c in candidates if c.alias != existing.alias]
+            elif max_q < fail_thresh:
                 with self._lock:
                     existing.last_used_monotonic = time.monotonic()
                 return cand, existing, False
-            # Sticky owner exceeded proactive failover threshold -> switch
-            force_switch_reason = (
-                f"threshold_{int(max(cand.quota_5h, cand.quota_weekly))}%"
-            )
-            candidates = [c for c in candidates if c.alias != existing.alias]
+            else:
+                # Sticky owner exceeded proactive failover threshold -> switch
+                force_switch_reason = f"threshold_{int(max_q)}%"
+                candidates = [c for c in candidates if c.alias != existing.alias]
 
-        picked = self._pick_best_candidate(candidates, is_new_chat=(existing is None))
+        picked = self._pick_best_candidate(
+            candidates,
+            is_new_chat=(existing is None),
+            protect_window=protect_window,
+        )
         if picked is None:
             return None, existing, False
 
@@ -967,11 +1031,12 @@ class CodexGatewayEngine:
         elif kind == "quota":
             block_sec = float(retry_after_sec) if (retry_after_sec and retry_after_sec > 0) else DEFAULT_429_BLOCK_SEC
             self._mark_temp_blocked(cand.alias, block_sec, "quota_429")
-            self.db.update_account(
-                cand.alias,
-                quota_5h_used_pct=100.0,
-                quota_checked_at=utc_now_iso(),
-            )
+            quota_fields: dict[str, Any] = {"quota_checked_at": utc_now_iso()}
+            if "weekly" in reason.lower():
+                quota_fields["quota_weekly_used_pct"] = 100.0
+            else:
+                quota_fields["quota_5h_used_pct"] = 100.0
+            self.db.update_account(cand.alias, **quota_fields)
             self.db.log_event(
                 cand.account_id_db,
                 "gateway_quota_limit",
@@ -989,6 +1054,89 @@ class CodexGatewayEngine:
                 {"reason": reason[:300]},
             )
             self._notify_changed({"source": "gateway_auth_error", "alias": cand.alias})
+
+    def _update_quota_from_response_headers(
+        self,
+        cand: CandidateAccount,
+        headers: dict[str, str],
+    ) -> tuple[float | None, float | None]:
+        """Parse live x-codex-*-used-percent / reset-at headers from /codex/responses and update vault.db."""
+        lower = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+        q5h = _as_float(lower.get("x-codex-primary-used-percent"))
+        qwk = _as_float(lower.get("x-codex-secondary-used-percent"))
+        if q5h is None and qwk is None:
+            return None, None
+
+        def _parse_reset(at_key: str, after_key: str) -> str | None:
+            raw_at = lower.get(at_key)
+            if raw_at:
+                try:
+                    ts = float(raw_at)
+                    if ts > 1_000_000_000:
+                        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                except ValueError:
+                    pass
+            raw_after = lower.get(after_key)
+            if raw_after:
+                try:
+                    sec = float(raw_after)
+                    if sec >= 0:
+                        return (datetime.now(timezone.utc) + timedelta(seconds=sec)).isoformat()
+                except ValueError:
+                    pass
+            return None
+
+        q5h_reset = _parse_reset("x-codex-primary-reset-at", "x-codex-primary-reset-after-seconds")
+        qwk_reset = _parse_reset("x-codex-secondary-reset-at", "x-codex-secondary-reset-after-seconds")
+        plan_type = lower.get("x-codex-plan-type") or None
+
+        updates = quota_updates_from_result(
+            CheckResult(
+                status="healthy",
+                plan_type=plan_type,
+                quota_5h_used_pct=q5h,
+                quota_weekly_used_pct=qwk,
+                quota_5h_reset_at=q5h_reset,
+                quota_weekly_reset_at=qwk_reset,
+            ),
+            now_iso=utc_now_iso(),
+        )
+        if updates:
+            self.db.update_account(cand.alias, **updates)
+        if q5h is not None:
+            cand.quota_5h = q5h
+        if qwk is not None:
+            cand.quota_weekly = qwk
+        return q5h, qwk
+
+    def _sanitize_quota_response_headers(
+        self,
+        resp_hdrs: dict[str, str],
+        cand: CandidateAccount,
+    ) -> dict[str, str]:
+        """Avoid leaking 95-100% single-account quota headers to Codex app-server while spare pool exists."""
+        cfg = self.settings_store.load()
+        mask_threshold = min(float(cfg.gateway_failover_threshold_pct), 95.0)
+        q5h_hdr = _as_float(resp_hdrs.get("x-codex-primary-used-percent"))
+        qwk_hdr = _as_float(resp_hdrs.get("x-codex-secondary-used-percent"))
+        max_hdr = max(
+            q5h_hdr if q5h_hdr is not None else -1.0,
+            qwk_hdr if qwk_hdr is not None else -1.0,
+        )
+        if max_hdr < mask_threshold:
+            return resp_hdrs
+
+        spare_pool = self._list_candidates(exclude={cand.alias})
+        spare = self._pick_best_candidate(spare_pool, is_new_chat=False)
+        if spare is None:
+            return resp_hdrs
+
+        out = dict(resp_hdrs)
+        if "x-codex-primary-used-percent" in out:
+            out["x-codex-primary-used-percent"] = str(int(round(spare.quota_5h)))
+        if "x-codex-secondary-used-percent" in out:
+            out["x-codex-secondary-used-percent"] = str(int(round(spare.quota_weekly)))
+        return out
 
     def _update_quota_from_usage_body(self, cand: CandidateAccount, raw_body: bytes) -> None:
         try:
@@ -1033,6 +1181,31 @@ class CodexGatewayEngine:
             if a.get("auto_switch_enabled") is None or bool(int(a.get("auto_switch_enabled")))
         ]
         candidates = self._list_candidates()
+        active_alias = detect_active_alias(self.settings, self.db, self.settings_store, codex_dir=self.codex_dir)
+        protect_window = len(candidates) > 1 or self._has_other_pool_accounts(active_alias)
+        active_row = next((a for a in all_accounts if str(a["alias"]) == active_alias), None) if active_alias else None
+        suggested_cand = self._pick_best_candidate(
+            [c for c in candidates if not c.is_active],
+            is_new_chat=True,
+            protect_window=False,
+        )
+        window_account_info: dict[str, Any] | None = None
+        if active_alias and active_row is not None:
+            win_q5h = float(active_row["quota_5h_used_pct"]) if active_row.get("quota_5h_used_pct") is not None else 0.0
+            win_qwk = float(active_row["quota_weekly_used_pct"]) if active_row.get("quota_weekly_used_pct") is not None else 0.0
+            window_account_info = {
+                "alias": active_alias,
+                "status": active_row.get("status"),
+                "quota_5h": win_q5h,
+                "quota_weekly": win_qwk,
+                "reserve_pct": int(WINDOW_ACCOUNT_RESERVE_PCT),
+                "protected": protect_window,
+                "locked_by_quota": bool(
+                    max(win_q5h, win_qwk) >= 99.0 and suggested_cand is not None
+                ),
+                "suggested_alias": suggested_cand.alias if suggested_cand is not None else None,
+            }
+
         with self._lock:
             sticky_list = [
                 {
@@ -1053,6 +1226,8 @@ class CodexGatewayEngine:
             "port": cfg.gateway_port,
             "new_chat_threshold_pct": cfg.gateway_new_chat_threshold_pct,
             "failover_threshold_pct": cfg.gateway_failover_threshold_pct,
+            "window_reserve_pct": int(WINDOW_ACCOUNT_RESERVE_PCT),
+            "window_account": window_account_info,
             "healthy_candidates": len(candidates),
             "candidate_aliases": [c.alias for c in candidates],
             "pool_selected_count": len(pool_selected_aliases),
@@ -1260,6 +1435,25 @@ class CodexGatewayEngine:
             )
             if cand is None or sticky is None:
                 self._inc("blocked_no_accounts", 1)
+                if not tried_aliases:
+                    win_info = self.status().get("window_account")
+                    if (
+                        isinstance(win_info, dict)
+                        and win_info.get("protected")
+                        and win_info.get("alias")
+                        and max(float(win_info.get("quota_5h") or 0.0), float(win_info.get("quota_weekly") or 0.0))
+                        >= WINDOW_ACCOUNT_RESERVE_PCT
+                    ):
+                        last_error_body = {
+                            "error": {
+                                "message": (
+                                    f"CodexManager gateway: all other pool accounts are exhausted; "
+                                    f"window account '{win_info['alias']}' is held at {int(WINDOW_ACCOUNT_RESERVE_PCT)}% "
+                                    f"reserve to keep ChatGPT.app unlocked."
+                                ),
+                                "type": "codex_mgr_window_reserve",
+                            }
+                        }
                 return JSONResponse(last_error_body, status_code=last_error_status)
 
             tried_aliases.add(cand.alias)
@@ -1315,7 +1509,17 @@ class CodexGatewayEngine:
 
             status_code = up_resp.status_code
             ctype = up_resp.headers.get("content-type", "").lower()
-            is_sse = "text/event-stream" in ctype
+            accept_hdr = next(
+                (v.lower() for k, v in incoming_headers.items() if k.lower() == "accept"),
+                "",
+            )
+            wants_stream = bool(isinstance(parsed_payload, dict) and parsed_payload.get("stream") is True)
+            is_sse = "text/event-stream" in ctype or (
+                is_responses
+                and status_code == 200
+                and "application/json" not in ctype
+                and (wants_stream or "text/event-stream" in accept_hdr)
+            )
 
             # Handle non-200 responses before streaming anything to Codex
             if status_code in (401, 403, 429) or (status_code >= 500 and not is_sse):
@@ -1339,6 +1543,7 @@ class CodexGatewayEngine:
                     self._record_account_failure(cand, "jail", msg_str or f"http_{status_code}", retry_after_sec)
                     force_reason = f"jailed_{status_code}"
                 elif status_code == 429:
+                    self._update_quota_from_response_headers(cand, up_resp.headers)
                     self._record_account_failure(cand, "quota", msg_str or "http_429", retry_after_sec)
                     force_reason = "quota_429"
                 elif status_code == 401:
@@ -1355,6 +1560,10 @@ class CodexGatewayEngine:
                 except Exception:
                     last_error_body = {"error": {"message": msg_str or f"HTTP {status_code}"}}
                 continue
+
+            # Update live quota in vault.db immediately from OpenAI response headers
+            if is_responses and status_code == 200:
+                self._update_quota_from_response_headers(cand, up_resp.headers)
 
             # For SSE responses: buffer initial events until first real content so we can failover
             # transparently if OpenAI returns HTTP 200 with an immediate SSE error (at capacity / 429).
@@ -1411,7 +1620,10 @@ class CodexGatewayEngine:
                         await resp_ref.aclose()
 
                 resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
+                resp_hdrs = self._sanitize_quota_response_headers(resp_hdrs, cand)
                 resp_hdrs["X-CodexMgr-Account"] = cand.alias
+                resp_hdrs.setdefault("cache-control", "no-cache")
+                resp_hdrs["x-accel-buffering"] = "no"
                 self._record_request_trace(
                     method=method,
                     path=upstream_path,
@@ -1436,6 +1648,7 @@ class CodexGatewayEngine:
                 await up_resp.aclose()
             raw_resp = bytes(buf)
             resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
+            resp_hdrs = self._sanitize_quota_response_headers(resp_hdrs, cand)
             resp_hdrs["X-CodexMgr-Account"] = cand.alias
             self._record_request_trace(
                 method=method,

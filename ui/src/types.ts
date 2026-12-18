@@ -146,6 +146,17 @@ export interface GatewayFailoverItem {
   chat_key: string;
 }
 
+export interface GatewayWindowAccountInfo {
+  alias: string;
+  status: string | null;
+  quota_5h: number;
+  quota_weekly: number;
+  reserve_pct: number;
+  protected: boolean;
+  locked_by_quota: boolean;
+  suggested_alias: string | null;
+}
+
 export interface GatewayStatus {
   enabled: boolean;
   running: boolean;
@@ -155,6 +166,8 @@ export interface GatewayStatus {
   started_at?: string | null;
   new_chat_threshold_pct: number;
   failover_threshold_pct: number;
+  window_reserve_pct?: number;
+  window_account?: GatewayWindowAccountInfo | null;
   healthy_candidates: number;
   candidate_aliases: string[];
   pool_selected_count?: number;

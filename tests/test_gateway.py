@@ -545,3 +545,176 @@ def test_gateway_post_jail_second_priority_and_circuit_breaker_marks_post_jail(t
     assert int(acc02_after["auto_switch_enabled"]) == 0
 
 
+def test_gateway_protects_window_account_and_caps_at_reserve(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    # acc01 is the window account (active_alias) with 0% usage!
+    # acc02 is another pool account with 40% usage.
+    # Window protection MUST prefer acc02 even though acc01 has lower quota.
+    db.update_account("acc01", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0)
+    db.update_account("acc02", quota_5h_used_pct=40.0, quota_weekly_used_pct=10.0)
+
+    store = SettingsStore(settings.resolved_app_settings_path())
+    store.update(active_alias="acc01", gateway_failover_threshold_pct=99)
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        return _make_upstream_resp(
+            200,
+            [
+                b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+                b'data: {"type":"response.completed","response":{"id":"r1"}}\n\n',
+            ],
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    # 1. Must pick non-window acc02 (40%) instead of window acc01 (0%)
+    r1 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-win-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r1.status_code == 200
+    assert r1.headers["x-codexmgr-account"] == "acc02"
+
+    # 2. If acc02 is exhausted (100%) and window acc01 is below 85% (e.g. 50%), fall back to acc01
+    db.update_account("acc02", quota_5h_used_pct=100.0)
+    db.update_account("acc01", quota_5h_used_pct=50.0)
+    r2 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-win-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "next"}]},
+    )
+    assert r2.status_code == 200
+    assert r2.headers["x-codexmgr-account"] == "acc01"
+
+    # 3. As soon as acc02 resets (0%), sticky chat on window acc01 MUST move back off the window account!
+    db.update_account("acc02", quota_5h_used_pct=0.0)
+    r3 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-win-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "move"}]},
+    )
+    assert r3.status_code == 200
+    assert r3.headers["x-codexmgr-account"] == "acc02"
+
+    # 4. If acc02 is exhausted again and window acc01 hits 85% reserve cap -> STOP (503), never burn window to 100%!
+    db.update_account("acc02", quota_5h_used_pct=100.0)
+    db.update_account("acc01", quota_5h_used_pct=85.0)
+    r4 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-win-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "cap"}]},
+    )
+    assert r4.status_code == 503
+
+    # 5. Status reports window_account locked_by_quota when window hits 100% while another healthy account exists
+    db.update_account("acc01", quota_5h_used_pct=100.0)
+    db.update_account("acc02", quota_5h_used_pct=5.0)
+    st = engine.status()
+    assert st["window_account"]["alias"] == "acc01"
+    assert st["window_account"]["locked_by_quota"] is True
+    assert st["window_account"]["suggested_alias"] == "acc02"
+
+
+def test_gateway_sse_without_content_type_header_still_streams_and_fails_over(tmp_path: Path) -> None:
+    """Real OpenAI responses sometimes omit Content-Type; stream=true MUST still parse SSE errors & stream."""
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    calls = 0
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Missing content-type header + HTTP 200 SSE usage_limit_reached error!
+            async def _err_gen():
+                yield b'data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"5h limit"}}}\n\n'
+
+            return UpstreamResponse(status_code=200, headers={}, chunks=_err_gen())
+
+        async def _ok_gen():
+            yield b'data: {"type":"response.output_text.delta","delta":"streamed ok"}\n\n'
+            yield b'data: {"type":"response.completed","response":{"id":"r_ok"}}\n\n'
+
+        return UpstreamResponse(
+            status_code=200,
+            headers={
+                "date": "Fri, 18 Dec 2026 11:00:00 GMT",
+                "server": "cloudflare",
+                "x-codex-primary-used-percent": "99",
+                "x-codex-secondary-used-percent": "33",
+                "x-codex-primary-reset-at": "1797558845",
+            },
+            chunks=_ok_gen(),
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    r = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-no-ct"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200
+    assert calls == 2
+    assert r.headers["x-codexmgr-account"] == "acc02"
+    assert "text/event-stream" in r.headers.get("content-type", "").lower()
+    assert "streamed ok" in r.text
+    # Live quota headers from response MUST immediately update vault.db for acc02!
+    acc02_row = db.get_account("acc02")
+    assert acc02_row["quota_5h_used_pct"] == 99.0
+    assert acc02_row["quota_weekly_used_pct"] == 33.0
+    assert engine.status()["recent_requests"][0]["kind"] == "responses_sse"
+
+
+def test_gateway_masks_exhausted_response_quota_headers_when_pool_has_spare(tmp_path: Path) -> None:
+    """Do not forward 100% x-codex-primary-used-percent to app-server when another pool account is free."""
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    db.update_account("acc01", quota_5h_used_pct=10.0, quota_weekly_used_pct=15.0)
+    db.update_account("acc02", quota_5h_used_pct=20.0, quota_weekly_used_pct=25.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        async def _gen():
+            yield b'data: {"type":"response.output_text.delta","delta":"done"}\n\n'
+            yield b'data: {"type":"response.completed","response":{"id":"r_100"}}\n\n'
+
+        return UpstreamResponse(
+            status_code=200,
+            headers={
+                "content-type": "text/event-stream",
+                "x-codex-primary-used-percent": "100",
+                "x-codex-secondary-used-percent": "40",
+            },
+            chunks=_gen(),
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    r = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-hdr-mask"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200
+    assert r.headers["x-codexmgr-account"] == "acc01"
+    # DB gets the true 100% for acc01
+    assert db.get_account("acc01")["quota_5h_used_pct"] == 100.0
+    # Client receives masked pool quota (acc02's 20%) so ChatGPT.app does NOT lock input
+    assert int(float(r.headers["x-codex-primary-used-percent"])) == 20
+
+
+
