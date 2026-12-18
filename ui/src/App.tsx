@@ -17,6 +17,7 @@ import { ProxiesView } from './components/ProxiesView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
+import { AccountMetaModal } from './components/modals/AccountMetaModal';
 import { AddAccountsModal } from './components/modals/AddAccountsModal';
 import { AssignProxyModal } from './components/modals/AssignProxyModal';
 import {
@@ -69,6 +70,8 @@ export function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [editMetaAccount, setEditMetaAccount] = useState<AccountItem | null>(null);
+  const [poolBulkBusy, setPoolBulkBusy] = useState(false);
   const [twoFAlias, setTwoFAlias] = useState<string | null>(null);
   const [proxyModalMode, setProxyModalMode] = useState<
     | { kind: 'for_account'; account: AccountItem }
@@ -611,6 +614,78 @@ export function App() {
     [jobs]
   );
 
+  const handleToggleAutoSwitch = useCallback(
+    async (acc: AccountItem) => {
+      const next = acc.auto_switch_enabled === false;
+      setOverview((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          accounts: prev.accounts.map((a) =>
+            a.alias === acc.alias ? { ...a, auto_switch_enabled: next } : a
+          ),
+        };
+      });
+      try {
+        const res = await api.updateAccount(acc.alias, { auto_switch_enabled: next });
+        setOverview((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            accounts: prev.accounts.map((a) => (a.alias === acc.alias ? res.account : a)),
+            gateway: res.gateway !== undefined ? res.gateway : prev.gateway,
+          };
+        });
+      } catch (err) {
+        setOverview((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            accounts: prev.accounts.map((a) =>
+              a.alias === acc.alias ? { ...a, auto_switch_enabled: !next } : a
+            ),
+          };
+        });
+        notify(
+          'error',
+          'Не удалось обновить пул автопереключения',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handleSetAutoSwitchPool = useCallback(
+    async (enabled: boolean) => {
+      setPoolBulkBusy(true);
+      try {
+        const res = await api.setAutoSwitchPool({ enabled });
+        setOverview((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            accounts: prev.accounts.map((a) => ({ ...a, auto_switch_enabled: enabled })),
+            gateway: res.gateway !== undefined ? res.gateway : prev.gateway,
+          };
+        });
+        notify(
+          'info',
+          enabled ? 'Все аккаунты добавлены в авто-пул' : 'Все аккаунты сняты с авто-пула'
+        );
+      } catch (err) {
+        notify(
+          'error',
+          'Ошибка массового обновления пула',
+          err instanceof Error ? err.message : undefined
+        );
+      } finally {
+        setPoolBulkBusy(false);
+      }
+    },
+    [notify]
+  );
+
   const showSearch = section === 'accounts' || section === 'proxies';
 
   return (
@@ -657,7 +732,7 @@ export function App() {
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={
                     section === 'accounts'
-                      ? 'Поиск по alias, email, стране...'
+                      ? 'Поиск: alias, email, цена, заметка...'
                       : 'Поиск по IP, хосту, стране...'
                   }
                   className="w-full h-8 pl-8 pr-7 rounded-lg bg-[#111318] border border-white/[0.08] text-[12px] text-[#e6e8ec] placeholder:text-[#5c6574] focus:border-[#6e8eb2]/50"
@@ -756,6 +831,10 @@ export function App() {
                   onOpenProxyPicker={(acc) =>
                     setProxyModalMode({ kind: 'for_account', account: acc })
                   }
+                  onEditMeta={(acc) => setEditMetaAccount(acc)}
+                  onToggleAutoSwitch={(acc) => void handleToggleAutoSwitch(acc)}
+                  onSetAutoSwitchPool={(enabled) => void handleSetAutoSwitchPool(enabled)}
+                  poolBulkBusy={poolBulkBusy}
                   onRequestDelete={(acc, defaultBlacklist) =>
                     setConfirmDialog({
                       kind: 'delete_account',
@@ -835,6 +914,23 @@ export function App() {
         open={addModalOpen}
         onClose={() => setAddModalOpen(false)}
         onSuccess={() => void refreshAll(true)}
+        onNotify={notify}
+      />
+
+      <AccountMetaModal
+        account={editMetaAccount}
+        onClose={() => setEditMetaAccount(null)}
+        onSaved={(updated) => {
+          setOverview((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  accounts: prev.accounts.map((a) => (a.alias === updated.alias ? updated : a)),
+                }
+              : prev
+          );
+          void refreshAll(true);
+        }}
         onNotify={notify}
       />
 

@@ -30,6 +30,8 @@ ALLOWED_ACCOUNT_COLUMNS: frozenset[str] = frozenset(
         "email_change_ready",
         "cooldown_until",
         "notes",
+        "purchase_info",
+        "auto_switch_enabled",
     }
 )
 
@@ -114,6 +116,8 @@ class VaultDB:
                     email_change_ready INTEGER NOT NULL DEFAULT 0,
                     cooldown_until TEXT,
                     notes TEXT,
+                    purchase_info TEXT,
+                    auto_switch_enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -155,6 +159,8 @@ class VaultDB:
                 ("quota_5h_reset_at", "TEXT"),
                 ("quota_weekly_reset_at", "TEXT"),
                 ("quota_checked_at", "TEXT"),
+                ("purchase_info", "TEXT"),
+                ("auto_switch_enabled", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE accounts ADD COLUMN {col_name} {col_type}")
@@ -338,6 +344,8 @@ class VaultDB:
         totp_secret: str | None = None,
         aliasmode_profile_id: str | None = None,
         notes: str | None = None,
+        purchase_info: str | None = None,
+        auto_switch_enabled: bool = True,
     ) -> int:
         now = utc_now_iso()
         with self._connect() as conn:
@@ -346,11 +354,24 @@ class VaultDB:
                 INSERT INTO accounts (
                     alias, email, password, totp_secret,
                     proxy_id, aliasmode_profile_id, status, notes,
+                    purchase_info, auto_switch_enabled,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)
                 """,
-                (alias, email, password, totp_secret, proxy_id, aliasmode_profile_id, notes, now, now),
+                (
+                    alias,
+                    email,
+                    password,
+                    totp_secret,
+                    proxy_id,
+                    aliasmode_profile_id,
+                    notes,
+                    purchase_info,
+                    1 if auto_switch_enabled else 0,
+                    now,
+                    now,
+                ),
             )
             assert cur.lastrowid is not None
             return int(cur.lastrowid)
@@ -388,6 +409,31 @@ class VaultDB:
 
     def set_account_proxy(self, alias: str, proxy_id: int | None) -> None:
         self.update_account(alias, proxy_id=proxy_id)
+
+    def set_auto_switch_pool(
+        self,
+        *,
+        enabled: bool,
+        aliases: list[str] | None = None,
+    ) -> int:
+        val = 1 if enabled else 0
+        now = utc_now_iso()
+        with self._connect() as conn:
+            if aliases is not None:
+                cleaned = [a.strip() for a in aliases if a and a.strip()]
+                if not cleaned:
+                    return 0
+                placeholders = ",".join("?" for _ in cleaned)
+                cur = conn.execute(
+                    f"UPDATE accounts SET auto_switch_enabled = ?, updated_at = ? WHERE alias IN ({placeholders})",
+                    [val, now, *cleaned],
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE accounts SET auto_switch_enabled = ?, updated_at = ?",
+                    (val, now),
+                )
+            return int(cur.rowcount)
 
     def set_proxy_verdict(self, proxy_id: int, verdict: str, reason: str) -> None:
         with self._connect() as conn:

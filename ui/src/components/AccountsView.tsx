@@ -14,6 +14,7 @@ import {
   MailCheck,
   Monitor,
   MoreHorizontal,
+  Pencil,
   Phone,
   Play,
   Plus,
@@ -24,6 +25,7 @@ import {
   Smartphone,
   Snowflake,
   Sparkles,
+  Tag,
   Trash2,
   Zap,
 } from 'lucide-react';
@@ -63,6 +65,10 @@ interface Props {
   onRunAction: (alias: string, action: string, payload?: Record<string, unknown>) => void;
   onOpen2FA: (alias: string) => void;
   onOpenProxyPicker: (acc: AccountItem) => void;
+  onEditMeta: (acc: AccountItem) => void;
+  onToggleAutoSwitch: (acc: AccountItem) => void;
+  onSetAutoSwitchPool: (enabled: boolean) => void;
+  poolBulkBusy: boolean;
   onRequestDelete: (acc: AccountItem, defaultBlacklist: boolean) => void;
   onOpenAddModal: () => void;
   onNotify: (tone: 'success' | 'info' | 'warning' | 'error', title: string, description?: string) => void;
@@ -242,6 +248,10 @@ export function AccountsView({
   onRunAction,
   onOpen2FA,
   onOpenProxyPicker,
+  onEditMeta,
+  onToggleAutoSwitch,
+  onSetAutoSwitchPool,
+  poolBulkBusy,
   onRequestDelete,
   onOpenAddModal,
   onNotify,
@@ -279,6 +289,10 @@ export function AccountsView({
   const accounts = overview?.accounts ?? [];
   const activeAccount = accounts.find((a) => a.is_active) ?? null;
   const readyCount = accounts.filter((a) => a.status === 'codex_ready').length;
+  const poolSelectedCount = accounts.filter((a) => a.auto_switch_enabled !== false).length;
+  const poolReadyCount = accounts.filter(
+    (a) => a.status === 'codex_ready' && a.auto_switch_enabled !== false
+  ).length;
   const problemCount = accounts.filter(
     (a) => a.status === 'cooldown' || a.status === 'jailed_403' || a.status === 'probation' || a.in_cooldown
   ).length;
@@ -337,11 +351,15 @@ export function AccountsView({
         if (!q) return true;
         const country = a.proxy_info?.country?.toLowerCase() ?? '';
         const host = a.proxy_info?.host?.toLowerCase() ?? '';
+        const purchase = a.purchase_info?.toLowerCase() ?? '';
+        const note = a.notes?.toLowerCase() ?? '';
         return (
           a.alias.toLowerCase().includes(q) ||
           a.email.toLowerCase().includes(q) ||
           country.includes(q) ||
           host.includes(q) ||
+          purchase.includes(q) ||
+          note.includes(q) ||
           (a.status?.toLowerCase().includes(q) ?? false)
         );
       })
@@ -533,6 +551,39 @@ export function AccountsView({
           })}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          {accounts.length > 0 && (
+            <div
+              title={`Пул автопереключения (L7 Gateway): выбрано галочками ${poolSelectedCount} из ${accounts.length} (готовых к работе: ${poolReadyCount})`}
+              className="h-7 px-2 rounded-lg border border-white/[0.08] bg-[#14171f] text-[11px] inline-flex items-center gap-1.5"
+            >
+              <span className="font-mono-num text-[#c7cdd8]">
+                Авто-пул:{' '}
+                <span className={poolSelectedCount > 0 ? 'text-[#34d399]' : 'text-[#f0b454]'}>
+                  {poolSelectedCount}
+                </span>
+                <span className="text-[#626b7a]">/{accounts.length}</span>
+              </span>
+              <span className="w-px h-3 bg-white/[0.08]" />
+              <button
+                type="button"
+                disabled={poolBulkBusy || poolSelectedCount === accounts.length}
+                onClick={() => onSetAutoSwitchPool(true)}
+                className="text-[10.5px] text-[#8aa8c9] hover:text-[#e6e8ec] disabled:opacity-35 transition-colors"
+              >
+                Все
+              </button>
+              <span className="text-[#4a5260]">·</span>
+              <button
+                type="button"
+                disabled={poolBulkBusy || poolSelectedCount === 0}
+                onClick={() => onSetAutoSwitchPool(false)}
+                className="text-[10.5px] text-[#8a93a2] hover:text-[#f0b454] disabled:opacity-35 transition-colors"
+              >
+                Снять
+              </button>
+            </div>
+          )}
+
           {overview?.gateway?.running && (
             <span
               title={`L7 Авто-диспетчер активен на 127.0.0.1:${overview.gateway.bound_port ?? overview.gateway.port} · Готовых аккаунтов: ${overview.gateway.healthy_candidates} · Автопереключений: ${overview.gateway.stats?.failovers ?? 0}`}
@@ -729,87 +780,148 @@ export function AccountsView({
               (isCooldownExpired || acc.status === 'session_expired');
             const isSwitching = switchingAlias === acc.alias;
             const pInfo = acc.proxy_info;
+            const inAutoPool = acc.auto_switch_enabled !== false;
 
             return (
               <div
                 key={acc.alias}
-                className={`relative rounded-xl border transition-colors px-3.5 py-2.5 ${
+                className={`group relative rounded-xl border transition-colors px-3.5 py-2.5 ${
                   acc.is_active
                     ? 'bg-[#121716] border-[#22c58b]/40 shadow-[inset_2px_0_0_#22c58b]'
                     : 'bg-[#111318] border-white/[0.07] hover:border-white/[0.13]'
                 }`}
               >
-                <div className="grid grid-cols-1 xl:grid-cols-[minmax(250px,1.35fr)_minmax(215px,1.05fr)_minmax(155px,0.8fr)_auto] gap-2.5 items-center">
-                  {/* Column 1: Identity */}
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
-                      <span className="text-[13.5px] font-semibold text-[#f0f2f6] tracking-[-0.01em] shrink-0">
-                        {acc.alias}
-                      </span>
-                      {acc.is_active && (
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-[0.04em] bg-[#22c58b]/18 text-[#34d399] border border-[#22c58b]/35 shrink-0">
-                          АКТИВЕН
-                        </span>
-                      )}
-                      <span
-                        title={st.hint}
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border shrink-0 cursor-help ${st.badge}`}
-                      >
-                        <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
-                        {st.label}
-                      </span>
-                      {acc.plan_type && (
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-[0.04em] bg-white/[0.06] text-[#c7cdd8] border border-white/[0.08] shrink-0">
-                          {acc.plan_type}
-                        </span>
-                      )}
-                    </div>
+                <div className="grid grid-cols-1 xl:grid-cols-[minmax(270px,1.35fr)_minmax(215px,1.05fr)_minmax(155px,0.8fr)_auto] gap-2.5 items-center">
+                  {/* Column 1: Pool checkbox + Identity */}
+                  <div className="min-w-0 flex items-start gap-2.5">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={inAutoPool}
+                      aria-label={`Автопереключение для ${acc.alias}`}
+                      onClick={() => onToggleAutoSwitch(acc)}
+                      title={
+                        inAutoPool
+                          ? 'В пуле автопереключения (L7 Gateway) — нажмите, чтобы исключить'
+                          : 'Исключён из автопереключения — нажмите, чтобы вернуть в пул'
+                      }
+                      className={`mt-[3px] w-4 h-4 rounded-[4px] border flex items-center justify-center shrink-0 transition-colors ${
+                        inAutoPool
+                          ? 'bg-[#22c58b]/18 border-[#22c58b]/55 text-[#34d399] hover:bg-[#22c58b]/28'
+                          : 'bg-[#0b0c0f] border-white/[0.18] hover:border-white/[0.38] text-transparent'
+                      }`}
+                    >
+                      <Check className="w-2.5 h-2.5 stroke-[2.75]" />
+                    </button>
 
-                    <div className="flex items-center gap-1.5 flex-nowrap text-[11.5px] min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyEmail(acc)}
-                        title={`Скопировать email: ${acc.email}`}
-                        className="inline-flex items-center gap-1 text-[#98a0ae] hover:text-[#e6e8ec] transition-colors min-w-0 max-w-[190px]"
-                      >
-                        <span className="truncate">{acc.email}</span>
-                        {copiedEmailAlias === acc.alias ? (
-                          <Check className="w-3 h-3 text-[#22c58b] shrink-0" />
-                        ) : (
-                          <Copy className="w-3 h-3 opacity-50 shrink-0" />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden">
+                        <span className="text-[13.5px] font-semibold text-[#f0f2f6] tracking-[-0.01em] shrink-0">
+                          {acc.alias}
+                        </span>
+                        {acc.is_active && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-[0.04em] bg-[#22c58b]/18 text-[#34d399] border border-[#22c58b]/35 shrink-0">
+                            АКТИВЕН
+                          </span>
                         )}
-                      </button>
-
-                      {acc.phone && (
                         <span
-                          className="inline-flex items-center gap-0.5 text-[10.5px] text-[#7c8594] font-mono-num shrink-0"
-                          title={`Телефон: ${acc.phone}`}
+                          title={st.hint}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border shrink-0 cursor-help ${st.badge}`}
                         >
-                          <Smartphone className="w-3 h-3" />
+                          <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                          {st.label}
                         </span>
-                      )}
+                        {acc.plan_type && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-[0.04em] bg-white/[0.06] text-[#c7cdd8] border border-white/[0.08] shrink-0">
+                            {acc.plan_type}
+                          </span>
+                        )}
+                        {acc.purchase_info && (
+                          <button
+                            type="button"
+                            onClick={() => onEditMeta(acc)}
+                            title={`Цена / способ покупки: ${acc.purchase_info} (клик — изменить)`}
+                            className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1a202c] hover:bg-[#232b3a] text-[#b9cde6] border border-[#6e8eb2]/25 truncate max-w-[130px] transition-colors"
+                          >
+                            {acc.purchase_info}
+                          </button>
+                        )}
+                      </div>
 
-                      {cdRemaining > 0 ? (
-                        <span
-                          title={`Отлёга до ${formatDateTimeShort(acc.cooldown_until)} — не дёргать до окончания таймера`}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5a03b]/12 text-[#f0b454] border border-[#e5a03b]/25 font-mono-num text-[10.5px] shrink-0 whitespace-nowrap cursor-help"
+                      <div className="flex items-center gap-1.5 flex-nowrap text-[11.5px] min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyEmail(acc)}
+                          title={`Скопировать email: ${acc.email}`}
+                          className="inline-flex items-center gap-1 text-[#98a0ae] hover:text-[#e6e8ec] transition-colors min-w-0 max-w-[185px]"
                         >
-                          <Clock className="w-2.5 h-2.5" />
-                          {formatRemainingSeconds(cdRemaining)}
-                        </span>
-                      ) : isCooldownExpired ? (
-                        <span
-                          title="Таймер отлёги истёк — нажмите «Восстановить» (релогин + проверка Jail; при сохранении джейла отлёга удвоится)"
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#5eead4] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap cursor-help"
-                        >
-                          Отлёга вышла
-                        </span>
-                      ) : null}
+                          <span className="truncate">{acc.email}</span>
+                          {copiedEmailAlias === acc.alias ? (
+                            <Check className="w-3 h-3 text-[#22c58b] shrink-0" />
+                          ) : (
+                            <Copy className="w-3 h-3 opacity-50 shrink-0" />
+                          )}
+                        </button>
 
-                      {acc.email_change_ready && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#34d399] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap">
-                          Email ✓
-                        </span>
+                        {acc.phone && (
+                          <span
+                            className="inline-flex items-center gap-0.5 text-[10.5px] text-[#7c8594] font-mono-num shrink-0"
+                            title={`Телефон: ${acc.phone}`}
+                          >
+                            <Smartphone className="w-3 h-3" />
+                          </span>
+                        )}
+
+                        {cdRemaining > 0 ? (
+                          <span
+                            title={`Отлёга до ${formatDateTimeShort(acc.cooldown_until)} — не дёргать до окончания таймера`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#e5a03b]/12 text-[#f0b454] border border-[#e5a03b]/25 font-mono-num text-[10.5px] shrink-0 whitespace-nowrap cursor-help"
+                          >
+                            <Clock className="w-2.5 h-2.5" />
+                            {formatRemainingSeconds(cdRemaining)}
+                          </span>
+                        ) : isCooldownExpired ? (
+                          <span
+                            title="Таймер отлёги истёк — нажмите «Восстановить» (релогин + проверка Jail; при сохранении джейла отлёга удвоится)"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#5eead4] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap cursor-help"
+                          >
+                            Отлёга вышла
+                          </span>
+                        ) : null}
+
+                        {acc.email_change_ready && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#22c58b]/12 text-[#34d399] border border-[#22c58b]/25 text-[10.5px] font-medium shrink-0 whitespace-nowrap">
+                            Email ✓
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => onEditMeta(acc)}
+                          title={
+                            acc.purchase_info || acc.notes
+                              ? 'Изменить цену и заметку'
+                              : 'Добавить цену / способ покупки и заметку'
+                          }
+                          className={`p-0.5 rounded text-[#7c8594] hover:text-[#dce0e8] transition-opacity shrink-0 ${
+                            acc.purchase_info || acc.notes
+                              ? 'opacity-45 group-hover:opacity-100'
+                              : 'opacity-0 group-hover:opacity-75 hover:!opacity-100'
+                          }`}
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      {acc.notes && (
+                        <button
+                          type="button"
+                          onClick={() => onEditMeta(acc)}
+                          title={`${acc.notes} (клик — изменить)`}
+                          className="block max-w-full text-left text-[11px] leading-tight text-[#7c8594] hover:text-[#b6becb] truncate transition-colors"
+                        >
+                          {acc.notes}
+                        </button>
                       )}
                     </div>
                   </div>
@@ -1262,6 +1374,14 @@ export function AccountsView({
               />
             )}
 
+            <MenuBtn
+              icon={Tag}
+              label="Цена и заметка"
+              onClick={() => {
+                onEditMeta(menuAnchor.account);
+                setMenuAnchor(null);
+              }}
+            />
             <MenuBtn
               icon={Globe}
               label="Сменить прокси"

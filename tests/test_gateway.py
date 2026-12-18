@@ -431,3 +431,64 @@ def test_gateway_service_requests_match_signed_in_account_and_unlock_usage(tmp_p
     assert body_use["rate_limit"]["limit_reached"] is False
     assert db.get_account("acc02")["quota_5h_used_pct"] == 100.0
     assert len(engine.status()["recent_requests"]) == 2
+
+
+def test_gateway_respects_auto_switch_enabled_pool(tmp_path):
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    # acc01 has lower quota (15%) than acc02 (25%), so normally acc01 is chosen first.
+    # Disable acc01 from the auto-switch pool -> gateway MUST route chats only to acc02.
+    db.update_account("acc01", auto_switch_enabled=0)
+
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    seen_proxies: list[str] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        seen_proxies.append(proxy_url)
+        return _make_upstream_resp(200, [b'data: {"type":"response.completed"}\n\n'])
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    st = engine.status()
+    assert st["healthy_candidates"] == 1
+    assert st["candidate_aliases"] == ["acc02"]
+    assert st["pool_selected_count"] == 1
+    assert st["pool_total_count"] == 2
+
+    client = TestClient(create_gateway_app(engine))
+    r1 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-pool-1"},
+        json={"model": "gpt-5.4", "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r1.status_code == 200
+    assert r1.headers["x-codexmgr-account"] == "acc02"
+    assert seen_proxies == ["http://u2:pw2@10.0.0.2:8002"]
+
+    # Now re-enable acc01 and disable acc02 -> existing sticky chat seamlessly moves to acc01
+    db.update_account("acc01", auto_switch_enabled=1)
+    db.update_account("acc02", auto_switch_enabled=0)
+    r2 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-pool-1"},
+        json={"model": "gpt-5.4", "input": [{"type": "message", "role": "user", "content": "next"}]},
+    )
+    assert r2.status_code == 200
+    assert r2.headers["x-codexmgr-account"] == "acc01"
+    assert seen_proxies[-1] == "http://u1:pw1@10.0.0.1:8001"
+
+    # Disable all accounts -> chat fails closed with 503, while service request for signed-in acc02 still works
+    db.set_auto_switch_pool(enabled=False)
+    r3 = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "chat-pool-1"},
+        json={"model": "gpt-5.4", "input": [{"type": "message", "role": "user", "content": "none"}]},
+    )
+    assert r3.status_code == 503
+
+    r_svc = client.get("/backend-api/wham/accounts/check", headers={"ChatGPT-Account-Id": "org-acc02"})
+    assert r_svc.status_code == 200
+    assert r_svc.headers["x-codexmgr-account"] == "acc02"
+

@@ -142,6 +142,10 @@ def _sanitize_account(acc: dict[str, Any], proxy_row: dict[str, Any] | None = No
         "email_change_ready": bool(acc.get("email_change_ready")),
         "cooldown_until": acc.get("cooldown_until"),
         "notes": acc.get("notes"),
+        "purchase_info": acc.get("purchase_info"),
+        "auto_switch_enabled": bool(
+            1 if acc.get("auto_switch_enabled") is None else acc.get("auto_switch_enabled")
+        ),
         "created_at": acc.get("created_at"),
         "updated_at": acc.get("updated_at"),
     }
@@ -532,6 +536,8 @@ def acc_add(
     profile_id: str | None = typer.Option(None, "--profile-id", help="Привязать существующий ID профиля AliasMode"),
     no_create_profile: bool = typer.Option(False, "--no-create-profile", help="Не создавать профиль в AliasMode"),
     notes: str | None = typer.Option(None, "--notes", help="Заметка"),
+    purchase: str | None = typer.Option(None, "--purchase", help="Цена / способ покупки (напр. 'FunPay · 200₽')"),
+    auto_switch: bool = typer.Option(True, "--auto-switch/--no-auto-switch", help="Включить аккаунт в пул автопереключения L7 Gateway"),
     as_json: bool = typer.Option(False, "--json", help="Вывод в формате JSON"),
 ) -> None:
     if not password and not no_create_profile:
@@ -666,7 +672,9 @@ def acc_add(
             proxy_id=proxy_row["id"] if proxy_row else None,
             totp_secret=norm_totp,
             aliasmode_profile_id=resolved_profile_id,
-            notes=notes,
+            notes=notes.strip() if notes and notes.strip() else None,
+            purchase_info=purchase.strip() if purchase and purchase.strip() else None,
+            auto_switch_enabled=auto_switch,
         )
     except Exception as exc:
         msg = f"Не удалось создать аккаунт '{alias}': {exc}"
@@ -690,6 +698,41 @@ def acc_add(
         console.print(f"[green]Аккаунт '{alias}' создан (profile={resolved_profile_id or '-'})[/green]")
         if warning:
             console.print(f"[yellow]{warning}[/yellow]")
+
+
+@acc_app.command("edit")
+def acc_edit(
+    alias: str = typer.Argument(..., help="Алиас аккаунта"),
+    purchase: str | None = typer.Option(None, "--purchase", help="Цена / способ покупки (пустая строка очищает)"),
+    notes: str | None = typer.Option(None, "--notes", help="Свободная заметка (пустая строка очищает)"),
+    auto_switch: bool | None = typer.Option(
+        None,
+        "--auto-switch/--no-auto-switch",
+        help="Включить или исключить аккаунт из пула автопереключения L7 Gateway",
+    ),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    _, db = _ctx()
+    acc = _require_account(db, alias, as_json)
+    updates: dict[str, Any] = {}
+    if purchase is not None:
+        updates["purchase_info"] = purchase.strip() or None
+    if notes is not None:
+        updates["notes"] = notes.strip() or None
+    if auto_switch is not None:
+        updates["auto_switch_enabled"] = 1 if auto_switch else 0
+    if updates:
+        db.update_account(alias, **updates)
+    updated = db.get_account(alias)
+    assert updated is not None
+    proxy_row = db.get_proxy(updated["proxy_id"]) if updated.get("proxy_id") else None
+    payload = {"ok": True, "account": _sanitize_account(updated, proxy_row)}
+    if as_json:
+        _emit_json(payload)
+    else:
+        pool_label = "в пуле авто" if updated.get("auto_switch_enabled", 1) else "вне пула авто"
+        purchase_suffix = f", {updated['purchase_info']}" if updated.get("purchase_info") else ""
+        console.print(f"[green]Обновлён '{alias}'[/green] ({pool_label}{purchase_suffix})")
 
 
 @acc_app.command("set-proxy")
@@ -997,7 +1040,7 @@ def acc_login(
         if not keep_open:
             _close_profile_quiet(settings, session.profile_id)
     elif res.status == "deactivated":
-        db.update_account(alias, status="deactivated", notes=res.message)
+        db.update_account(alias, status="deactivated")
         if not keep_open:
             _close_profile_quiet(settings, session.profile_id)
 
@@ -1173,7 +1216,7 @@ def acc_onboard(
         steps_log.append({"step": step_name, "ok": False, "status": res.status, "message": res.message})
         db.log_event(acc["id"], f"onboard_{step_name}", res.status, {"message": res.message})
         if res.status == "deactivated":
-            db.update_account(alias, status="deactivated", notes=res.message)
+            db.update_account(alias, status="deactivated")
             _close_profile_quiet(settings, session.profile_id)
         payload = {
             "ok": False,

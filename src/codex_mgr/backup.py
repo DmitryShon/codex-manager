@@ -278,6 +278,10 @@ def export_backup(
                 "email_change_ready": int(acc.get("email_change_ready") or 0),
                 "cooldown_until": acc.get("cooldown_until"),
                 "notes": acc.get("notes"),
+                "purchase_info": acc.get("purchase_info"),
+                "auto_switch_enabled": int(
+                    1 if acc.get("auto_switch_enabled") is None else acc.get("auto_switch_enabled")
+                ),
                 "created_at": acc.get("created_at"),
                 "updated_at": acc.get("updated_at"),
                 "credential_history": history,
@@ -511,6 +515,12 @@ def import_backup(
                     "email_change_ready": int(acc_in.get("email_change_ready") or 0),
                     "cooldown_until": acc_in.get("cooldown_until"),
                     "notes": acc_in.get("notes"),
+                    "purchase_info": acc_in.get("purchase_info"),
+                    "auto_switch_enabled": int(
+                        1
+                        if acc_in.get("auto_switch_enabled") is None
+                        else (1 if acc_in.get("auto_switch_enabled") else 0)
+                    ),
                 }
                 # Double-check against ALLOWED_ACCOUNT_COLUMNS
                 cols = [k for k in update_fields if k in ALLOWED_ACCOUNT_COLUMNS]
@@ -530,9 +540,10 @@ def import_backup(
                         quota_5h_used_pct, quota_weekly_used_pct,
                         token_expires_at, first_login_at,
                         email_change_after, email_change_ready,
-                        cooldown_until, notes, created_at, updated_at
+                        cooldown_until, notes, purchase_info, auto_switch_enabled,
+                        created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         alias,
@@ -553,6 +564,12 @@ def import_backup(
                         int(acc_in.get("email_change_ready") or 0),
                         acc_in.get("cooldown_until"),
                         acc_in.get("notes"),
+                        acc_in.get("purchase_info"),
+                        int(
+                            1
+                            if acc_in.get("auto_switch_enabled") is None
+                            else (1 if acc_in.get("auto_switch_enabled") else 0)
+                        ),
                         acc_in.get("created_at") or now,
                         acc_in.get("updated_at") or now,
                     ),

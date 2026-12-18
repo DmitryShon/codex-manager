@@ -80,9 +80,44 @@ export const api = {
     auto_proxy: boolean;
     no_create_profile: boolean;
     notes?: string | null;
+    purchase_info?: string | null;
+    auto_switch_enabled?: boolean;
     mode: 'normal' | 'new_account';
   }): Promise<{ ok: boolean; account: AccountItem; warning: string | null }> {
     return request('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateAccount(
+    alias: string,
+    payload: {
+      purchase_info?: string | null;
+      notes?: string | null;
+      auto_switch_enabled?: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    account: AccountItem;
+    gateway?: import('./types').GatewayStatus | null;
+  }> {
+    return request(`/api/accounts/${encodeURIComponent(alias)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  setAutoSwitchPool(payload: {
+    enabled: boolean;
+    aliases?: string[] | null;
+  }): Promise<{
+    ok: boolean;
+    enabled: boolean;
+    updated: number;
+    gateway?: import('./types').GatewayStatus | null;
+  }> {
+    return request('/api/accounts/auto-switch-pool', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -105,6 +140,9 @@ export const api = {
     alias_prefix?: string;
     auto_proxy: boolean;
     no_create_profile: boolean;
+    purchase_info?: string | null;
+    notes?: string | null;
+    auto_switch_enabled?: boolean;
     mode: 'normal' | 'new_account';
   }): Promise<BatchAddResponse> {
     return request('/api/accounts/batch', {

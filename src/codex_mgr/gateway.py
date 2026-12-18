@@ -805,6 +805,9 @@ class CodexGatewayEngine:
             alias = str(acc["alias"])
             if alias in excluded or self._is_temp_blocked(alias):
                 continue
+            # Respect user's auto-switch pool checkbox (default enabled=1 when unset)
+            if acc.get("auto_switch_enabled") is not None and not int(acc.get("auto_switch_enabled")):
+                continue
             # Strictly only codex_ready accounts (never deactivated, jailed_403, probation, cooldown, session_expired)
             if acc.get("status") != "codex_ready":
                 continue
@@ -1005,6 +1008,12 @@ class CodexGatewayEngine:
     def status(self) -> dict[str, Any]:
         self._prune_stale()
         cfg = self.settings_store.load()
+        all_accounts = self.db.list_accounts()
+        pool_selected_aliases = [
+            str(a["alias"])
+            for a in all_accounts
+            if a.get("auto_switch_enabled") is None or bool(int(a.get("auto_switch_enabled")))
+        ]
         candidates = self._list_candidates()
         with self._lock:
             sticky_list = [
@@ -1028,6 +1037,9 @@ class CodexGatewayEngine:
             "failover_threshold_pct": cfg.gateway_failover_threshold_pct,
             "healthy_candidates": len(candidates),
             "candidate_aliases": [c.alias for c in candidates],
+            "pool_selected_count": len(pool_selected_aliases),
+            "pool_total_count": len(all_accounts),
+            "pool_selected_aliases": pool_selected_aliases,
             "temp_blocked_aliases": temp_blocked,
             "sticky_sessions": sticky_list,
             "recent_failovers": recent_failovers,

@@ -1147,6 +1147,106 @@ def test_find_reset_expired_aliases_and_selective_auto_check(tmp_path):
     assert _find_reset_expired_aliases(rt, now_utc=now) == set()
 
 
+def test_account_meta_patch_pool_bulk_and_backup_roundtrip(tmp_path):
+    from codex_mgr.backup import export_backup, import_backup
+
+    settings = _make_settings(tmp_path)
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+    p1 = db.upsert_proxy("http://1.1.1.1:8080", "1.1.1.1", 8080, None, None)
+    db.set_proxy_verdict(p1, "good", "ok")
+    p2 = db.upsert_proxy("http://2.2.2.2:8080", "2.2.2.2", 8080, None, None)
+    db.set_proxy_verdict(p2, "good", "ok")
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_home",
+        enable_router=False,
+        enable_gateway=False,
+        enable_scheduler=False,
+    )
+    with TestClient(app) as client:
+        c1 = client.post(
+            "/api/accounts",
+            json={
+                "alias": "cheap01",
+                "email": "cheap01@example.com",
+                "password": "pw1",
+                "auto_proxy": True,
+                "no_create_profile": True,
+                "purchase_info": "FunPay · 200₽",
+                "notes": "мало осталось",
+            },
+        )
+        assert c1.status_code == 200
+        acc1 = c1.json()["account"]
+        assert acc1["purchase_info"] == "FunPay · 200₽"
+        assert acc1["notes"] == "мало осталось"
+        assert acc1["auto_switch_enabled"] is True
+
+        c2 = client.post(
+            "/api/accounts",
+            json={
+                "alias": "vip01",
+                "email": "vip01@example.com",
+                "password": "pw2",
+                "auto_proxy": True,
+                "no_create_profile": True,
+                "purchase_info": "Личный · $20",
+                "auto_switch_enabled": False,
+            },
+        )
+        assert c2.status_code == 200
+        assert c2.json()["account"]["auto_switch_enabled"] is False
+
+        # PATCH individual account metadata & auto_switch_enabled
+        p_res = client.patch(
+            "/api/accounts/vip01",
+            json={"notes": "беречь, основной", "purchase_info": "Личный · $25", "auto_switch_enabled": True},
+        )
+        assert p_res.status_code == 200
+        patched = p_res.json()["account"]
+        assert patched["notes"] == "беречь, основной"
+        assert patched["purchase_info"] == "Личный · $25"
+        assert patched["auto_switch_enabled"] is True
+
+        # Clear notes without touching purchase_info
+        p_clear = client.patch("/api/accounts/cheap01", json={"notes": ""})
+        assert p_clear.status_code == 200
+        assert p_clear.json()["account"]["notes"] is None
+        assert p_clear.json()["account"]["purchase_info"] == "FunPay · 200₽"
+
+        # Bulk toggle pool off & on
+        b_off = client.post("/api/accounts/auto-switch-pool", json={"enabled": False})
+        assert b_off.status_code == 200
+        assert b_off.json()["updated"] == 2
+        assert all(a["auto_switch_enabled"] is False for a in client.get("/api/overview").json()["accounts"])
+
+        b_one = client.post("/api/accounts/auto-switch-pool", json={"enabled": True, "aliases": ["cheap01"]})
+        assert b_one.status_code == 200
+        assert b_one.json()["updated"] == 1
+        by_alias = {a["alias"]: a for a in client.get("/api/overview").json()["accounts"]}
+        assert by_alias["cheap01"]["auto_switch_enabled"] is True
+        assert by_alias["vip01"]["auto_switch_enabled"] is False
+
+    # Backup export + restore preserves purchase_info and auto_switch_enabled
+    payload = export_backup(settings, db, include_env=False, include_sessions=False)
+    dst_settings = _make_settings(tmp_path / "restored")
+    dst_db = VaultDB(dst_settings.db_path)
+    dst_db.init_schema()
+    import_backup(dst_settings, dst_db, payload, mode="replace", include_env=False, include_sessions=False)
+
+    r_cheap = dst_db.get_account("cheap01")
+    r_vip = dst_db.get_account("vip01")
+    assert r_cheap is not None and r_vip is not None
+    assert r_cheap["purchase_info"] == "FunPay · 200₽"
+    assert int(r_cheap["auto_switch_enabled"]) == 1
+    assert r_vip["purchase_info"] == "Личный · $25"
+    assert r_vip["notes"] == "беречь, основной"
+    assert int(r_vip["auto_switch_enabled"]) == 0
+
+
+
 
 
 

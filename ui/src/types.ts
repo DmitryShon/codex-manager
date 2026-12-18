@@ -53,6 +53,8 @@ export interface AccountItem {
   in_cooldown: boolean;
   cooldown_remaining_sec: number | null;
   notes: string | null;
+  purchase_info: string | null;
+  auto_switch_enabled: boolean;
   created_at: string;
   updated_at: string;
   is_active: boolean;
@@ -142,6 +144,9 @@ export interface GatewayStatus {
   failover_threshold_pct: number;
   healthy_candidates: number;
   candidate_aliases: string[];
+  pool_selected_count?: number;
+  pool_total_count?: number;
+  pool_selected_aliases?: string[];
   temp_blocked_aliases: string[];
   sticky_sessions: GatewayStickySession[];
   recent_failovers: GatewayFailoverItem[];

@@ -248,6 +248,10 @@ def _sanitize_account_rich(
         "in_cooldown": in_cd,
         "cooldown_remaining_sec": _remaining_seconds(cd_until) if in_cd else 0,
         "notes": acc.get("notes"),
+        "purchase_info": acc.get("purchase_info"),
+        "auto_switch_enabled": bool(
+            1 if acc.get("auto_switch_enabled") is None else acc.get("auto_switch_enabled")
+        ),
         "created_at": acc.get("created_at"),
         "updated_at": acc.get("updated_at"),
         "is_active": acc["alias"] == active_alias,
@@ -442,8 +446,21 @@ class CreateAccountRequest(BaseModel):
     auto_proxy: bool = True
     profile_id: str | None = None
     no_create_profile: bool = False
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+    purchase_info: str | None = Field(default=None, max_length=120)
+    auto_switch_enabled: bool = True
     mode: str = "normal"  # normal | new_account
+
+
+class UpdateAccountRequest(BaseModel):
+    purchase_info: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+    auto_switch_enabled: bool | None = None
+
+
+class AutoSwitchPoolRequest(BaseModel):
+    enabled: bool
+    aliases: list[str] | None = None
 
 
 class BatchPreviewRequest(BaseModel):
@@ -458,6 +475,9 @@ class BatchAddRequest(BaseModel):
     alias_prefix: str = "acc"
     auto_proxy: bool = True
     no_create_profile: bool = False
+    purchase_info: str | None = Field(default=None, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+    auto_switch_enabled: bool = True
     mode: str = "normal"  # normal | new_account
 
 
@@ -953,6 +973,8 @@ def _create_account_record(
     profile_id: str | None = None,
     no_create_profile: bool = False,
     notes: str | None = None,
+    purchase_info: str | None = None,
+    auto_switch_enabled: bool = True,
     mode: str = "normal",
 ) -> tuple[dict[str, Any], str | None]:
     bl_entry = rt.db.get_blacklist_entry(email)
@@ -1007,10 +1029,11 @@ def _create_account_record(
         with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
             resolved_profile_id = drv.create_profile(alias, _parsed_from_row(proxy_row), group="codex")
 
-    note_final = notes
+    note_final = notes.strip() if isinstance(notes, str) and notes.strip() else None
     if mode == "new_account":
         tag = "[new_account: перепривязка после 24ч]"
         note_final = f"{note_final} {tag}".strip() if note_final else tag
+    purchase_final = purchase_info.strip() if isinstance(purchase_info, str) and purchase_info.strip() else None
 
     acc_id = rt.db.create_account(
         alias=alias,
@@ -1020,6 +1043,8 @@ def _create_account_record(
         totp_secret=norm_totp,
         aliasmode_profile_id=resolved_profile_id,
         notes=note_final,
+        purchase_info=purchase_final,
+        auto_switch_enabled=auto_switch_enabled,
     )
     account_dir(rt.settings, alias)
     rt.db.log_event(acc_id, "account_add", "ok", {"proxy_id": proxy_row["id"] if proxy_row else None, "mode": mode})
@@ -1947,7 +1972,7 @@ def _execute_browser_action_job(
                     upd["subscription_expires_at"] = res.data["subscription_expires_at"]
                 rt.db.update_account(alias, **upd)
             elif res.status == "deactivated":
-                rt.db.update_account(alias, status="deactivated", notes=res.message)
+                rt.db.update_account(alias, status="deactivated")
             rt.db.log_event(acc["id"], "login", res.status, {"message": res.message})
             return strip_secrets(res.to_dict())
 
@@ -1981,7 +2006,7 @@ def _execute_browser_action_job(
             res = _maybe_reopen_visible(rt.settings, session, res)
             if not res.ok:
                 if res.status == "deactivated":
-                    rt.db.update_account(alias, status="deactivated", notes=res.message)
+                    rt.db.update_account(alias, status="deactivated")
                     if req.close_profile:
                         try:
                             with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
@@ -2464,6 +2489,8 @@ def create_app(
                 profile_id=req.profile_id,
                 no_create_profile=req.no_create_profile,
                 notes=req.notes,
+                purchase_info=req.purchase_info,
+                auto_switch_enabled=req.auto_switch_enabled,
                 mode=req.mode,
             )
         except (ValueError, AliasModeError) as exc:
@@ -2531,6 +2558,9 @@ def create_app(
                     totp=item.get("totp_secret"),
                     auto_proxy=req.auto_proxy,
                     no_create_profile=req.no_create_profile,
+                    notes=req.notes,
+                    purchase_info=req.purchase_info,
+                    auto_switch_enabled=req.auto_switch_enabled,
                     mode=req.mode,
                 )
                 proxy_row = rt.db.get_proxy(acc["proxy_id"]) if acc.get("proxy_id") else None
@@ -2550,6 +2580,50 @@ def create_app(
             "added": added,
             "skipped": skipped,
             "errors": errors,
+        }
+
+    @app.patch("/api/accounts/{alias}")
+    def api_update_account(alias: str, req: UpdateAccountRequest) -> dict[str, Any]:
+        acc = rt.db.get_account(alias)
+        if not acc:
+            raise HTTPException(status_code=404, detail=f"Аккаунт '{alias}' не найден")
+
+        updates: dict[str, Any] = {}
+        if "purchase_info" in req.model_fields_set:
+            val = req.purchase_info.strip() if isinstance(req.purchase_info, str) else None
+            updates["purchase_info"] = val or None
+        if "notes" in req.model_fields_set:
+            val = req.notes.strip() if isinstance(req.notes, str) else None
+            updates["notes"] = val or None
+        if "auto_switch_enabled" in req.model_fields_set and req.auto_switch_enabled is not None:
+            updates["auto_switch_enabled"] = 1 if req.auto_switch_enabled else 0
+
+        if updates:
+            rt.db.update_account(alias, **updates)
+            rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "update"})
+
+        updated = rt.db.get_account(alias)
+        assert updated is not None
+        proxy_row = rt.db.get_proxy(updated["proxy_id"]) if updated.get("proxy_id") else None
+        active_alias = detect_active_alias(rt.settings, rt.db, rt.settings_store, codex_dir=rt.codex_dir)
+        return {
+            "ok": True,
+            "account": _sanitize_account_rich(rt.settings, rt.db, updated, proxy_row, active_alias=active_alias),
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
+        }
+
+    @app.post("/api/accounts/auto-switch-pool")
+    def api_set_auto_switch_pool(req: AutoSwitchPoolRequest) -> dict[str, Any]:
+        updated = rt.db.set_auto_switch_pool(enabled=req.enabled, aliases=req.aliases)
+        rt.jobs.broadcast(
+            "overview_changed",
+            {"action": "auto_switch_pool", "enabled": req.enabled, "updated": updated},
+        )
+        return {
+            "ok": True,
+            "enabled": req.enabled,
+            "updated": updated,
+            "gateway": rt.gateway.status() if rt.gateway is not None else None,
         }
 
     @app.post("/api/accounts/check-all-quotas")

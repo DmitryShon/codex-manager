@@ -40,6 +40,7 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
   const [password, setPassword] = useState('');
   const [totp, setTotp] = useState('');
   const [proxy, setProxy] = useState('');
+  const [purchaseInfo, setPurchaseInfo] = useState('');
   const [notes, setNotes] = useState('');
 
   // Batch tab
@@ -70,6 +71,7 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
     setPassword('');
     setTotp('');
     setProxy('');
+    setPurchaseInfo('');
     setNotes('');
     setAccountsText('');
     setTotpText('');
@@ -168,6 +170,7 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
         proxy: proxy.trim() || null,
         auto_proxy: proxy.trim() ? false : autoProxy,
         no_create_profile: noCreateProfile,
+        purchase_info: purchaseInfo.trim() || null,
         notes: notes.trim() || null,
         mode,
       });
@@ -200,6 +203,8 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
         alias_prefix: aliasPrefix.trim() || 'acc',
         auto_proxy: autoProxy,
         no_create_profile: noCreateProfile,
+        purchase_info: purchaseInfo.trim() || null,
+        notes: notes.trim() || null,
         mode,
       });
       const addedCount = res.added.length;
@@ -494,15 +499,30 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
                   />
                 </div>
                 <div>
-                  <label className="block text-[11.5px] text-[#98a0ae] mb-1">Заметка (опц.)</label>
+                  <label className="block text-[11.5px] text-[#98a0ae] mb-1">
+                    Цена / способ покупки (опц.)
+                  </label>
                   <input
                     type="text"
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Партия / источник"
+                    maxLength={120}
+                    value={purchaseInfo}
+                    onChange={(e) => setPurchaseInfo(e.target.value)}
+                    placeholder="FunPay · 200₽"
                     className="w-full h-9 px-3 rounded-lg bg-[#0b0c0f] border border-white/[0.1] text-[12.5px] text-[#e6e8ec] placeholder:text-[#555e6d]"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-[11.5px] text-[#98a0ae] mb-1">Заметка (опц.)</label>
+                <input
+                  type="text"
+                  maxLength={1000}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Напр.: мало осталось, расходник..."
+                  className="w-full h-9 px-3 rounded-lg bg-[#0b0c0f] border border-white/[0.1] text-[12.5px] text-[#e6e8ec] placeholder:text-[#555e6d]"
+                />
               </div>
             </div>
           ) : (
@@ -551,6 +571,35 @@ export function AddAccountsModal({ open, onClose, onSuccess, onNotify }: Props) 
                   placeholder="otpauth://totp/OpenAI:user1@example.com?secret=JBSWY3DPEHPK3PXP&issuer=OpenAI"
                   className="w-full p-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] font-mono-num text-[11.5px] text-[#e6e8ec] placeholder:text-[#4d5564] resize-y"
                 />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11.5px] text-[#98a0ae] mb-1">
+                    Цена / способ покупки для партии (опц.)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={purchaseInfo}
+                    onChange={(e) => setPurchaseInfo(e.target.value)}
+                    placeholder="FunPay · 200₽"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] text-[12px] text-[#e6e8ec] placeholder:text-[#555e6d]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11.5px] text-[#98a0ae] mb-1">
+                    Общая заметка (опц.)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={1000}
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Напр.: партия 18.12, расходники"
+                    className="w-full h-8 px-2.5 rounded-lg bg-[#0b0c0f] border border-white/[0.1] text-[12px] text-[#e6e8ec] placeholder:text-[#555e6d]"
+                  />
+                </div>
               </div>
 
               <div className="flex items-center justify-between gap-2">

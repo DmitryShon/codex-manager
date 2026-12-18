@@ -471,8 +471,16 @@ export function SettingsView({
               <div className="text-[10px] uppercase tracking-[0.06em] text-[#7c8594]">
                 Готовых в пуле
               </div>
-              <div className="mt-1 text-[14px] font-mono-num font-semibold text-[#edf0f4]">
-                {gateway?.healthy_candidates ?? 0}
+              <div className="mt-1 text-[14px] font-mono-num font-semibold text-[#edf0f4] flex items-baseline gap-1.5">
+                <span>{gateway?.healthy_candidates ?? 0}</span>
+                {gateway?.pool_selected_count != null && gateway?.pool_total_count != null && (
+                  <span
+                    className="text-[10.5px] font-normal text-[#7c8594]"
+                    title="Аккаунты, отмеченные квадратной галочкой на вкладке «Аккаунты»"
+                  >
+                    (отмечено {gateway.pool_selected_count}/{gateway.pool_total_count})
+                  </span>
+                )}
               </div>
             </div>
             <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3 py-2">
