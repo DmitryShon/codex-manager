@@ -39,6 +39,17 @@ EMAIL_INPUT_SELECTORS = [
 SWITCH_TO_PASSWORD_SELECTORS = [
     'a[href*="/log-in/password"]',
     'button[data-action*="password"]',
+    'button:has-text("Continue with password")',
+    'button:has-text("Log in with password")',
+    'button:has-text("Doorgaan met wachtwoord")',
+    'button:has-text("Mit Passwort fortfahren")',
+    'button:has-text("Continuer avec un mot de passe")',
+    'button:has-text("Continuer avec le mot de passe")',
+    'button:has-text("mot de passe")',
+    'button:has-text("Продолжить с паролем")',
+    'button:has-text("Войти с паролем")',
+    'button:has-text("hasłem")',
+    'button:has-text("contraseña")',
 ]
 
 SWITCH_TO_PASSKEY_SELECTORS = [
@@ -217,6 +228,11 @@ def complete_openai_auth_form(
                 )
             if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
                 break
+            inline_pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=300)
+            if inline_pw_switch is not None and "email-verification" not in str(page.url or "").lower():
+                inline_pw_switch.click()
+                page.wait_for_timeout(1500)
+                continue
             if "email-verification" in str(page.url or "").lower():
                 try:
                     page.wait_for_load_state("domcontentloaded", timeout=8000)

@@ -148,9 +148,23 @@ class VaultDB:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS gateway_sticky_sessions (
+                    chat_key TEXT PRIMARY KEY,
+                    alias TEXT NOT NULL,
+                    mapped_session_id TEXT NOT NULL,
+                    mapped_thread_id TEXT NOT NULL,
+                    mapped_cache_key TEXT NOT NULL,
+                    foreign_hashes_json TEXT NOT NULL DEFAULT '[]',
+                    foreign_item_ids_json TEXT NOT NULL DEFAULT '[]',
+                    switch_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_events_account_id ON events(account_id);
                 CREATE INDEX IF NOT EXISTS idx_proxies_verdict ON proxies(verdict);
                 CREATE INDEX IF NOT EXISTS idx_cred_history_account_id ON credential_history(account_id);
+                CREATE INDEX IF NOT EXISTS idx_gateway_sticky_last_used ON gateway_sticky_sessions(last_used_at);
                 """
             )
             existing_cols = {
@@ -592,3 +606,86 @@ class VaultDB:
         if after_dt > datetime.now(timezone.utc):
             return True, after_raw
         return False, None
+
+    # ------------------------------------------------------------------
+    # Gateway persistent sticky sessions
+    # ------------------------------------------------------------------
+
+    def list_gateway_sticky_sessions(self) -> list[dict[str, Any]]:
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT chat_key, alias, mapped_session_id, mapped_thread_id, mapped_cache_key,
+                           foreign_hashes_json, foreign_item_ids_json, switch_count, created_at, last_used_at
+                    FROM gateway_sticky_sessions
+                    ORDER BY last_used_at DESC
+                    """
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+
+    def upsert_gateway_sticky_session(
+        self,
+        *,
+        chat_key: str,
+        alias: str,
+        mapped_session_id: str,
+        mapped_thread_id: str,
+        mapped_cache_key: str,
+        foreign_hashes: set[str] | list[str],
+        foreign_item_ids: set[str] | list[str],
+        switch_count: int,
+        created_at: str,
+        last_used_at: str | None = None,
+    ) -> None:
+        now = last_used_at or utc_now_iso()
+        hashes_json = json.dumps(sorted(set(foreign_hashes)), ensure_ascii=False)
+        ids_json = json.dumps(sorted(set(foreign_item_ids)), ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gateway_sticky_sessions (
+                    chat_key, alias, mapped_session_id, mapped_thread_id, mapped_cache_key,
+                    foreign_hashes_json, foreign_item_ids_json, switch_count, created_at, last_used_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_key) DO UPDATE SET
+                    alias = excluded.alias,
+                    mapped_session_id = excluded.mapped_session_id,
+                    mapped_thread_id = excluded.mapped_thread_id,
+                    mapped_cache_key = excluded.mapped_cache_key,
+                    foreign_hashes_json = excluded.foreign_hashes_json,
+                    foreign_item_ids_json = excluded.foreign_item_ids_json,
+                    switch_count = excluded.switch_count,
+                    created_at = excluded.created_at,
+                    last_used_at = excluded.last_used_at
+                """,
+                (
+                    chat_key,
+                    alias,
+                    mapped_session_id,
+                    mapped_thread_id,
+                    mapped_cache_key,
+                    hashes_json,
+                    ids_json,
+                    int(switch_count),
+                    created_at,
+                    now,
+                ),
+            )
+
+    def delete_gateway_sticky_sessions(self, chat_keys: list[str]) -> int:
+        if not chat_keys:
+            return 0
+        placeholders = ",".join("?" for _ in chat_keys)
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    f"DELETE FROM gateway_sticky_sessions WHERE chat_key IN ({placeholders})",
+                    tuple(chat_keys),
+                )
+                return int(cur.rowcount or 0)
+        except sqlite3.OperationalError:
+            return 0

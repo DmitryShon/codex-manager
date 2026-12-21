@@ -154,6 +154,22 @@ export interface GatewayRequestTraceItem {
   status: number;
   latency_ms: number;
   kind: string;
+  input_tokens?: number;
+  cached_input_tokens?: number;
+  output_tokens?: number;
+  cache_hit_pct?: number;
+}
+
+export interface GatewayCacheStats {
+  input_tokens: number;
+  cached_input_tokens: number;
+  uncached_input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  responses: number;
+  cache_hit_pct: number | null;
+  ws_native_turns: number;
+  ws_fallback_turns: number;
 }
 
 export interface GatewayWindowAccountInfo {
@@ -188,6 +204,7 @@ export interface GatewayStatus {
   recent_failovers: GatewayFailoverItem[];
   recent_requests?: GatewayRequestTraceItem[];
   stats: Record<string, number>;
+  cache_stats?: GatewayCacheStats;
   codex_config: GatewayCodexConfigStatus;
 }
 

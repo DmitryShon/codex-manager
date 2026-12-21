@@ -36,6 +36,7 @@ from codex_mgr.settings_store import DEFAULT_GATEWAY_PORT, SettingsStore
 from codex_mgr.switcher import _ensure_account_installation_id, detect_active_alias, sync_live_auth_for_alias
 
 UPSTREAM_CHATGPT_ORIGIN = "https://chatgpt.com"
+UPSTREAM_CHATGPT_WS_ORIGIN = "wss://chatgpt.com"
 TOP_START_MARKER = "# >>> codex-mgr gateway top start >>>"
 TOP_END_MARKER = "# <<< codex-mgr gateway top end <<<"
 PROVIDER_START_MARKER = "# >>> codex-mgr gateway provider start >>>"
@@ -43,10 +44,12 @@ PROVIDER_END_MARKER = "# <<< codex-mgr gateway provider end <<<"
 ORIG_COMMENT_PREFIX = "# [codex-mgr-orig] "
 
 STICKY_TTL_SEC = 6 * 3600.0
+STICKY_TOUCH_DB_INTERVAL_SEC = 30.0
 DEFAULT_429_BLOCK_SEC = 300.0
 MAX_FAILOVER_ATTEMPTS = 3
 MIN_TOKEN_TTL_SEC = 60.0
 UPSTREAM_TIMEOUT_SEC = 300.0
+UPSTREAM_WS_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 WINDOW_ACCOUNT_RESERVE_PCT = 95.0
 RESET_GRACE_SEC = 5.0
 
@@ -286,7 +289,7 @@ def apply_gateway_to_codex_config(
             'name = "openai"',
             f'base_url = "http://{host}:{int(port)}/backend-api/codex"',
             'wire_api = "responses"',
-            "supports_websockets = false",
+            "supports_websockets = true",
             "requires_openai_auth = true",
             PROVIDER_END_MARKER,
         ]
@@ -578,6 +581,146 @@ async def _curl_cffi_upstream_stream(
     )
 
 
+def _extract_usage_from_response_obj(obj: Any) -> dict[str, int] | None:
+    """Extract token usage (including prompt cache hits) from a Responses object or event."""
+    if not isinstance(obj, dict):
+        return None
+    resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+    usage = resp_obj.get("usage")
+    if not isinstance(usage, dict):
+        return None
+
+    def _as_int(val: Any) -> int:
+        try:
+            return max(0, int(val))
+        except Exception:
+            return 0
+
+    input_tokens = _as_int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+    output_tokens = _as_int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+
+    cached_tokens = 0
+    in_details = usage.get("input_tokens_details")
+    if isinstance(in_details, dict) and in_details.get("cached_tokens") is not None:
+        cached_tokens = _as_int(in_details.get("cached_tokens"))
+    elif usage.get("cached_input_tokens") is not None:
+        cached_tokens = _as_int(usage.get("cached_input_tokens"))
+    if input_tokens > 0:
+        cached_tokens = min(cached_tokens, input_tokens)
+
+    reasoning_tokens = 0
+    out_details = usage.get("output_tokens_details")
+    if isinstance(out_details, dict) and out_details.get("reasoning_tokens") is not None:
+        reasoning_tokens = _as_int(out_details.get("reasoning_tokens"))
+
+    if input_tokens == 0 and output_tokens == 0 and cached_tokens == 0 and reasoning_tokens == 0:
+        return None
+
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": reasoning_tokens,
+    }
+
+
+@dataclass
+class UpstreamWebSocket:
+    send_text_fn: Callable[[str], Any]
+    recv_text_fn: Callable[[], Any]
+    close_fn: Callable[[], Any] | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+
+    async def send_text(self, text: str) -> None:
+        res = self.send_text_fn(text)
+        if asyncio.iscoroutine(res):
+            await res
+
+    async def recv_text(self) -> str | None:
+        res = self.recv_text_fn()
+        if asyncio.iscoroutine(res):
+            res = await res
+        return res
+
+    async def aclose(self) -> None:
+        if self.close_fn is None:
+            return
+        res = self.close_fn()
+        if asyncio.iscoroutine(res):
+            await res
+
+
+UpstreamWsConnectFn = Callable[
+    [str, dict[str, str], str, float],
+    Any,  # Awaitable[UpstreamWebSocket]
+]
+
+
+async def _curl_cffi_upstream_ws_connect(
+    url: str,
+    headers: dict[str, str],
+    proxy_url: str,
+    timeout: float,
+) -> UpstreamWebSocket:
+    if not proxy_url or not proxy_url.strip():
+        raise ValueError("Proxy URL is required for gateway upstream WebSocket (fail-closed)")
+
+    session = curl_requests.AsyncSession(impersonate="chrome")
+    session.trust_env = False
+    ws_headers = {
+        k: v
+        for k, v in headers.items()
+        if k.lower() not in ("accept", "content-type")
+    }
+    try:
+        ws = await session.ws_connect(
+            url,
+            headers=ws_headers,
+            proxy=proxy_url,
+            timeout=timeout,
+            default_headers=False,
+            max_message_size=UPSTREAM_WS_MAX_MESSAGE_BYTES,
+        )
+    except Exception:
+        await session.close()
+        raise
+
+    closed = False
+
+    async def _send_text(text: str) -> None:
+        await ws.send_str(text)
+
+    async def _recv_text() -> str | None:
+        try:
+            msg = await ws.recv_str()
+            return str(msg) if msg is not None else None
+        except Exception:
+            if getattr(ws, "closed", False):
+                return None
+            raise
+
+    async def _close() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        try:
+            await session.close()
+        except Exception:
+            pass
+
+    return UpstreamWebSocket(
+        send_text_fn=_send_text,
+        recv_text_fn=_recv_text,
+        close_fn=_close,
+        headers={},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sticky Sessions, Candidate Selection & Failover Engine
 # ---------------------------------------------------------------------------
@@ -593,6 +736,7 @@ class StickySession:
     foreign_hashes: set[str] = field(default_factory=set)
     foreign_item_ids: set[str] = field(default_factory=set)
     last_used_monotonic: float = field(default_factory=time.monotonic)
+    last_persisted_monotonic: float = field(default_factory=time.monotonic)
     switch_count: int = 0
     created_at: str = field(default_factory=_utc_now_iso)
 
@@ -671,6 +815,7 @@ class CodexGatewayEngine:
         *,
         codex_dir: Path | None = None,
         upstream_stream_fn: UpstreamStreamFn | None = None,
+        upstream_ws_connect_fn: UpstreamWsConnectFn | None = None,
         on_overview_changed: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.settings = settings
@@ -678,6 +823,13 @@ class CodexGatewayEngine:
         self.settings_store = settings_store
         self.codex_dir = codex_dir
         self._upstream_stream_fn = upstream_stream_fn or _curl_cffi_upstream_stream
+        if upstream_ws_connect_fn is not None:
+            self._upstream_ws_connect_fn: UpstreamWsConnectFn | None = upstream_ws_connect_fn
+        elif upstream_stream_fn is None:
+            self._upstream_ws_connect_fn = _curl_cffi_upstream_ws_connect
+        else:
+            # Custom HTTP stream mock supplied without WS mock (e.g. unit tests) -> stay on HTTP fallback
+            self._upstream_ws_connect_fn = None
         self._on_overview_changed = on_overview_changed
 
         self._lock = threading.Lock()
@@ -695,11 +847,116 @@ class CodexGatewayEngine:
             "blocked_no_accounts": 0,
             "analytics_dropped": 0,
             "upstream_errors": 0,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "usage_tracked_responses": 0,
+            "ws_native_turns": 0,
+            "ws_fallback_turns": 0,
         }
+        self._load_sticky_from_db()
+
+    def _load_sticky_from_db(self) -> None:
+        rows = self.db.list_gateway_sticky_sessions()
+        if not rows:
+            return
+        now_utc = datetime.now(timezone.utc)
+        now_mono = time.monotonic()
+        stale_keys: list[str] = []
+        loaded: dict[str, StickySession] = {}
+        for row in rows:
+            chat_key = str(row.get("chat_key") or "").strip()
+            alias = str(row.get("alias") or "").strip()
+            if not chat_key or not alias:
+                continue
+            age_sec = 0.0
+            last_used_raw = row.get("last_used_at")
+            if last_used_raw:
+                try:
+                    lu_dt = datetime.fromisoformat(str(last_used_raw).replace("Z", "+00:00"))
+                    if lu_dt.tzinfo is None:
+                        lu_dt = lu_dt.replace(tzinfo=timezone.utc)
+                    age_sec = max(0.0, (now_utc - lu_dt).total_seconds())
+                except Exception:
+                    age_sec = 0.0
+            if age_sec > STICKY_TTL_SEC:
+                stale_keys.append(chat_key)
+                continue
+            try:
+                f_hashes = set(json.loads(row.get("foreign_hashes_json") or "[]"))
+            except Exception:
+                f_hashes = set()
+            try:
+                f_ids = set(json.loads(row.get("foreign_item_ids_json") or "[]"))
+            except Exception:
+                f_ids = set()
+            loaded[chat_key] = StickySession(
+                chat_key=chat_key,
+                alias=alias,
+                mapped_session_id=str(row.get("mapped_session_id") or _deterministic_uuid("session", alias, chat_key)),
+                mapped_thread_id=str(row.get("mapped_thread_id") or _deterministic_uuid("thread", alias, chat_key)),
+                mapped_cache_key=str(row.get("mapped_cache_key") or _deterministic_uuid("cache", alias, chat_key)),
+                foreign_hashes=f_hashes,
+                foreign_item_ids=f_ids,
+                last_used_monotonic=now_mono - age_sec,
+                last_persisted_monotonic=now_mono,
+                switch_count=int(row.get("switch_count") or 0),
+                created_at=str(row.get("created_at") or _utc_now_iso()),
+            )
+        with self._lock:
+            self._sticky.update(loaded)
+        if stale_keys:
+            self.db.delete_gateway_sticky_sessions(stale_keys)
+
+    def _persist_sticky(self, sticky: StickySession) -> None:
+        try:
+            self.db.upsert_gateway_sticky_session(
+                chat_key=sticky.chat_key,
+                alias=sticky.alias,
+                mapped_session_id=sticky.mapped_session_id,
+                mapped_thread_id=sticky.mapped_thread_id,
+                mapped_cache_key=sticky.mapped_cache_key,
+                foreign_hashes=sticky.foreign_hashes,
+                foreign_item_ids=sticky.foreign_item_ids,
+                switch_count=sticky.switch_count,
+                created_at=sticky.created_at,
+                last_used_at=_utc_now_iso(),
+            )
+            with self._lock:
+                sticky.last_persisted_monotonic = time.monotonic()
+        except Exception:
+            pass
 
     def _inc(self, key: str, delta: int = 1) -> None:
         with self._lock:
             self._stats[key] = self._stats.get(key, 0) + delta
+
+    def _record_usage(
+        self,
+        usage: dict[str, int] | None,
+        *,
+        trace_entry: dict[str, Any] | None = None,
+    ) -> None:
+        if not usage:
+            return
+        in_tok = int(usage.get("input_tokens") or 0)
+        cached_tok = int(usage.get("cached_input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        reas_tok = int(usage.get("reasoning_tokens") or 0)
+        hit_pct = round((cached_tok / in_tok) * 100.0, 1) if in_tok > 0 else None
+        with self._lock:
+            self._stats["input_tokens"] = self._stats.get("input_tokens", 0) + in_tok
+            self._stats["cached_input_tokens"] = self._stats.get("cached_input_tokens", 0) + cached_tok
+            self._stats["output_tokens"] = self._stats.get("output_tokens", 0) + out_tok
+            self._stats["reasoning_tokens"] = self._stats.get("reasoning_tokens", 0) + reas_tok
+            self._stats["usage_tracked_responses"] = self._stats.get("usage_tracked_responses", 0) + 1
+            if trace_entry is not None:
+                trace_entry["input_tokens"] = in_tok
+                trace_entry["cached_input_tokens"] = cached_tok
+                trace_entry["output_tokens"] = out_tok
+                if hit_pct is not None:
+                    trace_entry["cache_hit_pct"] = hit_pct
 
     def _notify_changed(self, payload: dict[str, Any]) -> None:
         if self._on_overview_changed is not None:
@@ -717,6 +974,8 @@ class CodexGatewayEngine:
             expired_blocks = [a for a, (until_m, _) in self._temp_blocked.items() if now >= until_m]
             for a in expired_blocks:
                 self._temp_blocked.pop(a, None)
+        if stale_chats:
+            self.db.delete_gateway_sticky_sessions(stale_chats)
 
     def _is_temp_blocked(self, alias: str) -> bool:
         now = time.monotonic()
@@ -742,19 +1001,22 @@ class CodexGatewayEngine:
         status: int,
         latency_ms: int,
         kind: str,
-    ) -> None:
+        usage: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "timestamp": _utc_now_iso(),
+            "method": method,
+            "path": path[:120],
+            "alias": alias,
+            "status": status,
+            "latency_ms": latency_ms,
+            "kind": kind,
+        }
         with self._lock:
-            self._recent_requests.appendleft(
-                {
-                    "timestamp": _utc_now_iso(),
-                    "method": method,
-                    "path": path[:120],
-                    "alias": alias,
-                    "status": status,
-                    "latency_ms": latency_ms,
-                    "kind": kind,
-                }
-            )
+            self._recent_requests.appendleft(entry)
+        if usage is not None:
+            self._record_usage(usage, trace_entry=entry)
+        return entry
 
     def _build_candidate_from_row(
         self,
@@ -1001,8 +1263,14 @@ class CodexGatewayEngine:
             # (fail_thresh for normal pool accounts, window_cap=min(fail_thresh, 95%) for the window account).
             limit = window_cap if (cand.is_active and protect_window) else fail_thresh
             if max_q < limit:
+                now_mono = time.monotonic()
+                should_persist = False
                 with self._lock:
-                    existing.last_used_monotonic = time.monotonic()
+                    existing.last_used_monotonic = now_mono
+                    if (now_mono - existing.last_persisted_monotonic) >= STICKY_TOUCH_DB_INTERVAL_SEC:
+                        should_persist = True
+                if should_persist:
+                    self._persist_sticky(existing)
                 return cand, existing, False
             force_switch_reason = (
                 f"window_reserve_{int(max_q)}%"
@@ -1054,6 +1322,7 @@ class CodexGatewayEngine:
                         "chat_key": chat_key[:16],
                     }
                 )
+        self._persist_sticky(new_sticky)
         if switched:
             self.db.log_event(
                 picked.account_id_db,
@@ -1295,6 +1564,20 @@ class CodexGatewayEngine:
             recent_requests = list(self._recent_requests)
             temp_blocked = list(self._temp_blocked.keys())
 
+        in_tok = int(stats.get("input_tokens") or 0)
+        cached_tok = int(stats.get("cached_input_tokens") or 0)
+        cache_stats = {
+            "input_tokens": in_tok,
+            "cached_input_tokens": cached_tok,
+            "uncached_input_tokens": max(0, in_tok - cached_tok),
+            "output_tokens": int(stats.get("output_tokens") or 0),
+            "reasoning_tokens": int(stats.get("reasoning_tokens") or 0),
+            "responses": int(stats.get("usage_tracked_responses") or 0),
+            "cache_hit_pct": round((cached_tok / in_tok) * 100.0, 1) if in_tok > 0 else None,
+            "ws_native_turns": int(stats.get("ws_native_turns") or 0),
+            "ws_fallback_turns": int(stats.get("ws_fallback_turns") or 0),
+        }
+
         return {
             "enabled": cfg.gateway_enabled,
             "port": cfg.gateway_port,
@@ -1312,6 +1595,7 @@ class CodexGatewayEngine:
             "recent_failovers": recent_failovers,
             "recent_requests": recent_requests,
             "stats": stats,
+            "cache_stats": cache_stats,
             "codex_config": inspect_codex_gateway_config(self.codex_dir),
         }
 
@@ -1692,18 +1976,58 @@ class CodexGatewayEngine:
                     last_error_body = {"error": {"message": retry_msg}}
                     continue
 
+                trace_entry = self._record_request_trace(
+                    method=method,
+                    path=upstream_path,
+                    alias=cand.alias,
+                    status=status_code,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    kind="responses_sse",
+                )
+
                 async def _stream_sse(
                     initial: list[bytes],
                     rest_it: AsyncIterator[bytes],
                     exhausted: bool,
                     resp_ref: UpstreamResponse,
+                    trace_ref: dict[str, Any],
                 ) -> AsyncIterator[bytes]:
+                    usage_recorded = False
+                    sse_scan_buf = ""
+
+                    def _scan_usage(raw_chunk: bytes) -> None:
+                        nonlocal usage_recorded, sse_scan_buf
+                        if usage_recorded:
+                            return
+                        sse_scan_buf += raw_chunk.decode("utf-8", errors="replace")
+                        evs, sse_scan_buf = _pop_complete_sse_events(sse_scan_buf)
+                        if len(sse_scan_buf) > 131072:
+                            sse_scan_buf = sse_scan_buf[-32768:]
+                        for ev in evs:
+                            if str(ev.get("type") or "") == "response.completed":
+                                u = _extract_usage_from_response_obj(ev)
+                                if u:
+                                    self._record_usage(u, trace_entry=trace_ref)
+                                    usage_recorded = True
+                                    break
+
                     try:
                         for c in initial:
+                            _scan_usage(c)
                             yield c
                         if not exhausted:
                             async for c in rest_it:
+                                _scan_usage(c)
                                 yield c
+                        if not usage_recorded and sse_scan_buf.strip():
+                            tail_evs, _ = _pop_complete_sse_events(sse_scan_buf + "\n\n")
+                            for ev in tail_evs:
+                                if str(ev.get("type") or "") == "response.completed":
+                                    u = _extract_usage_from_response_obj(ev)
+                                    if u:
+                                        self._record_usage(u, trace_entry=trace_ref)
+                                        usage_recorded = True
+                                        break
                     finally:
                         await resp_ref.aclose()
 
@@ -1712,16 +2036,8 @@ class CodexGatewayEngine:
                 resp_hdrs["X-CodexMgr-Account"] = cand.alias
                 resp_hdrs.setdefault("cache-control", "no-cache")
                 resp_hdrs["x-accel-buffering"] = "no"
-                self._record_request_trace(
-                    method=method,
-                    path=upstream_path,
-                    alias=cand.alias,
-                    status=status_code,
-                    latency_ms=int((time.monotonic() - t0) * 1000),
-                    kind="responses_sse",
-                )
                 return StreamingResponse(
-                    _stream_sse(pre_chunks, it, stream_exhausted, up_resp),
+                    _stream_sse(pre_chunks, it, stream_exhausted, up_resp, trace_entry),
                     status_code=status_code,
                     headers=resp_hdrs,
                     media_type="text/event-stream",
@@ -1735,6 +2051,13 @@ class CodexGatewayEngine:
             finally:
                 await up_resp.aclose()
             raw_resp = bytes(buf)
+            json_usage: dict[str, int] | None = None
+            if is_responses and status_code == 200 and raw_resp:
+                try:
+                    parsed_resp = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                    json_usage = _extract_usage_from_response_obj(parsed_resp)
+                except Exception:
+                    json_usage = None
             resp_hdrs = {k: v for k, v in up_resp.headers.items() if k.lower() not in _RESP_SKIP_HEADERS}
             resp_hdrs = self._sanitize_quota_response_headers(resp_hdrs, cand)
             resp_hdrs["X-CodexMgr-Account"] = cand.alias
@@ -1745,13 +2068,14 @@ class CodexGatewayEngine:
                 status=status_code,
                 latency_ms=int((time.monotonic() - t0) * 1000),
                 kind="responses_json",
+                usage=json_usage,
             )
             return Response(content=raw_resp, status_code=status_code, headers=resp_hdrs)
 
         return JSONResponse(last_error_body, status_code=last_error_status)
 
     async def handle_websocket(self, websocket: WebSocket, upstream_path: str = "/backend-api/codex/responses") -> None:
-        """WebSocket-to-HTTP SSE bridge for legacy/built-in `openai` threads routed via `openai_base_url`."""
+        """Native WebSocket passthrough with per-account proxy, seamless failover, and HTTP SSE fallback."""
         await websocket.accept()
         base_headers: dict[str, str] = {
             k: v
@@ -1763,6 +2087,21 @@ class CodexGatewayEngine:
 
         ws_history: dict[str, list[Any]] = {}
         ws_history_order: deque[str] = deque()
+        native_ws: UpstreamWebSocket | None = None
+        native_alias: str | None = None
+        native_known_resp_ids: set[str] = set()
+        ws_transport_disabled = self._upstream_ws_connect_fn is None
+
+        async def _close_native_ws() -> None:
+            nonlocal native_ws, native_alias
+            if native_ws is not None:
+                try:
+                    await native_ws.aclose()
+                except Exception:
+                    pass
+                native_ws = None
+                native_alias = None
+                native_known_resp_ids.clear()
 
         def _remember_ws_history(resp_id: str, items: list[Any]) -> None:
             if not resp_id:
@@ -1775,6 +2114,7 @@ class CodexGatewayEngine:
                 ws_history.pop(old, None)
 
         upstream_url = f"{UPSTREAM_CHATGPT_ORIGIN}/{upstream_path.lstrip('/')}"
+        ws_upstream_url = f"{UPSTREAM_CHATGPT_WS_ORIGIN}/{upstream_path.lstrip('/')}"
 
         try:
             while True:
@@ -1789,31 +2129,6 @@ class CodexGatewayEngine:
                 if not isinstance(msg, dict):
                     continue
 
-                # Prewarm (`generate: false`): answer locally in 0ms and cache input for incremental next turn
-                if msg.get("generate") is False:
-                    pre_id = f"resp_pw_{uuid.uuid4().hex[:16]}"
-                    pre_inp = msg.get("input") if isinstance(msg.get("input"), list) else []
-                    _remember_ws_history(pre_id, pre_inp)
-                    await websocket.send_text(
-                        json.dumps(
-                            {"type": "response.created", "response": {"id": pre_id, "status": "in_progress", "output": []}},
-                            separators=(",", ":"),
-                            ensure_ascii=False,
-                        )
-                    )
-                    await websocket.send_text(
-                        json.dumps(
-                            {"type": "response.completed", "response": {"id": pre_id, "status": "completed", "output": []}},
-                            separators=(",", ":"),
-                            ensure_ascii=False,
-                        )
-                    )
-                    continue
-
-                t0 = time.monotonic()
-                self._inc("total_requests", 1)
-                self._inc("responses_requests", 1)
-
                 turn_headers = dict(base_headers)
                 client_meta = msg.get("client_metadata")
                 if isinstance(client_meta, dict):
@@ -1827,6 +2142,110 @@ class CodexGatewayEngine:
                         val = client_meta.get(mk)
                         if isinstance(val, str) and val.strip():
                             turn_headers[hk] = val.strip()
+
+                # Prewarm (`generate: false`): forward natively over upstream WS when available so OpenAI
+                # warms KV prompt cache; fall back to instant local prewarm if WS upstream is unavailable.
+                if msg.get("generate") is False:
+                    pre_inp = msg.get("input") if isinstance(msg.get("input"), list) else []
+                    native_prewarm_ok = False
+                    if not ws_transport_disabled and self._upstream_ws_connect_fn is not None:
+                        pre_chat_key = self._extract_chat_key(turn_headers, msg)
+                        cand, sticky, switched = self._resolve_candidate_for_chat(
+                            pre_chat_key,
+                            incoming_payload=msg,
+                            exclude=set(),
+                            force_switch_reason=None,
+                        )
+                        if cand is not None and sticky is not None:
+                            if native_ws is not None and (native_alias != cand.alias or switched):
+                                await _close_native_ws()
+                            try:
+                                if native_ws is None:
+                                    up_headers = build_upstream_headers(
+                                        turn_headers,
+                                        access_token=cand.access_token,
+                                        account_id=cand.chatgpt_account_id,
+                                        installation_id=cand.installation_id,
+                                        mapped_session_id=sticky.mapped_session_id,
+                                        mapped_thread_id=sticky.mapped_thread_id,
+                                        switched=switched,
+                                    )
+                                    native_ws = await self._upstream_ws_connect_fn(
+                                        ws_upstream_url,
+                                        up_headers,
+                                        cand.proxy_url,
+                                        UPSTREAM_TIMEOUT_SEC,
+                                    )
+                                    native_alias = cand.alias
+                                pre_frame = copy.deepcopy(msg)
+                                pre_frame["prompt_cache_key"] = sticky.mapped_cache_key
+                                await native_ws.send_text(
+                                    json.dumps(pre_frame, separators=(",", ":"), ensure_ascii=False)
+                                )
+                                pre_events: list[dict[str, Any]] = []
+                                pre_resp_id: str | None = None
+                                pre_failed = False
+                                while True:
+                                    ev_raw = await native_ws.recv_text()
+                                    if ev_raw is None:
+                                        pre_failed = True
+                                        break
+                                    try:
+                                        ev_obj = json.loads(ev_raw)
+                                    except Exception:
+                                        continue
+                                    if not isinstance(ev_obj, dict):
+                                        continue
+                                    et = str(ev_obj.get("type") or "")
+                                    rk, _ = _classify_sse_error_event(ev_obj)
+                                    if rk is not None or et in ("error", "response.failed"):
+                                        pre_failed = True
+                                        break
+                                    pre_events.append(ev_obj)
+                                    if et in ("response.created", "response.completed") and isinstance(
+                                        ev_obj.get("response"), dict
+                                    ):
+                                        rid = ev_obj["response"].get("id")
+                                        if rid:
+                                            pre_resp_id = str(rid)
+                                    if et == "response.completed":
+                                        break
+                                if not pre_failed and pre_events:
+                                    if pre_resp_id:
+                                        _remember_ws_history(pre_resp_id, pre_inp)
+                                        native_known_resp_ids.add(pre_resp_id)
+                                    for ev_obj in pre_events:
+                                        await websocket.send_text(
+                                            json.dumps(ev_obj, separators=(",", ":"), ensure_ascii=False)
+                                        )
+                                    native_prewarm_ok = True
+                                else:
+                                    await _close_native_ws()
+                            except Exception:
+                                await _close_native_ws()
+
+                    if not native_prewarm_ok:
+                        pre_id = f"resp_pw_{uuid.uuid4().hex[:16]}"
+                        _remember_ws_history(pre_id, pre_inp)
+                        await websocket.send_text(
+                            json.dumps(
+                                {"type": "response.created", "response": {"id": pre_id, "status": "in_progress", "output": []}},
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                            )
+                        )
+                        await websocket.send_text(
+                            json.dumps(
+                                {"type": "response.completed", "response": {"id": pre_id, "status": "completed", "output": []}},
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                            )
+                        )
+                    continue
+
+                t0 = time.monotonic()
+                self._inc("total_requests", 1)
+                self._inc("responses_requests", 1)
 
                 # Build clean HTTP Responses payload from WS `response.create` envelope
                 http_payload: dict[str, Any] = {
@@ -1888,6 +2307,209 @@ class CodexGatewayEngine:
                         break
 
                     tried_aliases.add(cand.alias)
+                    up_headers = build_upstream_headers(
+                        turn_headers,
+                        access_token=cand.access_token,
+                        account_id=cand.chatgpt_account_id,
+                        installation_id=cand.installation_id,
+                        mapped_session_id=sticky.mapped_session_id,
+                        mapped_thread_id=sticky.mapped_thread_id,
+                        switched=switched,
+                    )
+
+                    # ---- Path 1: Native upstream WebSocket passthrough (preserves previous_response_id & KV cache) ----
+                    if not ws_transport_disabled and self._upstream_ws_connect_fn is not None:
+                        if native_ws is not None and (native_alias != cand.alias or switched):
+                            await _close_native_ws()
+
+                        ws_connect_failed_kind: str | None = None
+                        ws_connect_err_msg = ""
+                        if native_ws is None:
+                            try:
+                                native_ws = await self._upstream_ws_connect_fn(
+                                    ws_upstream_url,
+                                    up_headers,
+                                    cand.proxy_url,
+                                    UPSTREAM_TIMEOUT_SEC,
+                                )
+                                native_alias = cand.alias
+                            except Exception as exc:
+                                err_text = str(exc)
+                                low = err_text.lower()
+                                if "403" in low or "cf-mitigated" in low or is_capacity_overload_error(err_text):
+                                    ws_connect_failed_kind = "jail"
+                                    ws_connect_err_msg = err_text or "ws_403"
+                                elif "429" in low:
+                                    ws_connect_failed_kind = "quota"
+                                    ws_connect_err_msg = err_text or "ws_429"
+                                elif "401" in low:
+                                    ws_connect_failed_kind = "auth"
+                                    ws_connect_err_msg = err_text or "ws_401"
+                                else:
+                                    # Proxy/transport cannot upgrade WS -> transparently fall back to HTTP SSE
+                                    ws_transport_disabled = True
+                                    await _close_native_ws()
+
+                        if ws_connect_failed_kind is not None:
+                            await _close_native_ws()
+                            self._record_account_failure(cand, ws_connect_failed_kind, ws_connect_err_msg)
+                            force_reason = f"ws_{ws_connect_failed_kind}"
+                            last_error_msg = ws_connect_err_msg
+                            last_error_type = f"ws_{ws_connect_failed_kind}"
+                            continue
+
+                        if native_ws is not None and not ws_transport_disabled:
+                            can_incremental = (
+                                not switched
+                                and isinstance(prev_id, str)
+                                and prev_id in native_known_resp_ids
+                                and native_alias == cand.alias
+                            )
+                            ws_payload = copy.deepcopy(msg)
+                            if can_incremental:
+                                ws_payload["input"] = cur_items
+                                ws_payload["previous_response_id"] = prev_id
+                            else:
+                                ws_payload.pop("previous_response_id", None)
+                                ws_payload["input"] = full_input
+
+                            clean_ws_payload, san_stats = sanitize_responses_payload(
+                                ws_payload,
+                                mapped_cache_key=sticky.mapped_cache_key,
+                                strip_all_encrypted=switched,
+                                foreign_hashes=sticky.foreign_hashes,
+                                foreign_item_ids=sticky.foreign_item_ids,
+                            )
+                            if can_incremental and isinstance(prev_id, str) and not switched:
+                                # Preserve server-owned previous_response_id on same account
+                                clean_ws_payload["previous_response_id"] = prev_id
+                            if (
+                                san_stats["stripped_reasoning_encrypted"] > 0
+                                or san_stats["stripped_compaction"] > 0
+                                or san_stats["stripped_previous_response_id"] > 0
+                            ):
+                                self._inc("sanitized_requests", 1)
+                            if san_stats["stripped_compaction"] > 0:
+                                self._inc("compaction_stripped", san_stats["stripped_compaction"])
+
+                            try:
+                                await native_ws.send_text(
+                                    json.dumps(clean_ws_payload, separators=(",", ":"), ensure_ascii=False)
+                                )
+                            except Exception:
+                                await _close_native_ws()
+                                ws_transport_disabled = True
+
+                            if native_ws is not None and not ws_transport_disabled:
+                                initial_events: list[dict[str, Any]] = []
+                                retry_kind: str | None = None
+                                retry_msg = ""
+                                ws_ended = False
+                                ws_dropped_before_content = False
+
+                                while True:
+                                    try:
+                                        ev_raw = await native_ws.recv_text()
+                                    except Exception:
+                                        ev_raw = None
+                                    if ev_raw is None:
+                                        ws_ended = True
+                                        ws_dropped_before_content = len(initial_events) == 0
+                                        break
+                                    try:
+                                        ev_obj = json.loads(ev_raw)
+                                    except Exception:
+                                        continue
+                                    if not isinstance(ev_obj, dict):
+                                        continue
+                                    rk, rm = _classify_sse_error_event(ev_obj)
+                                    if rk is not None:
+                                        retry_kind, retry_msg = rk, rm
+                                        break
+                                    initial_events.append(ev_obj)
+                                    et = str(ev_obj.get("type") or "")
+                                    if et in ("response.completed", "response.failed", "response.incomplete", "error"):
+                                        ws_ended = True
+                                        break
+                                    if et in _CONTENT_SSE_TYPES:
+                                        break
+
+                                if retry_kind is not None:
+                                    await _close_native_ws()
+                                    self._record_account_failure(cand, retry_kind, retry_msg)
+                                    force_reason = f"ws_{retry_kind}"
+                                    last_error_msg = retry_msg
+                                    last_error_type = f"ws_{retry_kind}"
+                                    continue
+
+                                if ws_dropped_before_content:
+                                    await _close_native_ws()
+                                    ws_transport_disabled = True
+                                else:
+                                    completed_resp_id: str | None = None
+                                    completed_output: list[Any] | None = None
+                                    completed_usage: dict[str, int] | None = None
+                                    done_items: list[Any] = []
+
+                                    async def _emit_native(ev_obj: dict[str, Any]) -> None:
+                                        nonlocal completed_resp_id, completed_output, completed_usage
+                                        et = str(ev_obj.get("type") or "")
+                                        if et == "response.output_item.done" and isinstance(ev_obj.get("item"), dict):
+                                            done_items.append(ev_obj["item"])
+                                        elif et == "response.completed" and isinstance(ev_obj.get("response"), dict):
+                                            r_obj = ev_obj["response"]
+                                            if r_obj.get("id"):
+                                                completed_resp_id = str(r_obj["id"])
+                                            if isinstance(r_obj.get("output"), list) and r_obj["output"]:
+                                                completed_output = list(r_obj["output"])
+                                            u = _extract_usage_from_response_obj(ev_obj)
+                                            if u:
+                                                completed_usage = u
+                                        await websocket.send_text(
+                                            json.dumps(ev_obj, separators=(",", ":"), ensure_ascii=False)
+                                        )
+
+                                    for ev in initial_events:
+                                        await _emit_native(ev)
+                                    if not ws_ended:
+                                        while True:
+                                            try:
+                                                ev_raw = await native_ws.recv_text()
+                                            except Exception:
+                                                ev_raw = None
+                                            if ev_raw is None:
+                                                await _close_native_ws()
+                                                break
+                                            try:
+                                                ev_obj = json.loads(ev_raw)
+                                            except Exception:
+                                                continue
+                                            if not isinstance(ev_obj, dict):
+                                                continue
+                                            await _emit_native(ev_obj)
+                                            et = str(ev_obj.get("type") or "")
+                                            if et in ("response.completed", "response.failed", "response.incomplete", "error"):
+                                                break
+
+                                    if completed_resp_id:
+                                        out_items = completed_output if completed_output is not None else done_items
+                                        _remember_ws_history(completed_resp_id, full_input + out_items)
+                                        native_known_resp_ids.add(completed_resp_id)
+
+                                    self._inc("ws_native_turns", 1)
+                                    self._record_request_trace(
+                                        method="WS",
+                                        path=upstream_path,
+                                        alias=cand.alias,
+                                        status=200,
+                                        latency_ms=int((time.monotonic() - t0) * 1000),
+                                        kind="responses_ws_native",
+                                        usage=completed_usage,
+                                    )
+                                    delivered = True
+                                    break
+
+                    # ---- Path 2: HTTP SSE fallback ----
                     clean_payload, san_stats = sanitize_responses_payload(
                         http_payload,
                         mapped_cache_key=sticky.mapped_cache_key,
@@ -1905,15 +2527,6 @@ class CodexGatewayEngine:
                         self._inc("compaction_stripped", san_stats["stripped_compaction"])
 
                     send_body = json.dumps(clean_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                    up_headers = build_upstream_headers(
-                        turn_headers,
-                        access_token=cand.access_token,
-                        account_id=cand.chatgpt_account_id,
-                        installation_id=cand.installation_id,
-                        mapped_session_id=sticky.mapped_session_id,
-                        mapped_thread_id=sticky.mapped_thread_id,
-                        switched=switched,
-                    )
 
                     try:
                         up_resp = await self._upstream_stream_fn(
@@ -1970,8 +2583,8 @@ class CodexGatewayEngine:
 
                     # Buffer initial SSE events until first content or retryable SSE error
                     sse_buf = ""
-                    initial_events: list[dict[str, Any]] = []
-                    retry_kind: str | None = None
+                    initial_events = []
+                    retry_kind = None
                     retry_msg = ""
                     stream_exhausted = False
                     it = up_resp.chunks.__aiter__()
@@ -2009,12 +2622,13 @@ class CodexGatewayEngine:
                         continue
 
                     # Stream all initial + subsequent SSE events over WebSocket
-                    completed_resp_id: str | None = None
-                    completed_output: list[Any] | None = None
-                    done_items: list[Any] = []
+                    completed_resp_id = None
+                    completed_output = None
+                    completed_usage = None
+                    done_items = []
 
                     async def _emit(ev_obj: dict[str, Any]) -> None:
-                        nonlocal completed_resp_id, completed_output
+                        nonlocal completed_resp_id, completed_output, completed_usage
                         et = str(ev_obj.get("type") or "")
                         if et == "response.output_item.done" and isinstance(ev_obj.get("item"), dict):
                             done_items.append(ev_obj["item"])
@@ -2024,6 +2638,9 @@ class CodexGatewayEngine:
                                 completed_resp_id = str(r_obj["id"])
                             if isinstance(r_obj.get("output"), list) and r_obj["output"]:
                                 completed_output = list(r_obj["output"])
+                            u = _extract_usage_from_response_obj(ev_obj)
+                            if u:
+                                completed_usage = u
                         await websocket.send_text(
                             json.dumps(ev_obj, separators=(",", ":"), ensure_ascii=False)
                         )
@@ -2048,6 +2665,7 @@ class CodexGatewayEngine:
                         out_items = completed_output if completed_output is not None else done_items
                         _remember_ws_history(completed_resp_id, full_input + out_items)
 
+                    self._inc("ws_fallback_turns", 1)
                     self._record_request_trace(
                         method="WS",
                         path=upstream_path,
@@ -2055,6 +2673,7 @@ class CodexGatewayEngine:
                         status=status_code,
                         latency_ms=int((time.monotonic() - t0) * 1000),
                         kind="responses_ws",
+                        usage=completed_usage,
                     )
                     delivered = True
                     break
@@ -2085,6 +2704,8 @@ class CodexGatewayEngine:
                     )
         except WebSocketDisconnect:
             return
+        finally:
+            await _close_native_ws()
 
 
 def create_gateway_app(engine: CodexGatewayEngine) -> FastAPI:

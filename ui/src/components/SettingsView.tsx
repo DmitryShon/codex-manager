@@ -524,6 +524,49 @@ export function SettingsView({
             </div>
           </div>
 
+          {gateway?.cache_stats && (
+            <div className="rounded-lg bg-[#0b0c0f] border border-white/[0.06] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3 flex-wrap">
+                <span className="text-[10.5px] uppercase tracking-[0.06em] text-[#7c8594]">
+                  Prompt Cache
+                </span>
+                <span
+                  className={`text-[13px] font-mono-num font-semibold ${
+                    gateway.cache_stats.cache_hit_pct == null
+                      ? 'text-[#7c8594]'
+                      : gateway.cache_stats.cache_hit_pct >= 70
+                        ? 'text-[#34d399]'
+                        : gateway.cache_stats.cache_hit_pct >= 40
+                          ? 'text-[#f4b740]'
+                          : 'text-[#f87171]'
+                  }`}
+                >
+                  {gateway.cache_stats.cache_hit_pct != null
+                    ? `${gateway.cache_stats.cache_hit_pct.toFixed(1)}% hit`
+                    : 'нет данных'}
+                </span>
+                {gateway.cache_stats.input_tokens > 0 && (
+                  <span className="text-[11px] font-mono-num text-[#8e97a8]">
+                    cached {(gateway.cache_stats.cached_input_tokens / 1000).toFixed(1)}k / in{' '}
+                    {(gateway.cache_stats.input_tokens / 1000).toFixed(1)}k · out{' '}
+                    {(gateway.cache_stats.output_tokens / 1000).toFixed(1)}k
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] font-mono-num text-[#8e97a8]">
+                WS native:{' '}
+                <span className="text-[#dce0e8]">{gateway.cache_stats.ws_native_turns}</span>
+                {gateway.cache_stats.ws_fallback_turns > 0 && (
+                  <span>
+                    {' '}
+                    · HTTP fallback:{' '}
+                    <span className="text-[#f4b740]">{gateway.cache_stats.ws_fallback_turns}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="rounded-lg bg-[#0b0c0f]/70 border border-white/[0.06] p-3">
               <div className="text-[11.5px] font-medium text-[#dce0e8]">Порт Диспетчера</div>

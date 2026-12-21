@@ -16,11 +16,12 @@
 3. **Защита `refresh_token`:** `checker.py` не рефрешит токен без явного `--refresh`; при любом обновлении токенов сразу сохранять новую пару в `vault.db`, `codex_auth.json` и `codex_home/auth.json`.
 4. **Circuit Breaker:** при `Selected model is at capacity` / `server_is_overloaded` / HTTP `403` — немедленный стоп без ретраев, статус `cooldown`/`jailed_403`. Аккаунты в `cooldown` не дёргать без `--force`.
 5. **CAPTCHA:** никогда не решать и не обходить CAPTCHA/Turnstile — оставлять браузер открытым, уведомлять пользователя (`status="needs_human"`).
+6. **ЗАПРЕТ очистки cookies / разлогина в браузере:** **НИКОГДА** не вызывать `clear_cookies()`, не сбрасывать сессию и не разлогинивать профиль AliasMode вручную ради «свежего входа» или обхода step-up — особенно на покупных аккаунтах без доступа к почте (при повторном входе OpenAI может потребовать код с недоступной почты и веб-сессия будет потеряна навсегда).
 
 ## Грабли локального окружения macOS
 - **Python:** в проекте использовать только `uv` + `Python 3.12/3.13` в локальном `.venv`.
 - **AliasMode:** Local API `http://127.0.0.1:50400`; на macOS **обязательно** передавать `engine="chromium"` (иначе создастся Firefox). В Playwright (`connect_over_cdp`) никогда не передавать `proxy={...}`.
-- **Hero-SMS:** `https://hero-sms.com/stubs/handler_api.php`, сервис OpenAI строго **`dr`** (не `oa`), фоллбэк стран `[4, 16, 10, 52]`, при ошибке/таймауте обязательная отмена `setStatus=8`.
+- **Hero-SMS:** `https://hero-sms.com/stubs/handler_api.php`, сервис OpenAI строго **`dr`** (не `oa`), фоллбэк стран `[4, 16, 10, 52]` (всегда сортировать по возрастанию цены от дешёвых к дорогим через `getPrices`), при ошибке/таймауте обязательная отмена `setStatus=8` + авто-очистка всех зависших активаций без SMS (`getActiveActivations` → `setStatus=8`, чтобы не морозить баланс после `EARLY_CANCEL_DENIED`).
 - **`codex-cli`:** официальный бинарник `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`.
 
 ## Секреты, тесты и экономия токенов

@@ -1724,7 +1724,7 @@ def acc_change_email(
     acc_path = account_dir(settings, alias)
     session = _require_profile_session(settings, db, acc, as_json)
 
-    with connect_cdp_page(session, new_tab=not bool(code)) as (_, _, page):
+    with connect_cdp_page(session, new_tab=not bool(code), cleanup_tabs=not bool(code)) as (_, _, page):
         res = run_change_email_flow(
             page,
             session,

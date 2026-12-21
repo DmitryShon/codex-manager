@@ -136,17 +136,63 @@ def run_bind_phone_flow(
         )
 
     attempts: list[dict[str, Any]] = []
+    # Always release any stale activations first and sort countries strictly cheapest -> most expensive
+    if hasattr(sms_client, "cancel_stale_activations"):
+        try:
+            sms_client.cancel_stale_activations()
+        except Exception:
+            pass
+    ordered_countries = list(countries)
+    if hasattr(sms_client, "sort_countries_by_price"):
+        try:
+            ordered_countries = sms_client.sort_countries_by_price(ordered_countries, service="dr")
+        except Exception:
+            ordered_countries = list(countries)
 
-    for country_id in countries:
+    add_phone_url = str(page.url or "")
+    if "add-phone" not in add_phone_url.lower():
+        add_phone_url = "https://auth.openai.com/add-phone"
+
+    def _return_to_phone_input() -> Any:
+        back_sel = [
+            'a[href*="add-phone"]',
+            'button:has-text("Change")',
+            'button:has-text("Edit")',
+            'button:has-text("Back")',
+            'a:has-text("Back")',
+            'button:has-text("Modifier")',
+            'button:has-text("Wijzigen")',
+            'button:has-text("Ändern")',
+            'button:has-text("Изменить")',
+            'button:has-text("Назад")',
+        ]
+        try:
+            btn = find_first_visible(page, back_sel, timeout_ms=2000)
+            if btn is not None:
+                btn.click()
+                page.wait_for_timeout(1500)
+                inp = find_first_visible(page, PHONE_INPUT_SELECTORS, timeout_ms=4000)
+                if inp is not None:
+                    return inp
+        except Exception:
+            pass
+        try:
+            page.goto(add_phone_url, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(1500)
+            return find_first_visible(page, PHONE_INPUT_SELECTORS, timeout_ms=4000)
+        except Exception:
+            return None
+
+    for country_id in ordered_countries:
+        if hasattr(sms_client, "cancel_stale_activations"):
+            try:
+                sms_client.cancel_stale_activations()
+            except Exception:
+                pass
         # Always verify phone input is visible BEFORE buying a number from Hero-SMS
         phone_input = find_first_visible(page, PHONE_INPUT_SELECTORS, timeout_ms=4000)
         if phone_input is None:
-            try:
-                page.go_back(wait_until="domcontentloaded", timeout=15000)
-                page.wait_for_timeout(1500)
-                phone_input = find_first_visible(page, PHONE_INPUT_SELECTORS, timeout_ms=4000)
-            except Exception:
-                phone_input = None
+            phone_input = _return_to_phone_input()
         if phone_input is None:
             return make_needs_agent(
                 alias,
@@ -232,11 +278,7 @@ def run_bind_phone_flow(
             )
             if not sms_code:
                 attempts.append({"country_id": country_id, "result": "sms_timeout"})
-                try:
-                    page.go_back(wait_until="domcontentloaded", timeout=15000)
-                    page.wait_for_timeout(1500)
-                except Exception:
-                    pass
+                _return_to_phone_input()
                 continue
 
             code_input.fill(sms_code)

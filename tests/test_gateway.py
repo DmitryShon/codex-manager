@@ -937,6 +937,266 @@ def test_gateway_pack_to_threshold_and_elapsed_reset_at_recovery(tmp_path: Path)
     assert r3.headers["x-codexmgr-account"] == "acc01"
 
 
+def test_gateway_tracks_prompt_cache_hit_and_tokens_on_sse(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        completed_ev = {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cache_1",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 10000,
+                    "input_tokens_details": {"cached_tokens": 8000},
+                    "output_tokens": 250,
+                    "output_tokens_details": {"reasoning_tokens": 90},
+                },
+            },
+        }
+        chunks = [
+            b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+            f"data: {json.dumps(completed_ev)}\n\n".encode("utf-8"),
+        ]
+        return _make_upstream_resp(200, chunks)
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+
+    r = client.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "cache-chat-1"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200
+    assert "response.completed" in r.text
+
+    st = engine.status()
+    cs = st["cache_stats"]
+    assert cs["input_tokens"] == 10000
+    assert cs["cached_input_tokens"] == 8000
+    assert cs["uncached_input_tokens"] == 2000
+    assert cs["output_tokens"] == 250
+    assert cs["reasoning_tokens"] == 90
+    assert cs["responses"] == 1
+    assert cs["cache_hit_pct"] == 80.0
+    assert st["recent_requests"][0]["cache_hit_pct"] == 80.0
+
+
+def test_gateway_sticky_sessions_persist_across_engine_restart(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    db.update_account("acc01", quota_5h_used_pct=10.0, quota_weekly_used_pct=10.0)
+    db.update_account("acc02", quota_5h_used_pct=20.0, quota_weekly_used_pct=10.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    seen_keys: list[tuple[str, str]] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        payload = json.loads(body.decode("utf-8"))
+        seen_keys.append((proxy_url, payload.get("prompt_cache_key", "")))
+        return _make_upstream_resp(200, [b'data: {"type":"response.completed","response":{"id":"r1"}}\n\n'])
+
+    engine1 = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client1 = TestClient(create_gateway_app(engine1))
+    r1 = client1.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "persist-chat-42"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "turn1"}]},
+    )
+    assert r1.status_code == 200
+    first_alias = r1.headers["x-codexmgr-account"]
+    assert first_alias == "acc02"  # pack-to-threshold picks started acc02 (20% > 10%)
+
+    # Simulate app restart with a brand new engine instance; even if acc01 is now preferred for new chats,
+    # the persisted sticky session must stay pinned to acc02 with the exact same prompt_cache_key!
+    db.update_account("acc01", quota_5h_used_pct=50.0)
+    engine2 = CodexGatewayEngine(settings, db, store, codex_dir=codex_dir, upstream_stream_fn=fake_upstream)
+    client2 = TestClient(create_gateway_app(engine2))
+    r2 = client2.post(
+        "/backend-api/codex/responses",
+        headers={"session-id": "persist-chat-42"},
+        json={"model": "gpt-6.3-astra", "stream": True, "input": [{"type": "message", "role": "user", "content": "turn2"}]},
+    )
+    assert r2.status_code == 200
+    assert r2.headers["x-codexmgr-account"] == first_alias
+    assert seen_keys[0] == seen_keys[1]
+
+
+def test_gateway_native_websocket_passthrough_prewarm_and_failover(tmp_path: Path) -> None:
+    from codex_mgr.gateway import UpstreamWebSocket
+
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    db.update_account("acc01", quota_5h_used_pct=20.0, quota_weekly_used_pct=10.0)
+    db.update_account("acc02", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    ws_calls: list[dict[str, Any]] = []
+    sent_frames: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_ws_connect(url, headers, proxy_url, timeout):
+        assert url.startswith("wss://chatgpt.com/")
+        ws_calls.append({"url": url, "proxy": proxy_url, "auth": headers.get("Authorization", "")})
+        queue: list[str] = []
+
+        async def _send_text(text: str) -> None:
+            frame = json.loads(text)
+            sent_frames.append((proxy_url, frame))
+            if frame.get("generate") is False:
+                queue.extend(
+                    [
+                        json.dumps({"type": "response.created", "response": {"id": "resp_pre_1", "status": "in_progress", "output": []}}),
+                        json.dumps({"type": "response.completed", "response": {"id": "resp_pre_1", "status": "completed", "output": []}}),
+                    ]
+                )
+            elif ":8001" in proxy_url and len([f for p, f in sent_frames if ":8001" in p and f.get("generate") is not False]) == 1:
+                queue.extend(
+                    [
+                        json.dumps({"type": "response.output_text.delta", "delta": "hi-from-acc01"}),
+                        json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_turn_1",
+                                    "status": "completed",
+                                    "output": [{"type": "message", "role": "assistant", "content": "hi-from-acc01"}],
+                                    "usage": {
+                                        "input_tokens": 5000,
+                                        "input_tokens_details": {"cached_tokens": 4500},
+                                        "output_tokens": 100,
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+            elif ":8001" in proxy_url:
+                # Second real turn on acc01 hits quota error -> triggers failover to acc02!
+                queue.append(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "error": {"code": "usage_limit_reached", "message": "Usage limit reached"},
+                        }
+                    )
+                )
+            else:
+                queue.extend(
+                    [
+                        json.dumps({"type": "response.output_text.delta", "delta": "failover-acc02"}),
+                        json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_turn_2",
+                                    "status": "completed",
+                                    "output": [{"type": "message", "role": "assistant", "content": "failover-acc02"}],
+                                    "usage": {
+                                        "input_tokens": 6000,
+                                        "input_tokens_details": {"cached_tokens": 0},
+                                        "output_tokens": 80,
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+
+        async def _recv_text() -> str | None:
+            return queue.pop(0) if queue else None
+
+        return UpstreamWebSocket(send_text_fn=_send_text, recv_text_fn=_recv_text)
+
+    engine = CodexGatewayEngine(
+        settings,
+        db,
+        store,
+        codex_dir=codex_dir,
+        upstream_ws_connect_fn=fake_ws_connect,
+    )
+    client = TestClient(create_gateway_app(engine))
+
+    with client.websocket_connect("/backend-api/codex/responses", headers={"session-id": "native-ws-chat"}) as ws:
+        # 1. Native prewarm goes directly to upstream WS on acc01
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "generate": False,
+                    "model": "gpt-6.3-astra",
+                    "input": [{"type": "message", "role": "system", "content": "sys"}],
+                }
+            )
+        )
+        ev1 = json.loads(ws.receive_text())
+        ev2 = json.loads(ws.receive_text())
+        assert ev1["type"] == "response.created"
+        assert ev2["response"]["id"] == "resp_pre_1"
+
+        # 2. First turn on acc01 preserves previous_response_id="resp_pre_1" and incremental input!
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-6.3-astra",
+                    "previous_response_id": "resp_pre_1",
+                    "input": [{"type": "message", "role": "user", "content": "hello"}],
+                }
+            )
+        )
+        d1 = json.loads(ws.receive_text())
+        c1 = json.loads(ws.receive_text())
+        assert d1["delta"] == "hi-from-acc01"
+        assert c1["response"]["id"] == "resp_turn_1"
+
+        # 3. Second turn hits quota on acc01 -> fails over cleanly to acc02 with stitched full_input & no foreign prev_id!
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-6.3-astra",
+                    "previous_response_id": "resp_turn_1",
+                    "input": [{"type": "message", "role": "user", "content": "next"}],
+                }
+            )
+        )
+        d2 = json.loads(ws.receive_text())
+        c2 = json.loads(ws.receive_text())
+        assert d2["delta"] == "failover-acc02"
+        assert c2["response"]["id"] == "resp_turn_2"
+
+    # Verify native WS reuse on acc01 (only 1 connection for prewarm + turn1 + turn2 attempt) + 1 connection on acc02
+    assert len(ws_calls) == 2
+    assert ":8001" in ws_calls[0]["proxy"]
+    assert ":8002" in ws_calls[1]["proxy"]
+
+    # Turn 1 on acc01 kept previous_response_id and incremental input
+    acc01_turn1 = sent_frames[1][1]
+    assert acc01_turn1["previous_response_id"] == "resp_pre_1"
+    assert len(acc01_turn1["input"]) == 1
+
+    # Failover turn on acc02 stripped foreign previous_response_id and sent stitched full_input (sys + hello + assistant + next)
+    acc02_turn = sent_frames[-1][1]
+    assert "previous_response_id" not in acc02_turn
+    assert len(acc02_turn["input"]) == 4
+
+    st = engine.status()
+    assert st["cache_stats"]["ws_native_turns"] == 2
+    assert st["cache_stats"]["ws_fallback_turns"] == 0
+    assert st["cache_stats"]["input_tokens"] == 11000
+    assert st["cache_stats"]["cached_input_tokens"] == 4500
+    assert st["stats"]["failovers"] == 1
+
+
 
 
 

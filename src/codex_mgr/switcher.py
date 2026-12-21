@@ -510,6 +510,10 @@ def sync_live_auth_for_alias(
         and stored_tokens.get("refresh_token") == live_tokens.get("refresh_token")
     ):
         return False
+    stored_exp = decode_jwt_exp(stored_tokens.get("access_token"))
+    live_exp = decode_jwt_exp(live_tokens.get("access_token"))
+    if stored_exp is not None and (live_exp is None or stored_exp > live_exp):
+        return False
     return _sync_back_previous_account(settings, db, alias, cdir)
 
 
