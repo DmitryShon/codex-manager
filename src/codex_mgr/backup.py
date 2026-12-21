@@ -641,6 +641,11 @@ def import_backup(
                     codex_auth.write_bytes(home_auth.read_bytes())
                     os.chmod(codex_auth, 0o600)
 
+                if codex_auth.is_file():
+                    from codex_mgr.switcher import push_account_auth_if_active
+
+                    push_account_auth_if_active(settings, db, alias, only_if_newer=True)
+
     # 3. Blacklist
     blacklist_imported = 0
     for item in blacklist_in:

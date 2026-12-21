@@ -472,6 +472,13 @@ def _sync_back_previous_account(
     if prev_acc_id and live_acc_id and prev_acc_id != live_acc_id:
         return False
 
+    # Never overwrite fresher stored tokens (e.g. just re-issued via codex-auth/recover) with stale ~/.codex/auth.json
+    prev_tokens = prev_doc.get("tokens") if isinstance(prev_doc, dict) and isinstance(prev_doc.get("tokens"), dict) else {}
+    stored_exp = decode_jwt_exp(prev_tokens.get("access_token"))
+    live_exp = decode_jwt_exp(live_tokens.get("access_token"))
+    if stored_exp is not None and (live_exp is None or stored_exp > live_exp):
+        return False
+
     save_codex_auth_files(prev_path, live_tokens)
     exp_dt = decode_jwt_exp(live_tokens.get("access_token"))
     if exp_dt is not None:
@@ -515,6 +522,40 @@ def sync_live_auth_for_alias(
     if stored_exp is not None and (live_exp is None or stored_exp > live_exp):
         return False
     return _sync_back_previous_account(settings, db, alias, cdir)
+
+
+def push_account_auth_if_active(
+    settings: Settings,
+    db: VaultDB,
+    alias: str,
+    codex_dir: Path | None = None,
+    *,
+    only_if_newer: bool = False,
+) -> bool:
+    """If alias is currently active in ~/.codex/auth.json, push its fresh codex_auth.json there."""
+    cdir = Path(codex_dir) if codex_dir is not None else (Path.home() / ".codex")
+    live_auth = _read_json_safe(cdir / "auth.json")
+    if not live_auth:
+        return False
+    acc_path = account_dir(settings, alias)
+    src = acc_path / "codex_auth.json"
+    if not src.exists():
+        return False
+    stored_doc = load_codex_auth_file(acc_path)
+    live_acc_id = _extract_auth_account_id(live_auth)
+    stored_acc_id = _extract_auth_account_id(stored_doc)
+    if not live_acc_id or not stored_acc_id or live_acc_id != stored_acc_id:
+        return False
+    if only_if_newer:
+        live_tokens = live_auth.get("tokens") if isinstance(live_auth.get("tokens"), dict) else {}
+        stored_tokens = stored_doc.get("tokens") if isinstance(stored_doc, dict) and isinstance(stored_doc.get("tokens"), dict) else {}
+        live_exp = decode_jwt_exp(live_tokens.get("access_token"))
+        stored_exp = decode_jwt_exp(stored_tokens.get("access_token"))
+        if live_exp is not None and (stored_exp is None or stored_exp <= live_exp):
+            return False
+    cdir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(cdir / "auth.json", src.read_text(encoding="utf-8"), mode=0o600)
+    return True
 
 
 def _ensure_account_installation_id(

@@ -81,7 +81,13 @@ from codex_mgr.oauth import (
 from codex_mgr.proxy import ParsedProxy, check_proxy, parse_proxy, scan_proxies
 from codex_mgr.router import InMemoryProxyRouter
 from codex_mgr.settings_store import SettingsStore
-from codex_mgr.switcher import detect_active_alias, launch_codex_app, switch_account, sync_live_auth_for_alias
+from codex_mgr.switcher import (
+    detect_active_alias,
+    launch_codex_app,
+    push_account_auth_if_active,
+    switch_account,
+    sync_live_auth_for_alias,
+)
 from codex_mgr.totp import build_otpauth_uri, extract_secret, generate_code
 from codex_mgr.web.jobs import JobConflictError, JobContext, JobManager
 
@@ -2296,6 +2302,7 @@ def _execute_browser_action_job(
             if res.data.get("phone"):
                 upd["phone"] = res.data["phone"]
             rt.db.update_account(alias, **upd)
+            push_account_auth_if_active(rt.settings, rt.db, alias, codex_dir=rt.codex_dir)
             if req.close_profile:
                 try:
                     with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
@@ -2328,6 +2335,7 @@ def _execute_browser_action_job(
                 if res.data.get("token_expires_at"):
                     upd["token_expires_at"] = res.data["token_expires_at"]
                 rt.db.update_account(alias, **upd)
+                push_account_auth_if_active(rt.settings, rt.db, alias, codex_dir=rt.codex_dir)
             rt.db.log_event(acc["id"], "codex_auth", res.status, {"message": res.message})
             return strip_secrets(res.to_dict())
 

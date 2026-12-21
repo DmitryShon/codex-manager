@@ -160,6 +160,10 @@ def run_codex_oauth_flow(
                             account_path,
                             has_passkey_attached=has_pk,
                         )
+                        code = srv.wait_for_code(timeout=0.5)
+                        if code or srv.error:
+                            oauth_err = srv.error
+                            break
                         if auth_err is not None:
                             return auth_err
                         clicked_urls.clear()

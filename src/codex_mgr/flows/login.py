@@ -265,6 +265,24 @@ def complete_openai_auth_form(
                     with virtual_passkey_context(page, account_path):
                         pk_switch.click()
                         page.wait_for_timeout(4000)
+                    body_low = ""
+                    try:
+                        body_low = (page.inner_text("body") or "").lower()
+                    except Exception:
+                        pass
+                    if "invalid_passkey_response" in body_low:
+                        try:
+                            (account_path / "passkey.json").unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return make_needs_agent(
+                            alias,
+                            session,
+                            page,
+                            message="Локальный passkey.json устарел (invalid_passkey_response) и был удалён — повторите операцию для входа по паролю + 2FA.",
+                            account_path=account_path,
+                            screenshot_name="login_invalid_passkey",
+                        )
                     used_passkey = True
                     break
                 if pw_switch is not None:
@@ -293,6 +311,12 @@ def complete_openai_auth_form(
     if not used_passkey and not otp_already_visible:
         pwd_input = find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=6000)
         if pwd_input is None:
+            cur_after_email = (page.url or "").lower()
+            if (
+                "/auth/callback" in cur_after_email
+                or ("chatgpt.com" in cur_after_email and "/auth/login" not in cur_after_email)
+            ):
+                return None
             return make_needs_agent(
                 alias,
                 session,

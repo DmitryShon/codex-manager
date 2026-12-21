@@ -67,7 +67,12 @@ from codex_mgr.oauth import (
     save_codex_auth_files,
 )
 from codex_mgr.proxy import ParsedProxy, check_proxy, load_proxy_lines, parse_proxy, scan_proxies
-from codex_mgr.switcher import detect_active_alias, launch_codex_app, switch_account
+from codex_mgr.switcher import (
+    detect_active_alias,
+    launch_codex_app,
+    push_account_auth_if_active,
+    switch_account,
+)
 from codex_mgr.totp import build_otpauth_uri, extract_secret, generate_code, render_qr_ascii, save_qr_png
 
 app = typer.Typer(help="Локальный менеджер аккаунтов Codex/ChatGPT с AliasMode и per-account HTTP-прокси.")
@@ -1046,6 +1051,7 @@ def acc_login(
         if res.data.get("subscription_expires_at"):
             updates["subscription_expires_at"] = res.data["subscription_expires_at"]
         db.update_account(alias, **updates)
+        push_account_auth_if_active(settings, db, alias)
         if not keep_open:
             _close_profile_quiet(settings, session.profile_id)
     elif res.status == "deactivated":
@@ -1571,6 +1577,7 @@ def acc_codex_auth(
             if res.data.get("token_expires_at"):
                 updates_m["token_expires_at"] = res.data["token_expires_at"]
             db.update_account(alias, **updates_m)
+            push_account_auth_if_active(settings, db, alias)
         db.log_event(acc["id"], "codex_auth_manual", res.status, {"message": res.message})
         _output_flow_result(res, as_json)
         return
@@ -1607,6 +1614,7 @@ def acc_codex_auth(
         if res.data.get("phone"):
             updates["phone"] = res.data["phone"]
         db.update_account(alias, **updates)
+        push_account_auth_if_active(settings, db, alias)
         if not keep_open:
             _close_profile_quiet(settings, session.profile_id)
 
