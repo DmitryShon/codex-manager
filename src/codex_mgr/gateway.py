@@ -47,6 +47,7 @@ STICKY_TTL_SEC = 6 * 3600.0
 STICKY_TOUCH_DB_INTERVAL_SEC = 30.0
 DEFAULT_429_BLOCK_SEC = 300.0
 MAX_FAILOVER_ATTEMPTS = 3
+MAX_FAILOVER_ATTEMPTS_CAP = 20
 MIN_TOKEN_TTL_SEC = 60.0
 UPSTREAM_TIMEOUT_SEC = 300.0
 UPSTREAM_WS_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
@@ -221,6 +222,7 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
     configured_port: int | None = None
     has_legacy_chatgpt_base_url = False
     missing_openai_base_url = False
+    passthrough_provider = False
     if cfg_path.exists():
         try:
             text = cfg_path.read_text(encoding="utf-8")
@@ -235,6 +237,12 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
                 has_legacy_chatgpt_base_url = True
             if applied and 'openai_base_url = "http://127.0.0.1:' not in text:
                 missing_openai_base_url = True
+            if (
+                not applied
+                and PROVIDER_START_MARKER in text
+                and f'base_url = "{UPSTREAM_CHATGPT_ORIGIN}/backend-api/codex"' in text
+            ):
+                passthrough_provider = True
         except OSError:
             pass
     return {
@@ -244,6 +252,7 @@ def inspect_codex_gateway_config(codex_dir: Path | None = None) -> dict[str, Any
         "backup_exists": bak_path.exists(),
         "backup_path": str(bak_path),
         "needs_upgrade": has_legacy_chatgpt_base_url or missing_openai_base_url,
+        "passthrough_provider": passthrough_provider,
     }
 
 
@@ -307,19 +316,46 @@ def apply_gateway_to_codex_config(
     return inspect_codex_gateway_config(cdir)
 
 
-def revert_gateway_from_codex_config(codex_dir: Path | None = None) -> dict[str, Any]:
-    """Remove codex-mgr gateway blocks from ~/.codex/config.toml and restore original keys."""
+def revert_gateway_from_codex_config(
+    codex_dir: Path | None = None,
+    *,
+    keep_passthrough_provider: bool = True,
+) -> dict[str, Any]:
+    """Disable codex-mgr gateway routing in ~/.codex/config.toml and restore original root keys.
+
+    By default (`keep_passthrough_provider=True`), keeps `[model_providers.codex_mgr]` pointing
+    directly to `https://chatgpt.com/backend-api/codex` so existing Codex chats created while the
+    gateway was enabled continue working without the "Провайдер модели недоступен" error.
+    """
     cdir = Path(codex_dir) if codex_dir is not None else (Path.home() / ".codex")
     cfg_path = cdir / "config.toml"
     if not cfg_path.exists():
         return inspect_codex_gateway_config(cdir)
 
     existing = cfg_path.read_text(encoding="utf-8")
+    had_gateway_block = (TOP_START_MARKER in existing) or (PROVIDER_START_MARKER in existing)
     cleaned = _strip_marker_block(existing, TOP_START_MARKER, TOP_END_MARKER)
     cleaned = _strip_marker_block(cleaned, PROVIDER_START_MARKER, PROVIDER_END_MARKER)
     cleaned = _restore_commented_orig_lines(cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip("\n")
-    final_text = (cleaned + "\n") if cleaned else ""
+
+    if keep_passthrough_provider and had_gateway_block:
+        passthrough_block = "\n".join(
+            [
+                PROVIDER_START_MARKER,
+                "[model_providers.codex_mgr]",
+                'name = "openai"',
+                f'base_url = "{UPSTREAM_CHATGPT_ORIGIN}/backend-api/codex"',
+                'wire_api = "responses"',
+                "supports_websockets = true",
+                "requires_openai_auth = true",
+                PROVIDER_END_MARKER,
+            ]
+        )
+        final_text = ((cleaned + "\n\n") if cleaned else "") + passthrough_block + "\n"
+    else:
+        final_text = (cleaned + "\n") if cleaned else ""
+
     _atomic_write_text(cfg_path, final_text, mode=0o600)
     return inspect_codex_gateway_config(cdir)
 
@@ -364,6 +400,7 @@ def sanitize_responses_payload(
     strip_all_encrypted: bool,
     foreign_hashes: set[str],
     foreign_item_ids: set[str],
+    inject_cache_key: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Return a deep-copied payload safe to send to target account without cross-account artifacts."""
     out = copy.deepcopy(payload)
@@ -373,7 +410,7 @@ def sanitize_responses_payload(
         "stripped_previous_response_id": 0,
     }
 
-    if "prompt_cache_key" in out or mapped_cache_key:
+    if "prompt_cache_key" in out or (inject_cache_key and mapped_cache_key):
         out["prompt_cache_key"] = mapped_cache_key
 
     if (strip_all_encrypted or foreign_hashes or foreign_item_ids) and "previous_response_id" in out:
@@ -1202,38 +1239,28 @@ class CodexGatewayEngine:
         else:
             return None
 
-        if is_new_chat:
-            fresh = [c for c in tier if max(c.quota_5h, c.quota_weekly) < new_thresh]
-            if fresh:
-                # Pack-to-threshold: finish an already-started account (< new_thresh) before touching a fresh 0% account
-                fresh.sort(
-                    key=lambda c: (
-                        0 if c.quota_5h > 0.0 else 1,
-                        -c.quota_5h if c.quota_5h > 0.0 else 0.0,
-                        c.quota_weekly,
-                        c.alias,
-                    )
-                )
-                return fresh[0]
-            # All accounts in this tier are already >= new_thresh -> pick the one with most remaining headroom
-            pool = list(tier)
-            pool.sort(key=lambda c: (c.quota_5h, c.quota_weekly, c.alias))
-            return pool[0]
+        # Sequential drain:
+        # 1) Finish an already-started 5h window (highest quota_5h first).
+        # 2) If all 5h windows are at 0%, finish an account already started this week (highest quota_weekly first)
+        #    so we drain accounts one-by-one to 100% instead of spreading weekly quota evenly across the pool.
+        # 3) Otherwise pick deterministically by alias.
+        def _drain_key(c: CandidateAccount) -> tuple[int, float, int, float, str]:
+            return (
+                0 if c.quota_5h > 0.0 else 1,
+                -c.quota_5h if c.quota_5h > 0.0 else 0.0,
+                0 if c.quota_weekly > 0.0 else 1,
+                -c.quota_weekly if c.quota_weekly > 0.0 else 0.0,
+                c.alias,
+            )
 
-        # Failover / overflow for existing chat: prefer started account below new_thresh first, else most headroom
         fresh = [c for c in tier if max(c.quota_5h, c.quota_weekly) < new_thresh]
         if fresh:
-            fresh.sort(
-                key=lambda c: (
-                    0 if c.quota_5h > 0.0 else 1,
-                    -c.quota_5h if c.quota_5h > 0.0 else 0.0,
-                    c.quota_weekly,
-                    c.alias,
-                )
-            )
+            fresh.sort(key=_drain_key)
             return fresh[0]
+        # All accounts in this tier are already >= new_thresh (but < fail_thresh):
+        # finish the one closest to completion first instead of bouncing between them.
         pool = list(tier)
-        pool.sort(key=lambda c: (c.quota_5h, c.quota_weekly, c.alias))
+        pool.sort(key=lambda c: (-c.quota_5h, -c.quota_weekly, c.alias))
         return pool[0]
 
     def _resolve_candidate_for_chat(
@@ -1734,6 +1761,11 @@ class CodexGatewayEngine:
         )
         return Response(content=raw_resp, status_code=status_code, headers=resp_hdrs)
 
+    def _max_failover_attempts(self) -> int:
+        """Allow failover to traverse the full healthy pool (not stop at 3 when several accounts expire/429)."""
+        pool_size = len(self._list_candidates())
+        return max(MAX_FAILOVER_ATTEMPTS, min(MAX_FAILOVER_ATTEMPTS_CAP, pool_size + 1))
+
     async def handle_request(self, request: Request, full_path: str) -> Response:
         t0 = time.monotonic()
         self._inc("total_requests", 1)
@@ -1749,8 +1781,10 @@ class CodexGatewayEngine:
 
         raw_body = await request.body()
         incoming_headers = {k: v for k, v in request.headers.items()}
-        is_responses = method == "POST" and upstream_path.rstrip("/").endswith("/codex/responses")
-        is_usage = method == "GET" and upstream_path.rstrip("/").endswith("/wham/usage")
+        clean_path = upstream_path.rstrip("/")
+        is_compact = method == "POST" and clean_path.endswith("/codex/responses/compact")
+        is_responses = method == "POST" and (clean_path.endswith("/codex/responses") or is_compact)
+        is_usage = method == "GET" and clean_path.endswith("/wham/usage")
 
         # Non-chat workspace/account/settings/models endpoints must match the app's signed-in account
         if not is_responses:
@@ -1784,7 +1818,8 @@ class CodexGatewayEngine:
             }
         }
 
-        for _attempt in range(MAX_FAILOVER_ATTEMPTS):
+        max_attempts = self._max_failover_attempts()
+        for _attempt in range(max_attempts):
             cand, sticky, switched = self._resolve_candidate_for_chat(
                 chat_key,
                 incoming_payload=parsed_payload,
@@ -1837,6 +1872,7 @@ class CodexGatewayEngine:
                     strip_all_encrypted=switched,
                     foreign_hashes=sticky.foreign_hashes,
                     foreign_item_ids=sticky.foreign_item_ids,
+                    inject_cache_key=not is_compact,
                 )
                 if (
                     san_stats["stripped_reasoning_encrypted"] > 0
@@ -2273,7 +2309,8 @@ class CodexGatewayEngine:
                 last_error_type = "codex_mgr_no_accounts"
                 delivered = False
 
-                for _attempt in range(MAX_FAILOVER_ATTEMPTS):
+                max_attempts = self._max_failover_attempts()
+                for _attempt in range(max_attempts):
                     cand, sticky, switched = self._resolve_candidate_for_chat(
                         chat_key,
                         incoming_payload=http_payload,

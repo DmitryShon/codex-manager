@@ -136,17 +136,34 @@ def test_codex_config_apply_backup_and_clean_revert(tmp_path):
     apply_gateway_to_codex_config(18089, codex_dir=codex_dir)
     assert inspect_codex_gateway_config(codex_dir)["needs_upgrade"] is False
 
-    # User edits another table while gateway is active — revert must keep user edit & restore original provider
+    # User edits another table while gateway is active — revert must keep user edit, restore original provider,
+    # AND keep [model_providers.codex_mgr] pointing directly to chatgpt.com so existing chats do not break.
     applied_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
     (codex_dir / "config.toml").write_text(applied_text + "\n[user_custom]\nfoo = 1\n", encoding="utf-8")
     rev = revert_gateway_from_codex_config(codex_dir=codex_dir)
     assert rev["applied"] is False
+    assert rev["passthrough_provider"] is True
+    assert rev["port"] is None
     reverted_text = (codex_dir / "config.toml").read_text(encoding="utf-8")
     assert 'model_provider = "openai"' in reverted_text
     assert "openai_base_url" not in reverted_text
-    assert "codex_mgr" not in reverted_text
+    assert "[model_providers.codex_mgr]" in reverted_text
+    assert 'base_url = "https://chatgpt.com/backend-api/codex"' in reverted_text
+    assert "127.0.0.1" not in reverted_text
     assert "[mcp_servers.mytool]" in reverted_text
     assert "[user_custom]" in reverted_text
+
+    # Re-applying gateway over passthrough provider works cleanly
+    reapplied = apply_gateway_to_codex_config(18089, codex_dir=codex_dir)
+    assert reapplied["applied"] is True
+    assert reapplied["passthrough_provider"] is False
+    assert reapplied["port"] == 18089
+
+    # Full strip with keep_passthrough_provider=False removes codex_mgr completely
+    full_rev = revert_gateway_from_codex_config(codex_dir=codex_dir, keep_passthrough_provider=False)
+    assert full_rev["applied"] is False
+    assert full_rev["passthrough_provider"] is False
+    assert "codex_mgr" not in (codex_dir / "config.toml").read_text(encoding="utf-8")
 
 
 def test_sanitize_payload_and_rewrite_turn_metadata():
@@ -1195,6 +1212,135 @@ def test_gateway_native_websocket_passthrough_prewarm_and_failover(tmp_path: Pat
     assert st["cache_stats"]["input_tokens"] == 11000
     assert st["cache_stats"]["cached_input_tokens"] == 4500
     assert st["stats"]["failovers"] == 1
+
+
+def test_gateway_failover_traverses_more_than_three_accounts(tmp_path):
+    """When 3+ accounts in the pool return 401/429, gateway must keep failing over to the 4th healthy account."""
+    settings = _make_settings(tmp_path)
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+    for idx in range(1, 5):
+        alias = f"acc0{idx}"
+        pid = db.upsert_proxy(
+            f"http://u{idx}:pw{idx}@10.0.0.{idx}:800{idx}",
+            f"10.0.0.{idx}",
+            8000 + idx,
+            f"u{idx}",
+            f"pw{idx}",
+            verdict="good",
+            verdict_reason="ok",
+        )
+        db.create_account(alias, f"a{idx}@example.com", f"pw{idx}", proxy_id=pid)
+        db.update_account(alias, status="codex_ready", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0)
+        d = account_dir(settings, alias)
+        save_codex_auth_files(
+            d,
+            {
+                "access_token": _jwt_in(24, f"org-{alias}"),
+                "id_token": _jwt_in(24, f"org-{alias}"),
+                "refresh_token": f"rt-{alias}",
+                "account_id": f"org-{alias}",
+            },
+        )
+        (d / "codex_home" / "installation_id").write_text(f"inst-{alias}\n", encoding="utf-8")
+
+    store = SettingsStore(settings.app_settings_path)
+    calls: list[str] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        acc_id = headers.get("ChatGPT-Account-Id", "")
+        calls.append(acc_id)
+        if acc_id in ("org-acc01", "org-acc02"):
+            return _make_upstream_resp(
+                401,
+                [b'{"error":{"code":"token_expired","message":"session expired"}}'],
+                content_type="application/json",
+            )
+        if acc_id == "org-acc03":
+            return _make_upstream_resp(
+                429,
+                [b'{"error":{"code":"usage_limit_reached","message":"rate limit"}}'],
+                content_type="application/json",
+            )
+        return _make_upstream_resp(
+            200,
+            [b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_4"}}\n\n'],
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=tmp_path / "codex_home", upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+    resp = client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.4", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+        headers={"session_id": "sess-4-failover"},
+    )
+    assert resp.status_code == 200
+    assert calls == ["org-acc01", "org-acc02", "org-acc03", "org-acc04"]
+    assert db.get_account("acc01")["status"] == "session_expired"
+    assert db.get_account("acc02")["status"] == "session_expired"
+    assert db.get_account("acc04")["status"] == "codex_ready"
+
+
+def test_gateway_routes_responses_compact_through_pool_with_failover(tmp_path):
+    """POST /codex/responses/compact must use pool routing & failover without injecting prompt_cache_key."""
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    store = SettingsStore(settings.app_settings_path)
+    # Mark acc01 as window account near reserve (96%), so compact must route to acc02 instead of hitting acc01
+    store.update(active_alias="acc01")
+    db.update_account("acc01", quota_5h_used_pct=96.0)
+    db.update_account("acc02", quota_5h_used_pct=10.0)
+
+    seen_bodies: list[dict[str, Any]] = []
+    seen_accounts: list[str] = []
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        seen_accounts.append(headers.get("ChatGPT-Account-Id", ""))
+        seen_bodies.append(json.loads(body.decode("utf-8")))
+        return _make_upstream_resp(
+            200,
+            [b'{"id":"cmp_1","output":[{"type":"compaction","encrypted_content":"ENC"}]}'],
+            content_type="application/json",
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=tmp_path / "codex_home", upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+    resp = client.post(
+        "/backend-api/codex/responses/compact",
+        json={"model": "gpt-5.4", "input": [{"type": "message", "role": "user", "content": "summarize"}]},
+        headers={"session_id": "sess-compact"},
+    )
+    assert resp.status_code == 200
+    assert seen_accounts == ["org-acc02"]
+    assert "prompt_cache_key" not in seen_bodies[0]
+
+
+def test_gateway_sequential_drain_finishes_started_weekly_before_fresh(tmp_path):
+    """When 5h windows reset to 0%, gateway drains the already-started weekly account first instead of spreading load."""
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    # acc01 has 0% 5h / 35% weekly; acc02 has 0% 5h / 10% weekly -> must keep draining acc01 first!
+    db.update_account("acc01", quota_5h_used_pct=0.0, quota_weekly_used_pct=35.0)
+    db.update_account("acc02", quota_5h_used_pct=0.0, quota_weekly_used_pct=10.0)
+    store = SettingsStore(settings.app_settings_path)
+
+    async def fake_upstream(method, url, headers, body, proxy_url, timeout):
+        return _make_upstream_resp(
+            200,
+            [b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_drain"}}\n\n'],
+        )
+
+    engine = CodexGatewayEngine(settings, db, store, codex_dir=tmp_path / "codex_home", upstream_stream_fn=fake_upstream)
+    client = TestClient(create_gateway_app(engine))
+    resp = client.post(
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.4", "stream": True, "input": [{"type": "message", "role": "user", "content": "hi"}]},
+        headers={"session_id": "sess-drain-weekly"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-codexmgr-account"] == "acc01"
+
+
 
 
 
