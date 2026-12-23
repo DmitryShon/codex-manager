@@ -107,7 +107,6 @@ _WS_STRIP_HEADERS = frozenset(
         "sec-websocket-version",
         "sec-websocket-extensions",
         "sec-websocket-protocol",
-        "openai-beta",
     }
 )
 
@@ -2440,9 +2439,18 @@ class CodexGatewayEngine:
                                 and prev_id in native_known_resp_ids
                                 and native_alias == cand.alias
                             )
-                            if can_native_append:
+                            can_native_passthrough_other = (
+                                msg_type not in ("response.create", "response.append")
+                                and native_ws_initialized
+                                and not switched
+                                and native_alias == cand.alias
+                            )
+                            if can_native_passthrough_other:
                                 ws_payload = copy.deepcopy(msg)
-                                ws_payload["input"] = cur_items
+                            elif can_native_append:
+                                ws_payload = copy.deepcopy(msg)
+                                if "input" in ws_payload:
+                                    ws_payload["input"] = cur_items
                             elif can_incremental:
                                 ws_payload = copy.deepcopy(msg)
                                 ws_payload["type"] = "response.create"
@@ -2469,7 +2477,7 @@ class CodexGatewayEngine:
                                 strip_all_encrypted=switched,
                                 foreign_hashes=sticky.foreign_hashes,
                                 foreign_item_ids=sticky.foreign_item_ids,
-                                inject_cache_key=not can_native_append,
+                                inject_cache_key=not (can_native_append or can_native_passthrough_other),
                             )
                             if can_incremental and isinstance(prev_id, str) and not switched:
                                 # Preserve server-owned previous_response_id on same account
@@ -2497,6 +2505,7 @@ class CodexGatewayEngine:
                                 retry_msg = ""
                                 ws_ended = False
                                 ws_dropped_before_content = False
+                                ws_protocol_error_before_content = False
 
                                 while True:
                                     try:
@@ -2520,6 +2529,25 @@ class CodexGatewayEngine:
                                     initial_events.append(ev_obj)
                                     et = str(ev_obj.get("type") or "")
                                     if et in ("response.completed", "response.failed", "response.incomplete", "error"):
+                                        if et in ("error", "response.failed") and not any(
+                                            str(e.get("type") or "") in _CONTENT_SSE_TYPES
+                                            for e in initial_events[:-1]
+                                        ):
+                                            err_obj = ev_obj.get("error")
+                                            if not isinstance(err_obj, dict) and isinstance(ev_obj.get("response"), dict):
+                                                err_obj = ev_obj["response"].get("error")
+                                            err_text = (
+                                                str(err_obj.get("message") or "")
+                                                if isinstance(err_obj, dict)
+                                                else ""
+                                            ).lower()
+                                            if (
+                                                et == "error"
+                                                or "websocket" in err_text
+                                                or "unknown parameter" in err_text
+                                                or "previous_response_id" in err_text
+                                            ):
+                                                ws_protocol_error_before_content = True
                                         ws_ended = True
                                         break
                                     if et in _CONTENT_SSE_TYPES:
@@ -2536,6 +2564,9 @@ class CodexGatewayEngine:
                                 if ws_dropped_before_content:
                                     await _close_native_ws()
                                     ws_transport_disabled = True
+                                elif ws_protocol_error_before_content:
+                                    # Close desynced/rejected WS and transparently rescue this turn via HTTP SSE
+                                    await _close_native_ws()
                                 else:
                                     native_ws_initialized = True
                                     completed_resp_id: str | None = None
@@ -2621,10 +2652,13 @@ class CodexGatewayEngine:
                     send_body = json.dumps(clean_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
                     try:
+                        http_up_headers = {
+                            k: v for k, v in up_headers.items() if k.lower() != "openai-beta"
+                        }
                         up_resp = await self._upstream_stream_fn(
                             "POST",
                             upstream_url,
-                            up_headers,
+                            http_up_headers,
                             send_body,
                             cand.proxy_url,
                             UPSTREAM_TIMEOUT_SEC,

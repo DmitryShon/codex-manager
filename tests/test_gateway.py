@@ -1513,6 +1513,96 @@ def test_gateway_ws_response_append_converts_to_create_on_account_switch(tmp_pat
     assert len(acc02_frame["input"]) == 5
 
 
+def test_gateway_ws_preserves_openai_beta_and_rescues_protocol_error_via_http_sse(tmp_path):
+    """Native upstream WS must preserve OpenAI-Beta (e.g. responses_websockets=2026-02-06);
+    if upstream WS still rejects a frame with a pre-content protocol error (e.g. Unknown parameter: 'input'.),
+    gateway closes the WS and seamlessly rescues the turn via stateless HTTP SSE (without OpenAI-Beta)."""
+    from codex_mgr.gateway import UpstreamWebSocket
+
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    db.update_account("acc01", quota_5h_used_pct=10.0, quota_weekly_used_pct=5.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    ws_seen_headers: list[dict[str, str]] = []
+    http_seen_headers: list[dict[str, str]] = []
+    http_seen_bodies: list[dict[str, Any]] = []
+
+    async def fake_ws_connect(url, headers, proxy_url, timeout):
+        ws_seen_headers.append(dict(headers))
+        queue: list[str] = []
+
+        async def _send_text(text: str) -> None:
+            queue.append(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": "Unknown parameter: 'input'."},
+                    }
+                )
+            )
+
+        async def _recv_text() -> str | None:
+            return queue.pop(0) if queue else None
+
+        return UpstreamWebSocket(send_text_fn=_send_text, recv_text_fn=_recv_text)
+
+    async def fake_http_stream(method, url, headers, body, proxy_url, timeout):
+        http_seen_headers.append(dict(headers))
+        http_seen_bodies.append(json.loads(body.decode("utf-8")))
+        return _make_upstream_resp(
+            200,
+            [
+                b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"rescued-via-sse"}\n\n',
+                b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_sse_ok","status":"completed","output":[{"type":"message","role":"assistant","content":"rescued-via-sse"}]}}\n\n',
+            ],
+        )
+
+    engine = CodexGatewayEngine(
+        settings,
+        db,
+        store,
+        codex_dir=codex_dir,
+        upstream_stream_fn=fake_http_stream,
+        upstream_ws_connect_fn=fake_ws_connect,
+    )
+    client = TestClient(create_gateway_app(engine))
+
+    with client.websocket_connect(
+        "/backend-api/codex/responses",
+        headers={
+            "session-id": "ws-proto-rescue",
+            "openai-beta": "responses_websockets=2026-02-06",
+        },
+    ) as ws:
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-6.3-astra",
+                    "input": [{"type": "message", "role": "user", "content": "fix dag"}],
+                }
+            )
+        )
+        d1 = json.loads(ws.receive_text())
+        c1 = json.loads(ws.receive_text())
+        assert d1["delta"] == "rescued-via-sse"
+        assert c1["response"]["id"] == "resp_sse_ok"
+
+    # Native WS received OpenAI-Beta header
+    assert len(ws_seen_headers) == 1
+    assert {k.lower(): v for k, v in ws_seen_headers[0].items()}.get("openai-beta") == "responses_websockets=2026-02-06"
+
+    # HTTP SSE rescue stripped OpenAI-Beta and sent clean Responses payload
+    assert len(http_seen_headers) == 1
+    assert "openai-beta" not in {k.lower() for k in http_seen_headers[0]}
+    assert http_seen_bodies[0]["model"] == "gpt-6.3-astra"
+    assert len(http_seen_bodies[0]["input"]) == 1
+
+
+
 
 
 
