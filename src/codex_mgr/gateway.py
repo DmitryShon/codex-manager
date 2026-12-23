@@ -2123,13 +2123,16 @@ class CodexGatewayEngine:
 
         ws_history: dict[str, list[Any]] = {}
         ws_history_order: deque[str] = deque()
+        last_resp_id: str | None = None
+        last_create_template: dict[str, Any] | None = None
         native_ws: UpstreamWebSocket | None = None
         native_alias: str | None = None
+        native_ws_initialized = False
         native_known_resp_ids: set[str] = set()
         ws_transport_disabled = self._upstream_ws_connect_fn is None
 
         async def _close_native_ws() -> None:
-            nonlocal native_ws, native_alias
+            nonlocal native_ws, native_alias, native_ws_initialized
             if native_ws is not None:
                 try:
                     await native_ws.aclose()
@@ -2137,11 +2140,14 @@ class CodexGatewayEngine:
                     pass
                 native_ws = None
                 native_alias = None
+                native_ws_initialized = False
                 native_known_resp_ids.clear()
 
         def _remember_ws_history(resp_id: str, items: list[Any]) -> None:
+            nonlocal last_resp_id
             if not resp_id:
                 return
+            last_resp_id = resp_id
             if resp_id not in ws_history:
                 ws_history_order.append(resp_id)
             ws_history[resp_id] = copy.deepcopy(items)
@@ -2179,6 +2185,16 @@ class CodexGatewayEngine:
                         if isinstance(val, str) and val.strip():
                             turn_headers[hk] = val.strip()
 
+                msg_type = str(msg.get("type") or "")
+                if msg_type == "response.create":
+                    tpl = {
+                        k: copy.deepcopy(v)
+                        for k, v in msg.items()
+                        if k not in ("input", "previous_response_id", "generate", "client_metadata")
+                    }
+                    tpl["type"] = "response.create"
+                    last_create_template = tpl
+
                 # Prewarm (`generate: false`): forward natively over upstream WS when available so OpenAI
                 # warms KV prompt cache; fall back to instant local prewarm if WS upstream is unavailable.
                 if msg.get("generate") is False:
@@ -2214,6 +2230,8 @@ class CodexGatewayEngine:
                                     )
                                     native_alias = cand.alias
                                 pre_frame = copy.deepcopy(msg)
+                                if not native_ws_initialized and pre_frame.get("type") != "response.create":
+                                    pre_frame["type"] = "response.create"
                                 pre_frame["prompt_cache_key"] = sticky.mapped_cache_key
                                 await native_ws.send_text(
                                     json.dumps(pre_frame, separators=(",", ":"), ensure_ascii=False)
@@ -2247,6 +2265,7 @@ class CodexGatewayEngine:
                                     if et == "response.completed":
                                         break
                                 if not pre_failed and pre_events:
+                                    native_ws_initialized = True
                                     if pre_resp_id:
                                         _remember_ws_history(pre_resp_id, pre_inp)
                                         native_known_resp_ids.add(pre_resp_id)
@@ -2283,21 +2302,31 @@ class CodexGatewayEngine:
                 self._inc("total_requests", 1)
                 self._inc("responses_requests", 1)
 
-                # Build clean HTTP Responses payload from WS `response.create` envelope
-                http_payload: dict[str, Any] = {
-                    k: v
-                    for k, v in msg.items()
-                    if k not in ("type", "client_metadata", "generate")
-                }
+                # Build clean HTTP Responses payload from WS `response.create` / `response.append` envelope
+                is_append_frame = msg_type == "response.append"
+                http_payload: dict[str, Any] = {}
+                if is_append_frame and isinstance(last_create_template, dict):
+                    for k, v in last_create_template.items():
+                        if k not in ("type", "client_metadata", "generate"):
+                            http_payload[k] = copy.deepcopy(v)
+                for k, v in msg.items():
+                    if k not in ("type", "client_metadata", "generate"):
+                        http_payload[k] = v
                 http_payload["stream"] = True
                 http_payload["store"] = False
 
-                # Stitch incremental WebSocket input when referencing a previous_response_id on this socket
+                # Stitch incremental WebSocket input when referencing a previous_response_id
+                # (or implicit last_resp_id on `response.append`)
                 cur_input = http_payload.get("input")
                 cur_items: list[Any] = list(cur_input) if isinstance(cur_input, list) else []
                 prev_id = http_payload.pop("previous_response_id", None)
-                if isinstance(prev_id, str) and prev_id in ws_history:
-                    full_input = copy.deepcopy(ws_history[prev_id]) + cur_items
+                lookup_prev_id = (
+                    prev_id
+                    if isinstance(prev_id, str) and prev_id
+                    else (last_resp_id if is_append_frame else None)
+                )
+                if isinstance(lookup_prev_id, str) and lookup_prev_id in ws_history:
+                    full_input = copy.deepcopy(ws_history[lookup_prev_id]) + cur_items
                 else:
                     full_input = cur_items
                 http_payload["input"] = full_input
@@ -2396,17 +2425,41 @@ class CodexGatewayEngine:
                             continue
 
                         if native_ws is not None and not ws_transport_disabled:
+                            can_native_append = (
+                                is_append_frame
+                                and native_ws_initialized
+                                and not switched
+                                and native_alias == cand.alias
+                                and (lookup_prev_id is None or lookup_prev_id in native_known_resp_ids)
+                            )
                             can_incremental = (
-                                not switched
+                                not is_append_frame
+                                and native_ws_initialized
+                                and not switched
                                 and isinstance(prev_id, str)
                                 and prev_id in native_known_resp_ids
                                 and native_alias == cand.alias
                             )
-                            ws_payload = copy.deepcopy(msg)
-                            if can_incremental:
+                            if can_native_append:
+                                ws_payload = copy.deepcopy(msg)
+                                ws_payload["input"] = cur_items
+                            elif can_incremental:
+                                ws_payload = copy.deepcopy(msg)
+                                ws_payload["type"] = "response.create"
                                 ws_payload["input"] = cur_items
                                 ws_payload["previous_response_id"] = prev_id
                             else:
+                                # Fresh upstream WS (account switch, failover, reconnect, or first turn):
+                                # OpenAI requires `response.create` as the first websocket event.
+                                ws_payload = (
+                                    copy.deepcopy(last_create_template)
+                                    if (is_append_frame and isinstance(last_create_template, dict))
+                                    else {}
+                                )
+                                for k, v in msg.items():
+                                    if k not in ("type", "previous_response_id"):
+                                        ws_payload[k] = copy.deepcopy(v)
+                                ws_payload["type"] = "response.create"
                                 ws_payload.pop("previous_response_id", None)
                                 ws_payload["input"] = full_input
 
@@ -2416,6 +2469,7 @@ class CodexGatewayEngine:
                                 strip_all_encrypted=switched,
                                 foreign_hashes=sticky.foreign_hashes,
                                 foreign_item_ids=sticky.foreign_item_ids,
+                                inject_cache_key=not can_native_append,
                             )
                             if can_incremental and isinstance(prev_id, str) and not switched:
                                 # Preserve server-owned previous_response_id on same account
@@ -2483,6 +2537,7 @@ class CodexGatewayEngine:
                                     await _close_native_ws()
                                     ws_transport_disabled = True
                                 else:
+                                    native_ws_initialized = True
                                     completed_resp_id: str | None = None
                                     completed_output: list[Any] | None = None
                                     completed_usage: dict[str, int] | None = None

@@ -22,6 +22,7 @@ class AppSettings:
     isolate_installation_id: bool = True
     auto_check_enabled: bool = True
     auto_check_interval_min: int = DEFAULT_AUTO_CHECK_INTERVAL_MIN
+    auto_swap_proxy_on_check_error: bool = True
     auto_jail_check_enabled: bool = True
     auto_jail_check_interval_hours: int = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
     jail_cooldown_steps_hours: list[int] = field(
@@ -44,6 +45,7 @@ ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(
         "isolate_installation_id",
         "auto_check_enabled",
         "auto_check_interval_min",
+        "auto_swap_proxy_on_check_error",
         "auto_jail_check_enabled",
         "auto_jail_check_interval_hours",
         "jail_cooldown_steps_hours",
@@ -223,6 +225,9 @@ class SettingsStore:
             isolate_installation_id=_coerce_bool(raw.get("isolate_installation_id"), True),
             auto_check_enabled=auto_check_enabled,
             auto_check_interval_min=interval,
+            auto_swap_proxy_on_check_error=_coerce_bool(
+                raw.get("auto_swap_proxy_on_check_error"), True
+            ),
             auto_jail_check_enabled=_coerce_bool(raw.get("auto_jail_check_enabled"), True),
             auto_jail_check_interval_hours=jail_interval_hours,
             jail_cooldown_steps_hours=jail_steps,
@@ -272,6 +277,7 @@ class SettingsStore:
                 "headless_default",
                 "isolate_installation_id",
                 "auto_check_enabled",
+                "auto_swap_proxy_on_check_error",
                 "auto_jail_check_enabled",
                 "gateway_enabled",
             ):

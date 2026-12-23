@@ -560,6 +560,29 @@ export function App() {
     }
   };
 
+  const handleToggleAutoSwapProxy = async () => {
+    const currentEnabled = overview?.settings?.auto_swap_proxy_on_check_error !== false;
+    const nextEnabled = !currentEnabled;
+    try {
+      await api.patchSettings({
+        auto_swap_proxy_on_check_error: nextEnabled,
+      });
+      await loadOverview(false);
+      notify(
+        'info',
+        nextEnabled
+          ? 'Авто-подбор прокси при сбое чека включён'
+          : 'Авто-подбор прокси при сбое чека выключен'
+      );
+    } catch (err) {
+      notify(
+        'error',
+        'Не удалось изменить настройку авто-прокси',
+        err instanceof Error ? err.message : undefined
+      );
+    }
+  };
+
   const handleConfirmSubmit = async (opts: { blacklist?: boolean; reason?: string }) => {
     if (!confirmDialog) return;
     setConfirmBusy(true);
@@ -867,6 +890,7 @@ export function App() {
                   onProbeJailAllAccounts={() => void handleProbeJailAllAccounts()}
                   onRecoverExpiredAccounts={() => void handleRecoverExpiredAccounts()}
                   onToggleAutoCheck={() => void handleToggleAutoCheck()}
+                  onToggleAutoSwapProxy={() => void handleToggleAutoSwapProxy()}
                   onSwitch={(acc) => void handleSwitch(acc, false)}
                   onLaunchCodex={(acc) => void handleLaunchCodex(acc, false)}
                   onRunAction={(alias, action, payload) =>

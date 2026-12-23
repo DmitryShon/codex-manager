@@ -586,6 +586,7 @@ class SettingsPatchRequest(BaseModel):
     isolate_installation_id: bool | None = None
     auto_check_enabled: bool | None = None
     auto_check_interval_min: int | None = None
+    auto_swap_proxy_on_check_error: bool | None = None
     auto_jail_check_enabled: bool | None = None
     auto_jail_check_interval_hours: int | None = None
     jail_cooldown_steps_hours: list[int] | str | None = None
@@ -643,6 +644,7 @@ class AppRuntime:
     warmup_account_fn: Callable[..., CheckResult] | None = None
     scheduler_task: asyncio.Task[Any] | None = None
     quota_refresh_lock: threading.Lock = field(default_factory=threading.Lock)
+    proxy_swap_lock: threading.Lock = field(default_factory=threading.Lock)
     quota_refresh_in_flight: bool = False
     last_quota_refresh_wall: float = 0.0
     last_active_refresh_wall: float = 0.0
@@ -796,6 +798,163 @@ def _recent_gateway_aliases(rt: AppRuntime) -> set[str]:
     return aliases
 
 
+def _is_usage_proxy_error(res: CheckResult) -> bool:
+    if res.status != "error":
+        return False
+    raw = (res.raw_error or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("usage_request_error:"):
+        return True
+    return any(
+        marker in raw
+        for marker in (
+            "usage_http_407",
+            "usage_http_502",
+            "usage_http_503",
+            "usage_http_504",
+            "usage_cf_mitigated",
+            "proxyerror",
+            "connecterror",
+            "timeout",
+        )
+    )
+
+
+def _sorted_free_proxy_candidates(
+    rt: AppRuntime,
+    *,
+    exclude_proxy_id: int | None = None,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    free = [
+        p
+        for p in rt.db.list_proxies(free_only=True)
+        if p.get("verdict") not in ("dead", "burned")
+        and (exclude_proxy_id is None or p["id"] != exclude_proxy_id)
+    ]
+    verdict_rank = {"good": 0, "warn": 1, None: 2}
+    free.sort(
+        key=lambda p: (
+            verdict_rank.get(p.get("verdict"), 3),
+            p.get("openai_latency_ms") if p.get("openai_latency_ms") is not None else 999_999,
+            p["id"],
+        )
+    )
+    return free[: max(1, limit)]
+
+
+def _apply_account_proxy_swap(
+    rt: AppRuntime,
+    acc: dict[str, Any],
+    new_proxy_row: dict[str, Any],
+    *,
+    old_proxy_id: int | None,
+    mark_old_dead: bool = True,
+    old_reason: str = "usage_proxy_error",
+) -> tuple[bool, str | None]:
+    alias = acc["alias"]
+    new_pid = int(new_proxy_row["id"])
+    rt.db.set_account_proxy(alias, new_pid)
+    if mark_old_dead and old_proxy_id and old_proxy_id != new_pid:
+        rt.db.set_proxy_verdict(old_proxy_id, "dead", old_reason[:120])
+
+    aliasmode_updated = False
+    warning: str | None = None
+    if acc.get("aliasmode_profile_id"):
+        try:
+            with AliasModeDriver(rt.settings.aliasmode_api_url) as drv:
+                drv.update_profile_proxy(acc["aliasmode_profile_id"], _parsed_from_row(new_proxy_row))
+            aliasmode_updated = True
+        except AliasModeError as exc:
+            warning = f"AliasMode профиль не обновился: {exc}"
+
+    if rt.router is not None and rt.router.status().get("active_alias") == alias:
+        rt.router.set_upstream(
+            _parsed_from_row(new_proxy_row),
+            alias=alias,
+            country=new_proxy_row.get("country"),
+            exit_ip=new_proxy_row.get("exit_ip"),
+            verdict=new_proxy_row.get("verdict"),
+        )
+
+    rt.db.log_event(
+        acc["id"],
+        "auto_swap_proxy",
+        "ok",
+        {
+            "old_proxy_id": old_proxy_id,
+            "new_proxy_id": new_pid,
+            "reason": old_reason,
+            "aliasmode_updated": aliasmode_updated,
+        },
+    )
+    return aliasmode_updated, warning
+
+
+def _try_auto_swap_proxy_for_usage_error(
+    rt: AppRuntime,
+    acc: dict[str, Any],
+    tokens: dict[str, Any],
+    checker_fn: Callable[..., CheckResult],
+    *,
+    old_proxy_id: int | None,
+    old_reason: str = "usage_proxy_error",
+    mark_old_dead: bool = True,
+    max_candidates: int = 3,
+    ctx: JobContext | None = None,
+) -> tuple[CheckResult | None, dict[str, Any] | None]:
+    alias = acc["alias"]
+    acc_path = rt.settings.accounts_dir / alias
+    with rt.proxy_swap_lock:
+        candidates = _sorted_free_proxy_candidates(rt, exclude_proxy_id=old_proxy_id, limit=max_candidates)
+    if not candidates:
+        return None, None
+
+    for cand in candidates:
+        cand_id = int(cand["id"])
+        if ctx:
+            ctx.log(
+                f"{alias}: пробую свободную прокси id={cand_id} "
+                f"({cand.get('country') or '??'} {cand.get('host')}:{cand.get('port')})..."
+            )
+        try:
+            cand_res = checker_fn(
+                tokens,
+                cand["raw_url"],
+                probe_jail=False,
+                account_dir=acc_path,
+                codex_cli_bin=rt.settings.codex_cli_bin,
+                proxy_timezone=cand.get("timezone"),
+            )
+        except Exception:
+            continue
+        if _is_usage_proxy_error(cand_res):
+            continue
+
+        with rt.proxy_swap_lock:
+            fresh_cand = rt.db.get_proxy(cand_id)
+            if not fresh_cand or (fresh_cand.get("assigned_alias") and fresh_cand["assigned_alias"] != alias):
+                continue
+            aliasmode_updated, warning = _apply_account_proxy_swap(
+                rt,
+                acc,
+                fresh_cand,
+                old_proxy_id=old_proxy_id,
+                mark_old_dead=mark_old_dead,
+                old_reason=old_reason,
+            )
+        return cand_res, {
+            "swapped": True,
+            "old_proxy_id": old_proxy_id,
+            "new_proxy_id": cand_id,
+            "new_proxy": _mask_proxy_row(fresh_cand),
+            "aliasmode_updated": aliasmode_updated,
+            "warning": warning,
+        }
+    return None, None
+
+
 def _run_read_only_auto_check_once(
     rt: AppRuntime,
     *,
@@ -817,6 +976,7 @@ def _run_read_only_auto_check_once(
             return 0
 
         checker_fn = rt.check_account_fn or check_account_http
+        auto_swap_enabled = rt.settings_store.load().auto_swap_proxy_on_check_error
 
         def _check_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> bool:
             acc, proxy_row, tokens = item
@@ -830,6 +990,19 @@ def _run_read_only_auto_check_once(
                     codex_cli_bin=rt.settings.codex_cli_bin,
                     proxy_timezone=proxy_row.get("timezone"),
                 )
+                if auto_swap_enabled and _is_usage_proxy_error(res):
+                    swapped_res, swap_info = _try_auto_swap_proxy_for_usage_error(
+                        rt,
+                        acc,
+                        tokens,
+                        checker_fn,
+                        old_proxy_id=acc.get("proxy_id"),
+                        old_reason=res.raw_error or "usage_proxy_error",
+                        mark_old_dead=True,
+                        max_candidates=3,
+                    )
+                    if swapped_res is not None and swap_info is not None:
+                        res = swapped_res
                 updates = _quota_updates_from_result(res)
                 if res.status == "session_expired":
                     updates["status"] = "session_expired"
@@ -1309,6 +1482,35 @@ def _execute_account_check_job(
     swap_aliasmode_updated: bool | None = None
     swap_warning: str | None = None
 
+    if (
+        not probe_jail
+        and _is_usage_proxy_error(res)
+        and (req.auto_swap_proxy or rt.settings_store.load().auto_swap_proxy_on_check_error)
+    ):
+        ctx.set_progress(60, f"Прокси id={acc['proxy_id']} не отвечает ({res.raw_error}), подбираю свободную...")
+        swapped_res, swap_info = _try_auto_swap_proxy_for_usage_error(
+            rt,
+            acc,
+            tokens,
+            checker_fn,
+            old_proxy_id=acc.get("proxy_id"),
+            old_reason=res.raw_error or "usage_proxy_error",
+            mark_old_dead=True,
+            max_candidates=3,
+            ctx=ctx,
+        )
+        if swapped_res is not None and swap_info is not None:
+            res = swapped_res
+            updates = _quota_updates_from_result(res)
+            effective_status = res.status
+            effective_retry_after = res.retry_after_sec
+            diagnosis = "proxy_issue"
+            swap_aliasmode_updated = swap_info["aliasmode_updated"]
+            swap_warning = swap_info["warning"]
+            ctx.log(
+                f"Автозамена прокси при сбое чека: id={swap_info['old_proxy_id']} (dead) → id={swap_info['new_proxy_id']}"
+            )
+
     has_capacity_or_throttle = (
         res.status == "jailed_403"
         or res.jail_probe_status == "throttled_suspect"
@@ -1698,6 +1900,99 @@ def _select_accounts_for_bulk(
     return targets, skipped
 
 
+def _execute_auto_proxy_job(
+    rt: AppRuntime,
+    alias: str,
+    ctx: JobContext,
+) -> dict[str, Any]:
+    acc = rt.db.get_account(alias)
+    if not acc:
+        return {"ok": False, "status": "error", "message": f"Аккаунт '{alias}' не найден"}
+
+    old_pid = acc.get("proxy_id")
+    acc_path = account_dir(rt.settings, alias)
+    auth_doc = load_codex_auth_file(acc_path)
+    tokens = dict(auth_doc["tokens"]) if auth_doc and isinstance(auth_doc.get("tokens"), dict) else None
+    checker_fn = rt.check_account_fn or check_account_http
+
+    ctx.set_progress(25, f"Подбираю свободную прокси из пула для {alias}...")
+    if tokens:
+        swapped_res, swap_info = _try_auto_swap_proxy_for_usage_error(
+            rt,
+            acc,
+            tokens,
+            checker_fn,
+            old_proxy_id=old_pid,
+            old_reason="manual_auto_proxy_swap",
+            mark_old_dead=False,
+            max_candidates=5,
+            ctx=ctx,
+        )
+        if swapped_res is None or swap_info is None:
+            return {
+                "ok": False,
+                "status": "error",
+                "account": alias,
+                "message": f"Не удалось подобрать рабочую свободную прокси из пула для {alias}.",
+            }
+        updates = _quota_updates_from_result(swapped_res)
+        if swapped_res.status == "session_expired":
+            updates["status"] = "session_expired"
+        elif swapped_res.status == "healthy" and acc.get("status") in ("new", "logged_in", "session_expired"):
+            updates["status"] = "codex_ready"
+        if updates:
+            rt.db.update_account(alias, **updates)
+        rt.db.log_event(acc["id"], "check", swapped_res.status, swapped_res.to_dict())
+        rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "auto-proxy"})
+        np = swap_info["new_proxy"]
+        return {
+            "ok": True,
+            "status": "ok",
+            "account": alias,
+            "proxy": np,
+            "aliasmode_updated": swap_info["aliasmode_updated"],
+            "warning": swap_info["warning"],
+            "quota_5h_used_pct": swapped_res.quota_5h_used_pct,
+            "quota_weekly_used_pct": swapped_res.quota_weekly_used_pct,
+            "message": (
+                f"{alias}: прокси заменена на {np.get('country') or '??'} {np.get('host')}:{np.get('port')} "
+                f"(id={np['id']}), квоты обновлены (5h={swapped_res.quota_5h_used_pct}%, "
+                f"weekly={swapped_res.quota_weekly_used_pct}%)"
+                + (f" — {swap_info['warning']}" if swap_info.get("warning") else "")
+            ),
+        }
+
+    with rt.proxy_swap_lock:
+        cands = _sorted_free_proxy_candidates(rt, exclude_proxy_id=old_pid, limit=1)
+        if not cands:
+            return {
+                "ok": False,
+                "status": "error",
+                "account": alias,
+                "message": "В пуле нет свободных рабочих прокси (good/warn).",
+            }
+        cand = cands[0]
+        aliasmode_updated, warning = _apply_account_proxy_swap(
+            rt,
+            acc,
+            cand,
+            old_proxy_id=old_pid,
+            mark_old_dead=False,
+            old_reason="manual_auto_proxy_swap",
+        )
+    rt.jobs.broadcast("overview_changed", {"alias": alias, "action": "auto-proxy"})
+    np = _mask_proxy_row(cand)
+    return {
+        "ok": True,
+        "status": "ok",
+        "account": alias,
+        "proxy": np,
+        "aliasmode_updated": aliasmode_updated,
+        "warning": warning,
+        "message": f"{alias}: назначена свободная прокси {np.get('country') or '??'} {np.get('host')}:{np.get('port')} (id={np['id']})",
+    }
+
+
 def _execute_bulk_quota_check_job(
     rt: AppRuntime,
     req: BulkQuotaCheckRequest,
@@ -1717,8 +2012,9 @@ def _execute_bulk_quota_check_job(
     total = len(targets)
     ctx.log(f"Обновление лимитов для {total} аккаунтов (каждый через свою прокси)...")
     checker_fn = rt.check_account_fn or check_account_http
+    auto_swap_enabled = rt.settings_store.load().auto_swap_proxy_on_check_error
 
-    def _run_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> tuple[dict[str, Any], CheckResult | None, str | None]:
+    def _run_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> tuple[dict[str, Any], CheckResult | None, str | None, dict[str, Any] | None]:
         acc, proxy_row, tokens = item
         acc_path = rt.settings.accounts_dir / acc["alias"]
         try:
@@ -1730,13 +2026,29 @@ def _execute_bulk_quota_check_job(
                 codex_cli_bin=rt.settings.codex_cli_bin,
                 proxy_timezone=proxy_row.get("timezone"),
             )
-            return acc, res, None
+            swap_info: dict[str, Any] | None = None
+            if auto_swap_enabled and _is_usage_proxy_error(res):
+                swapped_res, s_info = _try_auto_swap_proxy_for_usage_error(
+                    rt,
+                    acc,
+                    tokens,
+                    checker_fn,
+                    old_proxy_id=acc.get("proxy_id"),
+                    old_reason=res.raw_error or "usage_proxy_error",
+                    mark_old_dead=True,
+                    max_candidates=3,
+                )
+                if swapped_res is not None and s_info is not None:
+                    res = swapped_res
+                    swap_info = s_info
+            return acc, res, None, swap_info
         except Exception as exc:
-            return acc, None, f"{type(exc).__name__}: {exc}"
+            return acc, None, f"{type(exc).__name__}: {exc}", None
 
     ok_count = 0
     expired_count = 0
     err_count = 0
+    swapped_count = 0
     done = 0
     results_summary: list[dict[str, Any]] = []
 
@@ -1744,7 +2056,7 @@ def _execute_bulk_quota_check_job(
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="codex-quota") as pool:
         futs = [pool.submit(_run_one, item) for item in targets]
         for fut in as_completed(futs):
-            acc, res, exc_msg = fut.result()
+            acc, res, exc_msg, swap_info = fut.result()
             alias = acc["alias"]
             done += 1
             if res is None:
@@ -1752,6 +2064,11 @@ def _execute_bulk_quota_check_job(
                 ctx.log(f"{alias}: ошибка — {exc_msg}")
                 results_summary.append({"alias": alias, "status": "error", "error": exc_msg})
             else:
+                if swap_info:
+                    swapped_count += 1
+                    ctx.log(
+                        f"{alias}: автозамена прокси id={swap_info['old_proxy_id']} → id={swap_info['new_proxy_id']}"
+                    )
                 updates = _quota_updates_from_result(res)
                 if res.status == "session_expired":
                     updates["status"] = "session_expired"
@@ -1783,16 +2100,18 @@ def _execute_bulk_quota_check_job(
     skip_note = f", пропущено в cooldown: {skipped['cooldown']}" if skipped["cooldown"] else ""
     err_note = f", ошибок: {err_count}" if err_count else ""
     exp_note = f", истекли токены: {expired_count}" if expired_count else ""
+    swap_note = f", заменено прокси: {swapped_count}" if swapped_count else ""
     return {
         "ok": True,
         "status": "ok",
         "total": total,
         "checked": ok_count,
+        "swapped_proxies": swapped_count,
         "expired": expired_count,
         "errors": err_count,
         "skipped": skipped,
         "results": results_summary,
-        "message": f"Лимиты обновлены: {ok_count}/{total}{exp_note}{err_note}{skip_note}",
+        "message": f"Лимиты обновлены: {ok_count}/{total}{swap_note}{exp_note}{err_note}{skip_note}",
     }
 
 
@@ -3148,6 +3467,19 @@ def create_app(
                     lambda ctx: _execute_account_check_job(rt, alias, body, probe_jail=probe, ctx=ctx),
                     initial_message=f"Проверка {'capacity jail' if probe else 'квот'} для {alias}...",
                     exclusive_target=bool(body.refresh),
+                )
+            except JobConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            return {"ok": True, "job": job}
+
+        if act == "auto-proxy":
+            try:
+                job = rt.jobs.submit(
+                    "auto-proxy",
+                    alias,
+                    lambda ctx: _execute_auto_proxy_job(rt, alias, ctx),
+                    initial_message=f"Подбор свободной прокси из пула для {alias}...",
+                    exclusive_target=True,
                 )
             except JobConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None

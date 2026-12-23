@@ -214,6 +214,7 @@ export interface AppSettings {
   isolate_installation_id: boolean;
   auto_check_enabled: boolean;
   auto_check_interval_min: number;
+  auto_swap_proxy_on_check_error?: boolean;
   auto_jail_check_enabled: boolean;
   auto_jail_check_interval_hours: number;
   jail_cooldown_steps_hours?: number[];

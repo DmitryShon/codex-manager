@@ -1466,6 +1466,109 @@ def test_api_no_store_cache_header_and_refresh_quotas_now_dedup(tmp_path):
         assert calls == 1
 
 
+def test_web_api_auto_swap_proxy_on_usage_timeout_and_manual_auto_proxy_action(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    db = VaultDB(settings.db_path)
+    db.init_schema()
+
+    p1 = db.upsert_proxy(
+        raw_url="http://u1:PASS1@198.51.100.1:8001",
+        host="198.51.100.1",
+        port=8001,
+        username="u1",
+        password="PASS1",
+        country="NL",
+        verdict="good",
+        openai_latency_ms=100,
+    )
+    p2 = db.upsert_proxy(
+        raw_url="http://u2:PASS2@198.51.100.2:8002",
+        host="198.51.100.2",
+        port=8002,
+        username="u2",
+        password="PASS2",
+        country="DE",
+        verdict="good",
+        openai_latency_ms=150,
+    )
+    p3 = db.upsert_proxy(
+        raw_url="http://u3:PASS3@198.51.100.3:8003",
+        host="198.51.100.3",
+        port=8003,
+        username="u3",
+        password="PASS3",
+        country="US",
+        verdict="good",
+        openai_latency_ms=200,
+    )
+    db.create_account(alias="acc01", email="a1@example.com", password="pw", proxy_id=p1)
+    db.update_account("acc01", status="codex_ready")
+    d = settings.accounts_dir / "acc01"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "codex_auth.json").write_text(
+        json.dumps({"tokens": {"access_token": "tok_a1", "refresh_token": "rt_a1"}}),
+        encoding="utf-8",
+    )
+
+    def _fake_check(tokens, proxy_url, **kwargs):
+        if proxy_url.endswith(":8001"):
+            return CheckResult(status="error", raw_error="usage_request_error:Timeout")
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=12.0,
+            quota_weekly_used_pct=25.0,
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_mock",
+        enable_router=False,
+        enable_scheduler=False,
+        herosms_balance_fn=lambda: 5.0,
+        aliasmode_health_fn=lambda: False,
+        check_account_fn=_fake_check,
+    )
+
+    def _wait_job(client: TestClient, job_id: str) -> dict:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            j = client.get(f"/api/jobs/{job_id}").json()["job"]
+            if j["status"] in ("ok", "error"):
+                return j
+            time.sleep(0.05)
+        raise AssertionError("job timed out")
+
+    with TestClient(app) as client:
+        # 1. Settings patch toggles auto_swap_proxy_on_check_error
+        st_patch = client.patch("/api/settings", json={"auto_swap_proxy_on_check_error": True})
+        assert st_patch.status_code == 200
+        assert st_patch.json()["settings"]["auto_swap_proxy_on_check_error"] is True
+
+        # 2. Check hits Timeout on p1 -> auto-swaps to p2, marks p1 dead, updates quotas
+        r_chk = client.post("/api/accounts/acc01/action/check", json={})
+        assert r_chk.status_code == 200
+        j_chk = _wait_job(client, r_chk.json()["job"]["id"])
+        assert j_chk["status"] == "ok"
+        assert j_chk["result"]["diagnosis"] == "proxy_issue"
+        acc01 = db.get_account("acc01")
+        assert acc01 is not None
+        assert acc01["proxy_id"] == p2
+        assert acc01["quota_5h_used_pct"] == 12.0
+        old_proxy = db.get_proxy(p1)
+        assert old_proxy is not None and old_proxy["verdict"] == "dead"
+
+        # 3. Manual button action/auto-proxy swaps acc01 from p2 to next free p3
+        r_auto = client.post("/api/accounts/acc01/action/auto-proxy", json={})
+        assert r_auto.status_code == 200
+        j_auto = _wait_job(client, r_auto.json()["job"]["id"])
+        assert j_auto["status"] == "ok"
+        assert j_auto["result"]["proxy"]["id"] == p3
+        acc01_after = db.get_account("acc01")
+        assert acc01_after is not None and acc01_after["proxy_id"] == p3
+
+
+
 
 
 

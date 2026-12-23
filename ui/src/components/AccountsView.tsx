@@ -60,6 +60,7 @@ interface Props {
   onProbeJailAllAccounts: () => void;
   onRecoverExpiredAccounts: () => void;
   onToggleAutoCheck: () => void;
+  onToggleAutoSwapProxy: () => void;
   onSwitch: (acc: AccountItem) => void;
   onLaunchCodex: (acc: AccountItem) => void;
   onRunAction: (alias: string, action: string, payload?: Record<string, unknown>) => void;
@@ -257,6 +258,7 @@ export function AccountsView({
   onProbeJailAllAccounts,
   onRecoverExpiredAccounts,
   onToggleAutoCheck,
+  onToggleAutoSwapProxy,
   onSwitch,
   onLaunchCodex,
   onRunAction,
@@ -734,6 +736,30 @@ export function AccountsView({
             </button>
           )}
 
+          {overview?.settings && (
+            <button
+              type="button"
+              onClick={onToggleAutoSwapProxy}
+              title={
+                overview.settings.auto_swap_proxy_on_check_error !== false
+                  ? 'Авто-подбор прокси ВКЛ: если чек лимитов падает по таймауту или ошибке прокси, автоматически подбирается рабочая свободная прокси из пула (клик — выключить)'
+                  : 'Авто-подбор прокси при сбое чека выключен (клик — включить)'
+              }
+              className={`h-7 px-2 rounded-lg border text-[11px] font-mono-num inline-flex items-center gap-1.5 transition-colors ${
+                overview.settings.auto_swap_proxy_on_check_error !== false
+                  ? 'bg-[#22c58b]/10 hover:bg-[#22c58b]/16 border-[#22c58b]/30 text-[#34d399]'
+                  : 'bg-[#171a21] hover:bg-[#1f242e] border-white/[0.09] text-[#7c8594]'
+              }`}
+            >
+              <Globe className="w-3 h-3" />
+              <span>
+                {overview.settings.auto_swap_proxy_on_check_error !== false
+                  ? 'Авто-прокси'
+                  : 'Авто-прокси выкл'}
+              </span>
+            </button>
+          )}
+
           {latestQuotaCheckedAt && (
             <span
               className="text-[11px] text-[#7c8594] font-mono-num"
@@ -1093,7 +1119,14 @@ export function AccountsView({
                           {q5hResetSec > 0 ? (
                             <span>↻ {formatRemainingSeconds(q5hResetSec)}</span>
                           ) : q5hStaleAfterReset ? (
-                            <span className="text-[#93c5fd]/80">↻ ждёт чек</span>
+                            <button
+                              type="button"
+                              onClick={() => onRunAction(acc.alias, 'auto-proxy')}
+                              title="Чек завис — кликните, чтобы подобрать свободную прокси из пула и обновить лимиты"
+                              className="text-[#93c5fd] hover:text-[#bfdbfe] underline decoration-dotted underline-offset-2 cursor-pointer"
+                            >
+                              ↻ ждёт чек
+                            </button>
                           ) : acc.quota_5h_used_pct === 0 ? (
                             <span className="text-[#626b7a]">не начато</span>
                           ) : acc.quota_5h_reset_at ? (
@@ -1149,7 +1182,14 @@ export function AccountsView({
                           {qWeeklyResetSec > 0 ? (
                             <span>↻ {formatRemainingSeconds(qWeeklyResetSec)}</span>
                           ) : qWeeklyStaleAfterReset ? (
-                            <span className="text-[#93c5fd]/80">↻ ждёт чек</span>
+                            <button
+                              type="button"
+                              onClick={() => onRunAction(acc.alias, 'auto-proxy')}
+                              title="Чек завис — кликните, чтобы подобрать свободную прокси из пула и обновить лимиты"
+                              className="text-[#93c5fd] hover:text-[#bfdbfe] underline decoration-dotted underline-offset-2 cursor-pointer"
+                            >
+                              ↻ ждёт чек
+                            </button>
                           ) : acc.quota_weekly_reset_at ? (
                             <span className="text-[#34d399]/80">↻ обновлён</span>
                           ) : (
@@ -1194,7 +1234,7 @@ export function AccountsView({
                   </div>
 
                   {/* Column 3: Proxy chip */}
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-1">
                     <button
                       type="button"
                       onClick={() => onOpenProxyPicker(acc)}
@@ -1233,6 +1273,22 @@ export function AccountsView({
                         </div>
                       )}
                     </button>
+                    {(q5hStaleAfterReset ||
+                      qWeeklyStaleAfterReset ||
+                      !pInfo ||
+                      pInfo.verdict === 'dead' ||
+                      pInfo.verdict === 'burned') &&
+                      !isDeactivated && (
+                        <button
+                          type="button"
+                          onClick={() => onRunAction(acc.alias, 'auto-proxy')}
+                          title="Подобрать рабочую свободную прокси из пула и перепроверить лимиты"
+                          className="w-full h-6 px-2 rounded-md bg-[#1c2632] hover:bg-[#243140] border border-[#6e8eb2]/40 text-[10.5px] font-medium text-[#93c5fd] flex items-center justify-center gap-1 transition-colors"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">Подобрать прокси</span>
+                        </button>
+                      )}
                   </div>
 
                   {/* Column 4: Primary actions */}
@@ -1502,6 +1558,14 @@ export function AccountsView({
               label="Сменить прокси"
               onClick={() => {
                 onOpenProxyPicker(menuAnchor.account);
+                setMenuAnchor(null);
+              }}
+            />
+            <MenuBtn
+              icon={RefreshCw}
+              label="Подобрать свободную прокси"
+              onClick={() => {
+                onRunAction(menuAnchor.account.alias, 'auto-proxy');
                 setMenuAnchor(null);
               }}
             />

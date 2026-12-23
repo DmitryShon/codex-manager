@@ -1341,6 +1341,179 @@ def test_gateway_sequential_drain_finishes_started_weekly_before_fresh(tmp_path)
     assert resp.headers["x-codexmgr-account"] == "acc01"
 
 
+def test_gateway_ws_response_append_converts_to_create_on_account_switch(tmp_path):
+    """When an account switches mid-WS, a client `response.append` frame must be promoted to
+    a full `response.create` on the new upstream WS so OpenAI never rejects it with
+    `Expected a 'response.create' message as the first websocket event.`."""
+    from codex_mgr.gateway import UpstreamWebSocket
+
+    settings = _make_settings(tmp_path)
+    db = _seed_two_accounts(settings)
+    db.update_account("acc01", quota_5h_used_pct=20.0, quota_weekly_used_pct=10.0)
+    db.update_account("acc02", quota_5h_used_pct=0.0, quota_weekly_used_pct=0.0)
+    store = SettingsStore(settings.resolved_app_settings_path())
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir(parents=True)
+
+    sent_frames: list[tuple[str, dict[str, Any]]] = []
+    acc01_turn = 0
+
+    async def fake_ws_connect(url, headers, proxy_url, timeout):
+        queue: list[str] = []
+        first_event_seen = False
+
+        async def _send_text(text: str) -> None:
+            nonlocal first_event_seen, acc01_turn
+            frame = json.loads(text)
+            sent_frames.append((proxy_url, frame))
+            if not first_event_seen:
+                first_event_seen = True
+                if frame.get("type") != "response.create":
+                    queue.append(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "error": {
+                                    "message": "Expected a 'response.create' message as the first websocket event."
+                                },
+                            }
+                        )
+                    )
+                    return
+
+            if ":8001" in proxy_url:
+                acc01_turn += 1
+                if acc01_turn == 1:
+                    queue.extend(
+                        [
+                            json.dumps({"type": "response.output_text.delta", "delta": "turn1-acc01"}),
+                            json.dumps(
+                                {
+                                    "type": "response.completed",
+                                    "response": {
+                                        "id": "resp_1",
+                                        "status": "completed",
+                                        "output": [{"type": "message", "role": "assistant", "content": "turn1-acc01"}],
+                                    },
+                                }
+                            ),
+                        ]
+                    )
+                elif acc01_turn == 2:
+                    queue.extend(
+                        [
+                            json.dumps({"type": "response.output_text.delta", "delta": "turn2-append-acc01"}),
+                            json.dumps(
+                                {
+                                    "type": "response.completed",
+                                    "response": {
+                                        "id": "resp_2",
+                                        "status": "completed",
+                                        "output": [{"type": "message", "role": "assistant", "content": "turn2-append-acc01"}],
+                                    },
+                                }
+                            ),
+                        ]
+                    )
+                else:
+                    queue.append(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "error": {"code": "usage_limit_reached", "message": "Usage limit reached"},
+                            }
+                        )
+                    )
+            else:
+                queue.extend(
+                    [
+                        json.dumps({"type": "response.output_text.delta", "delta": "turn3-rescued-acc02"}),
+                        json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_3",
+                                    "status": "completed",
+                                    "output": [{"type": "message", "role": "assistant", "content": "turn3-rescued-acc02"}],
+                                },
+                            }
+                        ),
+                    ]
+                )
+
+        async def _recv_text() -> str | None:
+            return queue.pop(0) if queue else None
+
+        return UpstreamWebSocket(send_text_fn=_send_text, recv_text_fn=_recv_text)
+
+    engine = CodexGatewayEngine(
+        settings,
+        db,
+        store,
+        codex_dir=codex_dir,
+        upstream_ws_connect_fn=fake_ws_connect,
+    )
+    client = TestClient(create_gateway_app(engine))
+
+    with client.websocket_connect("/backend-api/codex/responses", headers={"session-id": "ws-append-switch"}) as ws:
+        # 1. Initial response.create on acc01
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-6.3-astra",
+                    "instructions": "Be concise",
+                    "input": [{"type": "message", "role": "user", "content": "step 1"}],
+                }
+            )
+        )
+        assert json.loads(ws.receive_text())["delta"] == "turn1-acc01"
+        assert json.loads(ws.receive_text())["response"]["id"] == "resp_1"
+
+        # 2. Incremental response.append on SAME acc01 -> forwarded natively as response.append
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.append",
+                    "input": [{"type": "message", "role": "user", "content": "step 2"}],
+                }
+            )
+        )
+        assert json.loads(ws.receive_text())["delta"] == "turn2-append-acc01"
+        assert json.loads(ws.receive_text())["response"]["id"] == "resp_2"
+
+        # 3. Next response.append hits quota on acc01 -> fails over to acc02 with promoted response.create!
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "response.append",
+                    "input": [{"type": "message", "role": "user", "content": "step 3"}],
+                }
+            )
+        )
+        d3 = json.loads(ws.receive_text())
+        c3 = json.loads(ws.receive_text())
+        assert d3["delta"] == "turn3-rescued-acc02"
+        assert c3["response"]["id"] == "resp_3"
+
+    # Frame 1 (turn 2 on acc01): native response.append without injected prompt_cache_key
+    _, acc01_append = sent_frames[1]
+    assert acc01_append["type"] == "response.append"
+    assert "prompt_cache_key" not in acc01_append
+    assert len(acc01_append["input"]) == 1
+
+    # Last frame (failover on acc02): promoted to response.create with model, instructions, and stitched history
+    acc02_proxy, acc02_frame = sent_frames[-1]
+    assert ":8002" in acc02_proxy
+    assert acc02_frame["type"] == "response.create"
+    assert acc02_frame["model"] == "gpt-6.3-astra"
+    assert acc02_frame["instructions"] == "Be concise"
+    assert "previous_response_id" not in acc02_frame
+    # History: step 1 + turn1-acc01 + step 2 + turn2-append-acc01 + step 3 = 5 items
+    assert len(acc02_frame["input"]) == 5
+
+
+
 
 
 
