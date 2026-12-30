@@ -49,8 +49,8 @@ def _pick_oauth_action_button(page: Any, email: str | None) -> Any | None:
                 'button:has-text("Select account")',
             ]
         )
-        return find_first_visible(page, selectors, timeout_ms=1500)
-    return find_first_visible(page, CONSENT_BUTTON_SELECTORS, timeout_ms=1200)
+        return find_first_visible(page, selectors, timeout_ms=350)
+    return find_first_visible(page, CONSENT_BUTTON_SELECTORS, timeout_ms=300)
 
 
 def run_codex_oauth_flow(
@@ -86,118 +86,126 @@ def run_codex_oauth_flow(
             redirect_uri = pkce.redirect_uri
             authorize_url = pkce.authorize_url
 
-        page.goto(authorize_url, wait_until="domcontentloaded", timeout=25000)
-        deadline = time.monotonic() + timeout_sec
-        last_progress_at = time.monotonic()
-        last_seen_url = str(page.url or "")
-        clicked_urls: set[str] = set()
-        login_attempts = 0
+        for attempt in range(2):
+            page.goto(authorize_url, wait_until="domcontentloaded", timeout=25000)
+            deadline = time.monotonic() + timeout_sec
+            last_progress_at = time.monotonic()
+            last_seen_url = str(page.url or "")
+            clicked_urls: set[str] = set()
+            login_attempts = 0
+            retry_without_passkey = False
 
-        with virtual_passkey_context(page, account_path) as has_pk:
-            while time.monotonic() < deadline:
-                code = srv.wait_for_code(timeout=1.0)
-                if code or srv.error:
-                    oauth_err = srv.error
-                    break
+            with virtual_passkey_context(page, account_path) as has_pk:
+                while time.monotonic() < deadline:
+                    code = srv.wait_for_code(timeout=0.25)
+                    if code or srv.error:
+                        oauth_err = srv.error
+                        break
 
-                if detect_captcha(page):
-                    return make_needs_human(
-                        alias,
-                        session,
-                        page,
-                        next_action="human_captcha",
-                        message="Обнаружена CAPTCHA во время Codex OAuth — пройдите вручную в открытом окне.",
-                    )
-
-                cur_url = str(page.url or "")
-                cur_url_low = cur_url.lower()
-                url_key = cur_url.split("?")[0]
-                if cur_url != last_seen_url:
-                    last_seen_url = cur_url
-                    last_progress_at = time.monotonic()
-
-                if "email-verification" in cur_url_low:
-                    return make_needs_human(
-                        alias,
-                        session,
-                        page,
-                        next_action="email_code",
-                        message="Codex OAuth запросил код подтверждения с почты — остановлено без кликов.",
-                    )
-                if "add-phone" in cur_url_low:
-                    if sms_client is not None and sms_countries:
-                        phone_res = run_bind_phone_flow(
-                            page,
+                    if detect_captcha(page):
+                        return make_needs_human(
+                            alias,
                             session,
-                            account,
-                            sms_client,
-                            sms_countries,
-                            max_price=sms_max_price,
-                        )
-                        if not phone_res.ok:
-                            return phone_res
-                        bound_phone = phone_res.data.get("phone")
-                        clicked_urls.discard(url_key)
-                        deadline = time.monotonic() + timeout_sec
-                        last_progress_at = time.monotonic()
-                        continue
-                    return make_needs_human(
-                        alias,
-                        session,
-                        page,
-                        next_action="human_phone",
-                        message="Codex OAuth запросил привязку номера телефона (Hero-SMS не настроен).",
-                    )
-
-                is_login_screen = "/log-in" in cur_url_low or "/u/login" in cur_url_low
-                if is_login_screen:
-                    if account.get("email") and account.get("password") and login_attempts < 2:
-                        login_attempts += 1
-                        auth_err = complete_openai_auth_form(
                             page,
-                            session,
-                            account,
-                            account_path,
-                            has_passkey_attached=has_pk,
+                            next_action="human_captcha",
+                            message="Обнаружена CAPTCHA во время Codex OAuth — пройдите вручную в открытом окне.",
                         )
-                        code = srv.wait_for_code(timeout=0.5)
-                        if code or srv.error:
-                            oauth_err = srv.error
-                            break
-                        if auth_err is not None:
-                            return auth_err
-                        clicked_urls.clear()
-                        deadline = time.monotonic() + timeout_sec
-                        last_progress_at = time.monotonic()
-                        continue
-                    return make_needs_agent(
-                        alias,
-                        session,
-                        page,
-                        message="Codex OAuth запросил повторный ввод логина/пароля — выполните `acc login` или завершите вход.",
-                        account_path=account_path,
-                        screenshot_name="oauth_needs_login",
-                    )
 
-                if url_key not in clicked_urls and ("auth.openai.com" in cur_url_low or "chatgpt.com" in cur_url_low):
-                    action_btn = _pick_oauth_action_button(page, account.get("email"))
-                    if action_btn is not None:
-                        try:
-                            action_btn.click()
-                            clicked_urls.add(url_key)
+                    cur_url = str(page.url or "")
+                    cur_url_low = cur_url.lower()
+                    url_key = cur_url.split("?")[0]
+                    if cur_url != last_seen_url:
+                        last_seen_url = cur_url
+                        last_progress_at = time.monotonic()
+
+                    if "email-verification" in cur_url_low:
+                        return make_needs_human(
+                            alias,
+                            session,
+                            page,
+                            next_action="email_code",
+                            message="Codex OAuth запросил код подтверждения с почты — остановлено без кликов.",
+                        )
+                    if "add-phone" in cur_url_low:
+                        if sms_client is not None and sms_countries:
+                            phone_res = run_bind_phone_flow(
+                                page,
+                                session,
+                                account,
+                                sms_client,
+                                sms_countries,
+                                max_price=sms_max_price,
+                            )
+                            if not phone_res.ok:
+                                return phone_res
+                            bound_phone = phone_res.data.get("phone")
+                            clicked_urls.discard(url_key)
+                            deadline = time.monotonic() + timeout_sec
                             last_progress_at = time.monotonic()
-                        except Exception:
-                            pass
+                            continue
+                        return make_needs_human(
+                            alias,
+                            session,
+                            page,
+                            next_action="human_phone",
+                            message="Codex OAuth запросил привязку номера телефона (Hero-SMS не настроен).",
+                        )
 
-                if stall_timeout_sec > 0 and (time.monotonic() - last_progress_at) >= stall_timeout_sec:
-                    return make_needs_agent(
-                        alias,
-                        session,
-                        page,
-                        message=f"Codex OAuth застрял без подвижек >{int(stall_timeout_sec)}с на {url_key} — требуется перехват.",
-                        account_path=account_path,
-                        screenshot_name="oauth_stalled",
-                    )
+                    is_login_screen = "/log-in" in cur_url_low or "/u/login" in cur_url_low
+                    if is_login_screen:
+                        if account.get("email") and account.get("password") and login_attempts < 2:
+                            login_attempts += 1
+                            auth_err = complete_openai_auth_form(
+                                page,
+                                session,
+                                account,
+                                account_path,
+                                has_passkey_attached=has_pk,
+                            )
+                            code = srv.wait_for_code(timeout=0.25)
+                            if code or srv.error:
+                                oauth_err = srv.error
+                                break
+                            if auth_err is not None:
+                                if auth_err.status == "retry_without_passkey" and attempt == 0:
+                                    retry_without_passkey = True
+                                    break
+                                return auth_err
+                            clicked_urls.clear()
+                            deadline = time.monotonic() + timeout_sec
+                            last_progress_at = time.monotonic()
+                            continue
+                        return make_needs_agent(
+                            alias,
+                            session,
+                            page,
+                            message="Codex OAuth запросил повторный ввод логина/пароля — выполните `acc login` или завершите вход.",
+                            account_path=account_path,
+                            screenshot_name="oauth_needs_login",
+                        )
+
+                    if url_key not in clicked_urls and ("auth.openai.com" in cur_url_low or "chatgpt.com" in cur_url_low):
+                        action_btn = _pick_oauth_action_button(page, account.get("email"))
+                        if action_btn is not None:
+                            try:
+                                action_btn.click()
+                                clicked_urls.add(url_key)
+                                last_progress_at = time.monotonic()
+                            except Exception:
+                                pass
+
+                    if stall_timeout_sec > 0 and (time.monotonic() - last_progress_at) >= stall_timeout_sec:
+                        return make_needs_agent(
+                            alias,
+                            session,
+                            page,
+                            message=f"Codex OAuth застрял без подвижек >{int(stall_timeout_sec)}с на {url_key} — требуется перехват.",
+                            account_path=account_path,
+                            screenshot_name="oauth_stalled",
+                        )
+
+            if not retry_without_passkey:
+                break
 
     if oauth_err:
         return make_needs_agent(

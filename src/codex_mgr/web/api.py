@@ -589,6 +589,7 @@ class SettingsPatchRequest(BaseModel):
     auto_swap_proxy_on_check_error: bool | None = None
     auto_jail_check_enabled: bool | None = None
     auto_jail_check_interval_hours: int | None = None
+    auto_refresh_tokens_before_hours: int | None = None
     jail_cooldown_steps_hours: list[int] | str | None = None
     gateway_enabled: bool | None = None
     gateway_port: int | None = None
@@ -642,9 +643,12 @@ class AppRuntime:
     launch_codex_fn: Callable[..., dict[str, Any]] | None = None
     check_account_fn: Callable[..., CheckResult] | None = None
     warmup_account_fn: Callable[..., CheckResult] | None = None
+    refresh_token_fn: Callable[..., dict[str, Any]] | None = None
     scheduler_task: asyncio.Task[Any] | None = None
     quota_refresh_lock: threading.Lock = field(default_factory=threading.Lock)
     proxy_swap_lock: threading.Lock = field(default_factory=threading.Lock)
+    token_refresh_locks_guard: threading.Lock = field(default_factory=threading.Lock)
+    token_refresh_locks: dict[str, threading.Lock] = field(default_factory=dict)
     quota_refresh_in_flight: bool = False
     last_quota_refresh_wall: float = 0.0
     last_active_refresh_wall: float = 0.0
@@ -955,6 +959,70 @@ def _try_auto_swap_proxy_for_usage_error(
     return None, None
 
 
+def _get_token_refresh_lock(rt: AppRuntime, alias: str) -> threading.Lock:
+    with rt.token_refresh_locks_guard:
+        lock = rt.token_refresh_locks.get(alias)
+        if lock is None:
+            lock = threading.Lock()
+            rt.token_refresh_locks[alias] = lock
+        return lock
+
+
+def _try_refresh_account_tokens(
+    rt: AppRuntime,
+    alias: str,
+    acc: dict[str, Any],
+    proxy_row: dict[str, Any],
+    acc_path: Path,
+    *,
+    reason: str = "auto_refresh",
+    only_if_hours_left_below: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None, bool]:
+    """Safely rotate one-time refresh_token under per-alias lock and persist everywhere.
+
+    Returns (tokens_or_none, error_message_or_none, did_refresh).
+    """
+    lock = _get_token_refresh_lock(rt, alias)
+    with lock:
+        doc = load_codex_auth_file(acc_path)
+        if not doc or not isinstance(doc.get("tokens"), dict):
+            return None, "Нет codex_auth.json", False
+        tokens = dict(doc["tokens"])
+        ref_tok = tokens.get("refresh_token")
+        if not ref_tok:
+            return None, "Нет refresh_token", False
+
+        if only_if_hours_left_below is not None:
+            exp_dt = decode_jwt_exp(tokens.get("access_token"))
+            if exp_dt is not None:
+                hours_left = (exp_dt - datetime.now(timezone.utc)).total_seconds() / 3600.0
+                if hours_left >= only_if_hours_left_below:
+                    return tokens, None, False
+
+        refresh_fn = rt.refresh_token_fn or refresh_oauth_tokens
+        try:
+            new_tokens = refresh_fn(str(ref_tok), proxy_url=proxy_row["raw_url"])
+        except OAuthError as exc:
+            rt.db.log_event(acc["id"], reason, "error", {"message": str(exc)})
+            return None, str(exc), False
+        except Exception as exc:
+            rt.db.log_event(acc["id"], reason, "error", {"message": f"{type(exc).__name__}: {exc}"})
+            return None, f"{type(exc).__name__}: {exc}", False
+
+        save_codex_auth_files(acc_path, new_tokens)
+        exp_dt = decode_jwt_exp(new_tokens.get("access_token"))
+        if exp_dt is not None:
+            rt.db.update_account(alias, token_expires_at=exp_dt.isoformat())
+        push_account_auth_if_active(rt.settings, rt.db, alias, codex_dir=rt.codex_dir)
+        rt.db.log_event(
+            acc["id"],
+            reason,
+            "ok",
+            {"token_expires_at": exp_dt.isoformat() if exp_dt else None},
+        )
+        return new_tokens, None, True
+
+
 def _run_read_only_auto_check_once(
     rt: AppRuntime,
     *,
@@ -976,19 +1044,22 @@ def _run_read_only_auto_check_once(
             return 0
 
         checker_fn = rt.check_account_fn or check_account_http
-        auto_swap_enabled = rt.settings_store.load().auto_swap_proxy_on_check_error
+        cfg_now = rt.settings_store.load()
+        auto_swap_enabled = cfg_now.auto_swap_proxy_on_check_error
+        auto_refresh_hours = int(cfg_now.auto_refresh_tokens_before_hours)
 
         def _check_one(item: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]) -> bool:
             acc, proxy_row, tokens = item
             acc_path = rt.settings.accounts_dir / acc["alias"]
+            active_proxy_row = proxy_row
             try:
                 res = checker_fn(
                     tokens,
-                    proxy_row["raw_url"],
+                    active_proxy_row["raw_url"],
                     probe_jail=False,
                     account_dir=acc_path,
                     codex_cli_bin=rt.settings.codex_cli_bin,
-                    proxy_timezone=proxy_row.get("timezone"),
+                    proxy_timezone=active_proxy_row.get("timezone"),
                 )
                 if auto_swap_enabled and _is_usage_proxy_error(res):
                     swapped_res, swap_info = _try_auto_swap_proxy_for_usage_error(
@@ -1003,9 +1074,54 @@ def _run_read_only_auto_check_once(
                     )
                     if swapped_res is not None and swap_info is not None:
                         res = swapped_res
+                        new_pid = swap_info.get("new_proxy_id")
+                        if new_pid:
+                            fresh_p = rt.db.get_proxy(int(new_pid))
+                            if fresh_p:
+                                active_proxy_row = fresh_p
+
+                # Preventive keep-alive token refresh: OpenAI invalidates idle refresh_tokens
+                # around day 7-8 even when JWT exp is 10 days (240h). Rotate early (~day 5)
+                # via the account's 1:1:1 proxy so background pool accounts stay alive.
+                if auto_refresh_hours > 0 and tokens.get("refresh_token"):
+                    if (
+                        res.status == "healthy"
+                        and res.token_hours_left is not None
+                        and res.token_hours_left < auto_refresh_hours
+                    ):
+                        _try_refresh_account_tokens(
+                            rt,
+                            acc["alias"],
+                            acc,
+                            active_proxy_row,
+                            acc_path,
+                            reason="auto_refresh",
+                            only_if_hours_left_below=float(auto_refresh_hours),
+                        )
+                    elif res.status == "session_expired":
+                        new_toks, _, did_ref = _try_refresh_account_tokens(
+                            rt,
+                            acc["alias"],
+                            acc,
+                            active_proxy_row,
+                            acc_path,
+                            reason="auto_refresh_expired",
+                        )
+                        if did_ref and new_toks:
+                            res = checker_fn(
+                                new_toks,
+                                active_proxy_row["raw_url"],
+                                probe_jail=False,
+                                account_dir=acc_path,
+                                codex_cli_bin=rt.settings.codex_cli_bin,
+                                proxy_timezone=active_proxy_row.get("timezone"),
+                            )
+
                 updates = _quota_updates_from_result(res)
                 if res.status == "session_expired":
                     updates["status"] = "session_expired"
+                elif res.status == "healthy" and acc.get("status") == "session_expired":
+                    updates["status"] = "codex_ready"
                 if updates:
                     rt.db.update_account(acc["alias"], **updates)
                 return True
@@ -2480,9 +2596,31 @@ def _execute_browser_action_job(
     headless = False if action == "open" else (cfg.headless_default if req.headless is None else bool(req.headless))
     acc_path = account_dir(rt.settings, alias)
 
-    # Smart recover: if access_token is still fresh, skip opening AliasMode / OAuth login
-    # and run the jail probe directly. Only fall back to browser OAuth if token is rejected (401).
-    if action == "recover" and _has_fresh_access_token(acc, acc_path):
+    # Smart recover:
+    # 1. If access_token is still fresh, skip AliasMode and run the check directly.
+    # 2. If session_expired / token expired, try fast HTTP refresh_token first (~0.5s)
+    #    before launching AliasMode Chromium.
+    recovered_via_http_refresh = False
+    if action == "recover" and not _has_fresh_access_token(acc, acc_path) and acc.get("proxy_id"):
+        proxy_row_pre = rt.db.get_proxy(acc["proxy_id"])
+        if proxy_row_pre:
+            ctx.set_progress(15, f"Попытка быстрого HTTP-обновления токена {alias}...")
+            new_toks, ref_err, did_ref = _try_refresh_account_tokens(
+                rt,
+                alias,
+                acc,
+                proxy_row_pre,
+                acc_path,
+                reason="recover_refresh",
+            )
+            if did_ref and new_toks:
+                recovered_via_http_refresh = True
+                ctx.log(f"{alias}: токен обновлён по HTTP без открытия браузера.")
+                acc = rt.db.get_account(alias) or acc
+            elif ref_err:
+                ctx.log(f"{alias}: HTTP-рефреш не прошёл ({ref_err}) — перехожу к AliasMode...")
+
+    if action == "recover" and (recovered_via_http_refresh or _has_fresh_access_token(acc, acc_path)):
         if acc.get("cooldown_until"):
             rt.db.update_account(alias, cooldown_until=None)
         ctx.set_progress(35, f"Токен {alias} активен — проверка Jail без открытия браузера...")

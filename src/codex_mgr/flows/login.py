@@ -146,6 +146,40 @@ def _detect_auth_terminal_error(page: Any) -> tuple[str, str] | None:
     return detect_auth_terminal_error_text(txt)
 
 
+def _detect_invalid_passkey_error(page: Any) -> bool:
+    try:
+        txt = str(page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 2500)") or "")
+    except Exception:
+        try:
+            txt = str(page.inner_text("body") or "")
+        except Exception:
+            return False
+    return "invalid_passkey_response" in txt.lower()
+
+
+def _drop_stale_passkey_and_retry_result(
+    alias: str,
+    session: BrowserSession,
+    page: Any,
+    account_path: Path,
+) -> FlowResult:
+    try:
+        (account_path / "passkey.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+    return FlowResult(
+        ok=False,
+        status="retry_without_passkey",
+        account=alias,
+        profile_id=session.profile_id,
+        cdp_url=session.cdp_url,
+        current_url=str(page.url),
+        next_action="none",
+        message="Локальный passkey.json устарел (invalid_passkey_response) и был удалён — повторный вход по паролю + 2FA.",
+        data={"stale_passkey_removed": True},
+    )
+
+
 def run_login_flow(
     page: Any,
     session: BrowserSession,
@@ -153,7 +187,10 @@ def run_login_flow(
     account_path: Path,
 ) -> FlowResult:
     with virtual_passkey_context(page, account_path) as has_pk:
-        return _run_login_flow_inner(page, session, account, account_path, has_passkey_attached=has_pk)
+        res = _run_login_flow_inner(page, session, account, account_path, has_passkey_attached=has_pk)
+    if res.status == "retry_without_passkey":
+        return _run_login_flow_inner(page, session, account, account_path, has_passkey_attached=False)
+    return res
 
 
 def complete_openai_auth_form(
@@ -214,10 +251,10 @@ def complete_openai_auth_form(
         email_input.fill(account["email"])
         _submit_input_form(email_input)
 
-        # Wait up to 8s for redirect to either /log-in/password OR /email-verification
+        # Wait up to 8s for redirect to either /log-in/password, /log-in/passkey, or /email-verification
         deadline_step2 = time.monotonic() + 8.0
         while time.monotonic() < deadline_step2:
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(250)
             if detect_captcha(page):
                 return make_needs_human(
                     alias,
@@ -226,14 +263,17 @@ def complete_openai_auth_form(
                     next_action="human_captcha",
                     message="Обнаружена CAPTCHA после ввода email.",
                 )
-            if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
+            if _detect_invalid_passkey_error(page):
+                return _drop_stale_passkey_and_retry_result(alias, session, page, account_path)
+            if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=100) is not None:
                 break
-            inline_pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=300)
-            if inline_pw_switch is not None and "email-verification" not in str(page.url or "").lower():
+            cur_step2 = str(page.url or "").lower()
+            inline_pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=100)
+            if inline_pw_switch is not None and "email-verification" not in cur_step2:
                 inline_pw_switch.click()
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(600)
                 continue
-            if "email-verification" in str(page.url or "").lower():
+            if "email-verification" in cur_step2:
                 try:
                     page.wait_for_load_state("domcontentloaded", timeout=8000)
                 except Exception:
@@ -251,45 +291,36 @@ def complete_openai_auth_form(
                             message="Обнаружена CAPTCHA на странице проверки email.",
                         )
                     if has_passkey_attached:
-                        pk_switch = find_first_visible(page, SWITCH_TO_PASSKEY_SELECTORS, timeout_ms=400)
+                        pk_switch = find_first_visible(page, SWITCH_TO_PASSKEY_SELECTORS, timeout_ms=150)
                         if pk_switch is not None:
                             break
-                    if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=300) is not None:
+                    if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=100) is not None:
                         break
-                    pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=600)
+                    pw_switch = find_first_visible(page, SWITCH_TO_PASSWORD_SELECTORS, timeout_ms=150)
                     if pw_switch is not None:
                         break
-                    page.wait_for_timeout(300)
+                    page.wait_for_timeout(200)
                 if pk_switch is not None:
                     # Re-attach virtual authenticator directly on auth.openai.com (cross-origin resets WebAuthn)
                     with virtual_passkey_context(page, account_path):
                         pk_switch.click()
-                        page.wait_for_timeout(4000)
-                    body_low = ""
-                    try:
-                        body_low = (page.inner_text("body") or "").lower()
-                    except Exception:
-                        pass
-                    if "invalid_passkey_response" in body_low:
-                        try:
-                            (account_path / "passkey.json").unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        return make_needs_agent(
-                            alias,
-                            session,
-                            page,
-                            message="Локальный passkey.json устарел (invalid_passkey_response) и был удалён — повторите операцию для входа по паролю + 2FA.",
-                            account_path=account_path,
-                            screenshot_name="login_invalid_passkey",
-                        )
+                        pk_deadline = time.monotonic() + 4.0
+                        while time.monotonic() < pk_deadline:
+                            page.wait_for_timeout(250)
+                            if _detect_invalid_passkey_error(page):
+                                return _drop_stale_passkey_and_retry_result(alias, session, page, account_path)
+                            cur_pk = str(page.url or "").lower()
+                            if "/auth/callback" in cur_pk or ("chatgpt.com" in cur_pk and "/auth/login" not in cur_pk):
+                                break
+                    if _detect_invalid_passkey_error(page):
+                        return _drop_stale_passkey_and_retry_result(alias, session, page, account_path)
                     used_passkey = True
                     break
                 if pw_switch is not None:
                     pw_switch.click()
-                    page.wait_for_timeout(1500)
+                    page.wait_for_timeout(600)
                     break
-                if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=400) is not None:
+                if find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=200) is not None:
                     break
                 return make_needs_human(
                     alias,
@@ -308,9 +339,14 @@ def complete_openai_auth_form(
             message="Обнаружена CAPTCHA перед вводом пароля.",
         )
 
+    if _detect_invalid_passkey_error(page):
+        return _drop_stale_passkey_and_retry_result(alias, session, page, account_path)
+
     if not used_passkey and not otp_already_visible:
-        pwd_input = find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=6000)
+        pwd_input = find_first_visible(page, PASSWORD_INPUT_SELECTORS, timeout_ms=5000)
         if pwd_input is None:
+            if _detect_invalid_passkey_error(page):
+                return _drop_stale_passkey_and_retry_result(alias, session, page, account_path)
             cur_after_email = (page.url or "").lower()
             if (
                 "/auth/callback" in cur_after_email
@@ -326,9 +362,54 @@ def complete_openai_auth_form(
                 screenshot_name="login_no_password",
             )
 
+        pwd_url_before = str(page.url or "")
         pwd_input.fill(account["password"])
         _submit_input_form(pwd_input)
-        page.wait_for_timeout(3000)
+        # Wait dynamically for transition off password screen (OTP, callback, consent, or error)
+        post_pwd_deadline = time.monotonic() + 8.0
+        otp_input = None
+        while time.monotonic() < post_pwd_deadline:
+            page.wait_for_timeout(200)
+            if detect_captcha(page):
+                return make_needs_human(
+                    alias,
+                    session,
+                    page,
+                    next_action="human_captcha",
+                    message="Обнаружена CAPTCHA после ввода пароля.",
+                )
+            term_err = _detect_auth_terminal_error(page)
+            if term_err is not None:
+                term_status, term_msg = term_err
+                return FlowResult(
+                    ok=False,
+                    status=term_status,
+                    account=alias,
+                    profile_id=session.profile_id,
+                    cdp_url=session.cdp_url,
+                    current_url=str(page.url),
+                    next_action="none",
+                    message=term_msg,
+                    data={"error_code": term_status},
+                )
+            otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=100)
+            if otp_input is not None:
+                break
+            cur_post_pwd = str(page.url or "")
+            cur_post_low = cur_post_pwd.lower()
+            if (
+                "/auth/callback" in cur_post_low
+                or "consent" in cur_post_low
+                or "choose-an-account" in cur_post_low
+                or ("chatgpt.com" in cur_post_low and "/auth/login" not in cur_post_low)
+            ):
+                break
+            if cur_post_pwd != pwd_url_before and "/log-in/password" not in cur_post_low:
+                # Give the new screen a brief moment to render its input
+                otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=800)
+                break
+    else:
+        otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=4000)
 
     if detect_captcha(page):
         return make_needs_human(
@@ -355,7 +436,8 @@ def complete_openai_auth_form(
         )
 
     # Handle MFA / TOTP challenge (language-independent via URL + input attributes)
-    otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=6000)
+    if otp_input is None:
+        otp_input = find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=500)
     if otp_input is not None:
         cur_url_low = str(page.url or "").lower()
         is_email_otp = "email-verification" in cur_url_low
@@ -377,10 +459,17 @@ def complete_openai_auth_form(
                 message="OpenAI запросил 2FA/код, но totp_secret не задан в vault.db.",
             )
 
+        otp_url_before = str(page.url or "")
         code = _fresh_totp(account["totp_secret"])
         otp_input.fill(code)
         _submit_input_form(otp_input)
-        page.wait_for_timeout(3500)
+        post_otp_deadline = time.monotonic() + 5.0
+        while time.monotonic() < post_otp_deadline:
+            page.wait_for_timeout(200)
+            if str(page.url or "") != otp_url_before:
+                break
+            if find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=100) is None:
+                break
 
     if detect_captcha(page):
         return make_needs_human(

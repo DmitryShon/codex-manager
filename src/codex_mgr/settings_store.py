@@ -12,6 +12,7 @@ DEFAULT_GATEWAY_NEW_CHAT_THRESHOLD_PCT = 85
 DEFAULT_GATEWAY_FAILOVER_THRESHOLD_PCT = 98
 DEFAULT_AUTO_CHECK_INTERVAL_MIN = 3
 DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS = 6
+DEFAULT_AUTO_REFRESH_TOKENS_BEFORE_HOURS = 120
 DEFAULT_JAIL_COOLDOWN_STEPS_HOURS: tuple[int, ...] = (12, 24, 48, 96)
 
 
@@ -25,6 +26,7 @@ class AppSettings:
     auto_swap_proxy_on_check_error: bool = True
     auto_jail_check_enabled: bool = True
     auto_jail_check_interval_hours: int = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
+    auto_refresh_tokens_before_hours: int = DEFAULT_AUTO_REFRESH_TOKENS_BEFORE_HOURS
     jail_cooldown_steps_hours: list[int] = field(
         default_factory=lambda: list(DEFAULT_JAIL_COOLDOWN_STEPS_HOURS)
     )
@@ -48,6 +50,7 @@ ALLOWED_SETTING_KEYS: frozenset[str] = frozenset(
         "auto_swap_proxy_on_check_error",
         "auto_jail_check_enabled",
         "auto_jail_check_interval_hours",
+        "auto_refresh_tokens_before_hours",
         "jail_cooldown_steps_hours",
         "gateway_enabled",
         "gateway_port",
@@ -101,6 +104,18 @@ def _validate_jail_interval_hours(
         raise ValueError(f"Invalid auto_jail_check_interval_hours: {value!r}") from None
     if not (1 <= hours <= 168):
         raise ValueError(f"auto_jail_check_interval_hours must be between 1 and 168, got {hours}")
+    return hours
+
+
+def _validate_auto_refresh_hours(
+    value: Any, default: int = DEFAULT_AUTO_REFRESH_TOKENS_BEFORE_HOURS
+) -> int:
+    try:
+        hours = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid auto_refresh_tokens_before_hours: {value!r}") from None
+    if not (0 <= hours <= 216):
+        raise ValueError(f"auto_refresh_tokens_before_hours must be between 0 and 216, got {hours}")
     return hours
 
 
@@ -171,6 +186,13 @@ class SettingsStore:
         except ValueError:
             jail_interval_hours = DEFAULT_AUTO_JAIL_CHECK_INTERVAL_HOURS
 
+        try:
+            auto_refresh_hours = _validate_auto_refresh_hours(
+                raw.get("auto_refresh_tokens_before_hours", DEFAULT_AUTO_REFRESH_TOKENS_BEFORE_HOURS)
+            )
+        except ValueError:
+            auto_refresh_hours = DEFAULT_AUTO_REFRESH_TOKENS_BEFORE_HOURS
+
         active_alias = raw.get("active_alias")
         if active_alias is not None:
             active_alias = str(active_alias).strip() or None
@@ -230,6 +252,7 @@ class SettingsStore:
             ),
             auto_jail_check_enabled=_coerce_bool(raw.get("auto_jail_check_enabled"), True),
             auto_jail_check_interval_hours=jail_interval_hours,
+            auto_refresh_tokens_before_hours=auto_refresh_hours,
             jail_cooldown_steps_hours=jail_steps,
             gateway_enabled=_coerce_bool(raw.get("gateway_enabled"), False),
             gateway_port=gateway_port,
@@ -267,6 +290,8 @@ class SettingsStore:
                 data[key] = _validate_interval(value)
             elif key == "auto_jail_check_interval_hours":
                 data[key] = _validate_jail_interval_hours(value)
+            elif key == "auto_refresh_tokens_before_hours":
+                data[key] = _validate_auto_refresh_hours(value)
             elif key == "jail_cooldown_steps_hours":
                 data[key] = _validate_jail_cooldown_steps(value)
             elif key == "gateway_new_chat_threshold_pct":

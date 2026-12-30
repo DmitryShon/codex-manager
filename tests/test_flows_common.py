@@ -332,3 +332,88 @@ def test_cleanup_stale_tabs_closes_only_extra_service_tabs():
     assert blank.closed is True
     assert old_auth.closed is True
     assert old_cb.closed is True
+
+
+def test_find_first_visible_fast_is_visible_short_circuits():
+    import time
+    from codex_mgr.flows.common import find_first_visible
+
+    class FastLoc:
+        def __init__(self, sel: str, hit: bool):
+            self.sel = sel
+            self._hit = hit
+            self.first = self
+
+        def is_visible(self) -> bool:
+            return self._hit
+
+        def wait_for(self, **kwargs):
+            raise AssertionError("wait_for should not be called when is_visible is supported")
+
+    class FastPage:
+        def locator(self, sel: str):
+            return FastLoc(sel, hit=(sel == "sel_9"))
+
+    sels = [f"sel_{i}" for i in range(10)]
+    t0 = time.monotonic()
+    found = find_first_visible(FastPage(), sels, timeout_ms=3000)
+    elapsed = time.monotonic() - t0
+    assert found is not None and found.sel == "sel_9"
+    assert elapsed < 0.2
+
+
+def test_login_detects_direct_invalid_passkey_and_drops_stale_file(tmp_path):
+    from codex_mgr.flows.login import complete_openai_auth_form
+
+    passkey_path = tmp_path / "passkey.json"
+    passkey_path.write_text('{"credentials": []}', encoding="utf-8")
+
+    class FakeLoc:
+        def __init__(self, sel: str, page):
+            self.sel = sel
+            self._page = page
+            self.first = self
+
+        def is_visible(self) -> bool:
+            return self._page.stage == "email" and "email" in self.sel
+
+        def fill(self, value: str):
+            self._page.filled_email = value
+
+        def press(self, key: str):
+            self._page.stage = "passkey_error"
+            self._page.url = "https://auth.openai.com/log-in/passkey"
+
+    class FakePage:
+        def __init__(self):
+            self.stage = "email"
+            self.url = "https://auth.openai.com/log-in"
+            self.filled_email = None
+
+        def title(self):
+            return "Log in"
+
+        def evaluate(self, script: str):
+            if "iframe" in script:
+                return False
+            if self.stage == "passkey_error":
+                return "Hoppla, da ist ein Fehler aufgetreten! error_code: invalid_passkey_response"
+            return "Log in"
+
+        def locator(self, sel: str):
+            return FakeLoc(sel, self)
+
+        def wait_for_timeout(self, ms: int):
+            pass
+
+    session = BrowserSession(profile_id="p1", cdp_url="ws://127.0.0.1:9333/devtools/browser/x", debug_port=9333)
+    res = complete_openai_auth_form(
+        FakePage(),
+        session,
+        {"alias": "acc09", "email": "u@example.com", "password": "secret"},
+        tmp_path,
+        has_passkey_attached=True,
+    )
+    assert res is not None
+    assert res.status == "retry_without_passkey"
+    assert not passkey_path.exists()

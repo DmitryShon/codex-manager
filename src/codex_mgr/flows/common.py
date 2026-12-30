@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -202,6 +203,30 @@ def make_needs_agent(
 
 
 def find_first_visible(page: Any, selectors: list[str], timeout_ms: int = 3000) -> Any | None:
+    if not selectors:
+        return None
+
+    first_loc = None
+    try:
+        first_loc = page.locator(selectors[0]).first
+    except Exception:
+        first_loc = None
+
+    if first_loc is not None and callable(getattr(first_loc, "is_visible", None)):
+        deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+        while True:
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.is_visible():
+                        return loc
+                except Exception:
+                    continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(0.1, remaining))
+
     per_try = max(300, timeout_ms // max(1, len(selectors)))
     for sel in selectors:
         try:

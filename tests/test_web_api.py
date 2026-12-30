@@ -1568,6 +1568,87 @@ def test_web_api_auto_swap_proxy_on_usage_timeout_and_manual_auto_proxy_action(t
         assert acc01_after is not None and acc01_after["proxy_id"] == p3
 
 
+def test_auto_check_preventively_refreshes_aging_tokens_and_recover_tries_http_refresh(tmp_path: Path):
+    import base64
+    from datetime import datetime, timedelta, timezone
+    from codex_mgr.checker import CheckResult
+    from codex_mgr.web.api import _run_read_only_auto_check_once
+
+    def _make_jwt(hours_from_now: float) -> str:
+        exp = int((datetime.now(timezone.utc) + timedelta(hours=hours_from_now)).timestamp())
+        hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+        pay = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+        return f"{hdr}.{pay}.sig"
+
+    settings = _make_settings(tmp_path / "auto_refresh_flow")
+    db = _seed_db(settings)
+    db.update_account("acc01", status="codex_ready")
+    acc01_dir = settings.accounts_dir / "acc01"
+    acc01_dir.mkdir(parents=True, exist_ok=True)
+    aging_jwt = _make_jwt(90.0)
+    fresh_jwt = _make_jwt(240.0)
+    (acc01_dir / "codex_auth.json").write_text(
+        json.dumps({"tokens": {"access_token": aging_jwt, "refresh_token": "rt_old_1"}}),
+        encoding="utf-8",
+    )
+
+    refreshed_calls: list[tuple[str, str]] = []
+
+    def _fake_refresh(refresh_token: str, *, proxy_url: str):
+        refreshed_calls.append((refresh_token, proxy_url))
+        return {
+            "access_token": fresh_jwt,
+            "refresh_token": "rt_new_2",
+            "id_token": "id_new",
+        }
+
+    def _fake_check(tokens, proxy_url, **kwargs):
+        return CheckResult(
+            status="healthy",
+            plan_type="plus",
+            quota_5h_used_pct=1.0,
+            quota_weekly_used_pct=2.0,
+            token_hours_left=90.0,
+            jail_probe_status="skipped",
+        )
+
+    app = create_app(
+        settings=settings,
+        codex_dir=tmp_path / "codex_dir",
+        enable_router=False,
+        enable_scheduler=False,
+        check_account_fn=_fake_check,
+    )
+    app.state.runtime.refresh_token_fn = _fake_refresh
+
+    with TestClient(app) as client:
+        # 1. Background auto-check rotates aging token (< 120h) via 1:1:1 proxy and saves both files
+        checked = _run_read_only_auto_check_once(app.state.runtime, only_aliases={"acc01"})
+        assert checked == 1
+        assert len(refreshed_calls) == 1
+        assert refreshed_calls[0][0] == "rt_old_1"
+        saved = json.loads((acc01_dir / "codex_auth.json").read_text(encoding="utf-8"))
+        assert saved["tokens"]["refresh_token"] == "rt_new_2"
+        saved_home = json.loads((acc01_dir / "codex_home" / "auth.json").read_text(encoding="utf-8"))
+        assert saved_home["tokens"]["refresh_token"] == "rt_new_2"
+
+        # 2. Smart recover on session_expired tries HTTP refresh first and skips AliasMode completely
+        db.update_account("acc01", status="session_expired")
+        r_rec = client.post("/api/accounts/acc01/action/recover", json={"probe_jail": False})
+        assert r_rec.status_code == 200
+        job_id = r_rec.json()["job"]["id"]
+        j_rec = None
+        for _ in range(100):
+            j_rec = client.get(f"/api/jobs/{job_id}").json()["job"]
+            if j_rec["status"] in ("ok", "error"):
+                break
+            time.sleep(0.05)
+        assert j_rec is not None and j_rec["status"] == "ok"
+        assert j_rec["result"]["skipped_browser"] is True
+        assert len(refreshed_calls) == 2
+        assert refreshed_calls[1][0] == "rt_new_2"
+
+
 
 
 
