@@ -466,10 +466,39 @@ def complete_openai_auth_form(
         post_otp_deadline = time.monotonic() + 5.0
         while time.monotonic() < post_otp_deadline:
             page.wait_for_timeout(200)
+            term_err = _detect_auth_terminal_error(page)
+            if term_err is not None:
+                term_status, term_msg = term_err
+                return FlowResult(
+                    ok=False,
+                    status=term_status,
+                    account=alias,
+                    profile_id=session.profile_id,
+                    cdp_url=session.cdp_url,
+                    current_url=str(page.url),
+                    next_action="none",
+                    message=term_msg,
+                    data={"error_code": term_status},
+                )
             if str(page.url or "") != otp_url_before:
                 break
             if find_first_visible(page, OTP_INPUT_SELECTORS, timeout_ms=100) is None:
                 break
+
+    term_err = _detect_auth_terminal_error(page)
+    if term_err is not None:
+        term_status, term_msg = term_err
+        return FlowResult(
+            ok=False,
+            status=term_status,
+            account=alias,
+            profile_id=session.profile_id,
+            cdp_url=session.cdp_url,
+            current_url=str(page.url),
+            next_action="none",
+            message=term_msg,
+            data={"error_code": term_status},
+        )
 
     if detect_captcha(page):
         return make_needs_human(

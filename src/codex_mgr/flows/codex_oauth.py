@@ -12,7 +12,7 @@ from codex_mgr.flows.common import (
     make_needs_agent,
     make_needs_human,
 )
-from codex_mgr.flows.login import complete_openai_auth_form
+from codex_mgr.flows.login import _detect_auth_terminal_error, complete_openai_auth_form
 from codex_mgr.flows.phone import run_bind_phone_flow
 from codex_mgr.oauth import (
     OAuthCallbackServer,
@@ -109,6 +109,21 @@ def run_codex_oauth_flow(
                             page,
                             next_action="human_captcha",
                             message="Обнаружена CAPTCHA во время Codex OAuth — пройдите вручную в открытом окне.",
+                        )
+
+                    term_err = _detect_auth_terminal_error(page)
+                    if term_err is not None:
+                        term_status, term_msg = term_err
+                        return FlowResult(
+                            ok=False,
+                            status=term_status,
+                            account=alias,
+                            profile_id=session.profile_id,
+                            cdp_url=session.cdp_url,
+                            current_url=str(page.url),
+                            next_action="none",
+                            message=term_msg,
+                            data={"error_code": term_status},
                         )
 
                     cur_url = str(page.url or "")

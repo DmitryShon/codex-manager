@@ -829,6 +829,7 @@ def _sorted_free_proxy_candidates(
     rt: AppRuntime,
     *,
     exclude_proxy_id: int | None = None,
+    prefer_country: str | None = None,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
     free = [
@@ -838,8 +839,10 @@ def _sorted_free_proxy_candidates(
         and (exclude_proxy_id is None or p["id"] != exclude_proxy_id)
     ]
     verdict_rank = {"good": 0, "warn": 1, None: 2}
+    pref = (prefer_country or "").strip().upper() or None
     free.sort(
         key=lambda p: (
+            0 if (pref and (p.get("country") or "").strip().upper() == pref) else 1,
             verdict_rank.get(p.get("verdict"), 3),
             p.get("openai_latency_ms") if p.get("openai_latency_ms") is not None else 999_999,
             p["id"],
@@ -910,8 +913,15 @@ def _try_auto_swap_proxy_for_usage_error(
 ) -> tuple[CheckResult | None, dict[str, Any] | None]:
     alias = acc["alias"]
     acc_path = rt.settings.accounts_dir / alias
+    old_proxy = rt.db.get_proxy(old_proxy_id) if old_proxy_id is not None else None
+    prefer_country = old_proxy.get("country") if old_proxy else None
     with rt.proxy_swap_lock:
-        candidates = _sorted_free_proxy_candidates(rt, exclude_proxy_id=old_proxy_id, limit=max_candidates)
+        candidates = _sorted_free_proxy_candidates(
+            rt,
+            exclude_proxy_id=old_proxy_id,
+            prefer_country=prefer_country,
+            limit=max_candidates,
+        )
     if not candidates:
         return None, None
 
@@ -1062,23 +1072,36 @@ def _run_read_only_auto_check_once(
                     proxy_timezone=active_proxy_row.get("timezone"),
                 )
                 if auto_swap_enabled and _is_usage_proxy_error(res):
-                    swapped_res, swap_info = _try_auto_swap_proxy_for_usage_error(
-                        rt,
-                        acc,
+                    # Retry once on the same 1:1:1 proxy before swapping to avoid geo-jumping on transient blips
+                    time.sleep(1.0)
+                    retry_res = checker_fn(
                         tokens,
-                        checker_fn,
-                        old_proxy_id=acc.get("proxy_id"),
-                        old_reason=res.raw_error or "usage_proxy_error",
-                        mark_old_dead=True,
-                        max_candidates=3,
+                        active_proxy_row["raw_url"],
+                        probe_jail=False,
+                        account_dir=acc_path,
+                        codex_cli_bin=rt.settings.codex_cli_bin,
+                        proxy_timezone=active_proxy_row.get("timezone"),
                     )
-                    if swapped_res is not None and swap_info is not None:
-                        res = swapped_res
-                        new_pid = swap_info.get("new_proxy_id")
-                        if new_pid:
-                            fresh_p = rt.db.get_proxy(int(new_pid))
-                            if fresh_p:
-                                active_proxy_row = fresh_p
+                    if not _is_usage_proxy_error(retry_res):
+                        res = retry_res
+                    else:
+                        swapped_res, swap_info = _try_auto_swap_proxy_for_usage_error(
+                            rt,
+                            acc,
+                            tokens,
+                            checker_fn,
+                            old_proxy_id=acc.get("proxy_id"),
+                            old_reason=retry_res.raw_error or res.raw_error or "usage_proxy_error",
+                            mark_old_dead=True,
+                            max_candidates=3,
+                        )
+                        if swapped_res is not None and swap_info is not None:
+                            res = swapped_res
+                            new_pid = swap_info.get("new_proxy_id")
+                            if new_pid:
+                                fresh_p = rt.db.get_proxy(int(new_pid))
+                                if fresh_p:
+                                    active_proxy_row = fresh_p
 
                 # Preventive keep-alive token refresh: OpenAI invalidates idle refresh_tokens
                 # around day 7-8 even when JWT exp is 10 days (240h). Rotate early (~day 5)
@@ -1098,7 +1121,8 @@ def _run_read_only_auto_check_once(
                             reason="auto_refresh",
                             only_if_hours_left_below=float(auto_refresh_hours),
                         )
-                    elif res.status == "session_expired":
+                    elif res.status == "session_expired" and acc.get("status") != "session_expired":
+                        # Try refreshing only once on transition into session_expired (never spam every 3m)
                         new_toks, _, did_ref = _try_refresh_account_tokens(
                             rt,
                             acc["alias"],
